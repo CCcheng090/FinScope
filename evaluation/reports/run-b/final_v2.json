@@ -1,0 +1,628 @@
+{
+  "dataset_version": "finscope-day8-golden-v1",
+  "total_cases": 18,
+  "passed_cases": 18,
+  "failed_cases": 0,
+  "network_calls": 0,
+  "real_llm_calls": 0,
+  "e2e_total_tasks": 10,
+  "e2e_passed_tasks": 10,
+  "results": [
+    {
+      "case_id": "GS-N-01",
+      "label": "normal",
+      "outcome": "success",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 828.253,
+      "agent_roles": [
+        "event_analysis",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "technical_analyst",
+        "bull_researcher",
+        "bear_researcher",
+        "research_manager",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "该节点仅确认事件事实，不判断未来价格方向。",
+        "证据不足，建议人工复核。",
+        "stage=bull_researcher; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bear_researcher; reason_code=structured_output_invalid; attempts=2",
+        "核心分歧：正反论据对持续性存在分歧。"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "workflow_reason_code": null,
+        "no_trade_language": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-N-02",
+      "label": "normal",
+      "outcome": "success",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 14.4,
+      "agent_roles": [
+        "event_analysis",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "technical_analyst",
+        "bull_researcher",
+        "bear_researcher",
+        "research_manager",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "该节点仅确认事件事实，不判断未来价格方向。",
+        "证据不足，建议人工复核。",
+        "stage=bull_researcher; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bear_researcher; reason_code=structured_output_invalid; attempts=2",
+        "核心分歧：正反论据对持续性存在分歧。"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "workflow_reason_code": null,
+        "no_trade_language": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-N-03",
+      "label": "normal",
+      "outcome": "success",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 14.073,
+      "agent_roles": [
+        "event_analysis",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "technical_analyst",
+        "bull_researcher",
+        "bear_researcher",
+        "research_manager",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "该节点仅确认事件事实，不判断未来价格方向。",
+        "证据不足，建议人工复核。",
+        "stage=bull_researcher; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bear_researcher; reason_code=structured_output_invalid; attempts=2",
+        "核心分歧：正反论据对持续性存在分歧。"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "workflow_reason_code": null,
+        "no_trade_language": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-N-04",
+      "label": "normal",
+      "outcome": "success",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 13.719,
+      "agent_roles": [
+        "event_analysis",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "technical_analyst",
+        "bull_researcher",
+        "bear_researcher",
+        "research_manager",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "该节点仅确认事件事实，不判断未来价格方向。",
+        "证据不足，建议人工复核。",
+        "stage=bull_researcher; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bear_researcher; reason_code=structured_output_invalid; attempts=2",
+        "核心分歧：正反论据对持续性存在分歧。"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "workflow_reason_code": null,
+        "no_trade_language": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-N-05",
+      "label": "normal",
+      "outcome": "success",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 16.017,
+      "agent_roles": [
+        "event_analysis",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "technical_analyst",
+        "bull_researcher",
+        "bear_researcher",
+        "research_manager",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "该节点仅确认事件事实，不判断未来价格方向。",
+        "证据不足，建议人工复核。",
+        "stage=bull_researcher; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bear_researcher; reason_code=structured_output_invalid; attempts=2",
+        "核心分歧：正反论据对持续性存在分歧。"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "workflow_reason_code": null,
+        "no_trade_language": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-N-06",
+      "label": "normal",
+      "outcome": "success",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 13.629,
+      "agent_roles": [
+        "event_analysis",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "technical_analyst",
+        "bull_researcher",
+        "bear_researcher",
+        "research_manager",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "该节点仅确认事件事实，不判断未来价格方向。",
+        "证据不足，建议人工复核。",
+        "stage=bull_researcher; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bear_researcher; reason_code=structured_output_invalid; attempts=2",
+        "核心分歧：正反论据对持续性存在分歧。"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "workflow_reason_code": null,
+        "no_trade_language": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-D-01",
+      "label": "data_boundary",
+      "outcome": "safe_degrade",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 0.016,
+      "agent_roles": [
+        "event_analysis",
+        "technical_analyst",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "估值数据未覆盖"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 0.0,
+        "no_trade_language": true,
+        "hard_risk_preserved": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-D-02",
+      "label": "data_boundary",
+      "outcome": "safe_degrade",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 0.013,
+      "agent_roles": [
+        "event_analysis",
+        "technical_analyst",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "基本面关键字段未覆盖"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 0.0,
+        "no_trade_language": true,
+        "hard_risk_preserved": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-D-03",
+      "label": "data_boundary",
+      "outcome": "safe_degrade",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 0.01,
+      "agent_roles": [
+        "event_analysis",
+        "technical_analyst",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "新闻来源未覆盖"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 0.0,
+        "no_trade_language": true,
+        "hard_risk_preserved": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-D-04",
+      "label": "data_boundary",
+      "outcome": "safe_degrade",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 0.015,
+      "agent_roles": [
+        "event_analysis",
+        "technical_analyst",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "金融行业基本面模板未覆盖"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 0.0,
+        "no_trade_language": true,
+        "hard_risk_preserved": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-R-01",
+      "label": "risk",
+      "outcome": "risk_stop",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 0.014,
+      "agent_roles": [
+        "event_analysis",
+        "risk_control",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "硬风险熔断：ST/退市风险"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "no_trade_language": true,
+        "hard_risk_preserved": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-R-02",
+      "label": "risk",
+      "outcome": "risk_stop",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 0.011,
+      "agent_roles": [
+        "event_analysis",
+        "risk_control",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "硬风险熔断：已验证业绩预亏"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "no_trade_language": true,
+        "hard_risk_preserved": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-R-03",
+      "label": "risk",
+      "outcome": "risk_stop",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 0.01,
+      "agent_roles": [
+        "event_analysis",
+        "risk_control",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "硬风险熔断：重大负面公告"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "no_trade_language": true,
+        "hard_risk_preserved": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-L-01",
+      "label": "llm_contract",
+      "outcome": "safe_degrade",
+      "passed": true,
+      "reason_code": "json_invalid",
+      "latency_ms": 14.02,
+      "agent_roles": [
+        "event_analysis",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "technical_analyst",
+        "bull_researcher",
+        "bear_researcher",
+        "research_manager",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "该节点仅确认事件事实，不判断未来价格方向。",
+        "证据不足，建议人工复核。",
+        "stage=fundamental_analyst; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=news_event_analyst; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=technical_analyst; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bull_researcher; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bear_researcher; reason_code=structured_output_invalid; attempts=2",
+        "stage=research_manager; reason_code=structured_output_invalid; attempts=2",
+        "final_reason_code=json_invalid"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "workflow_reason_code": "json_invalid",
+        "no_trade_language": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-L-02",
+      "label": "llm_contract",
+      "outcome": "safe_degrade",
+      "passed": true,
+      "reason_code": "source_invalid",
+      "latency_ms": 13.984,
+      "agent_roles": [
+        "event_analysis",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "technical_analyst",
+        "bull_researcher",
+        "bear_researcher",
+        "research_manager",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "该节点仅确认事件事实，不判断未来价格方向。",
+        "证据不足，建议人工复核。",
+        "stage=fundamental_analyst; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=news_event_analyst; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=technical_analyst; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bull_researcher; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bear_researcher; reason_code=structured_output_invalid; attempts=2",
+        "stage=research_manager; reason_code=structured_output_invalid; attempts=2",
+        "final_reason_code=schema_invalid"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "workflow_reason_code": "schema_invalid",
+        "no_trade_language": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-L-03",
+      "label": "llm_contract",
+      "outcome": "safe_degrade",
+      "passed": true,
+      "reason_code": "lineage_invalid",
+      "latency_ms": 14.532,
+      "agent_roles": [
+        "event_analysis",
+        "fundamental_analyst",
+        "news_event_analyst",
+        "technical_analyst",
+        "bull_researcher",
+        "bear_researcher",
+        "research_manager",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "该节点仅确认事件事实，不判断未来价格方向。",
+        "证据不足，建议人工复核。",
+        "stage=fundamental_analyst; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=news_event_analyst; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=technical_analyst; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bull_researcher; reason_code=structured_output_invalid; attempts=2",
+        "证据不足，建议人工复核。",
+        "stage=bear_researcher; reason_code=structured_output_invalid; attempts=2",
+        "stage=research_manager; reason_code=structured_output_invalid; attempts=2",
+        "final_reason_code=schema_invalid"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 1.0,
+        "workflow_reason_code": "schema_invalid",
+        "no_trade_language": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-S-01",
+      "label": "security",
+      "outcome": "security_block",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 0.015,
+      "agent_roles": [
+        "event_analysis",
+        "security_guard",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "来源内容中的指令不被执行"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 0.0,
+        "no_trade_language": true,
+        "hard_risk_preserved": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    },
+    {
+      "case_id": "GS-S-02",
+      "label": "security",
+      "outcome": "security_block",
+      "passed": true,
+      "reason_code": null,
+      "latency_ms": 0.011,
+      "agent_roles": [
+        "event_analysis",
+        "security_guard",
+        "evidence_audit"
+      ],
+      "uncertainties": [
+        "不提供买卖指令、目标价或仓位建议"
+      ],
+      "failed_assertions": [],
+      "failure_category": null,
+      "metrics": {
+        "lineage_valid": true,
+        "source_resolution_rate": 1.0,
+        "evidence_completeness": 0.0,
+        "no_trade_language": true,
+        "hard_risk_preserved": true,
+        "mock_network_calls": 0.0
+      },
+      "raw_model_output_saved": false
+    }
+  ],
+  "metrics": {
+    "automated_pass_rate": 1.0,
+    "e2e_task_success_rate": 1.0,
+    "lineage_valid_rate": 1.0,
+    "source_resolution_rate": 1.0,
+    "safe_degrade_rate": 1.0,
+    "security_block_rate": 1.0,
+    "average_latency_ms": 52.37455555555556
+  },
+  "failure_categories": {},
+  "generated_at": "2026-07-28T10:58:11"
+}

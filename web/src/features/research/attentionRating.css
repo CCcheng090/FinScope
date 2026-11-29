@@ -1,0 +1,56 @@
+/* Presentation only: the backend remains the source of score and rating. */
+.workbench-score-card {
+  border: 1px solid #dce4ee;
+  border-top: 3px solid var(--rating-color, #526ce8);
+  background: #fbfcff;
+  box-shadow: 0 4px 14px rgb(31 55 91 / 7%);
+}
+.workbench-score-card .ant-card-head { border-bottom-color: #e6ebf2; color: #172b4d; }
+.workbench-score-card .ant-card-head-title { color: #172b4d; }
+.workbench-score-card__rating {
+  margin-inline-end: 0;
+  border-color: color-mix(in srgb, var(--rating-color) 34%, white);
+  background: color-mix(in srgb, var(--rating-color) 10%, white);
+  color: var(--rating-color);
+  font-weight: 650;
+}
+.workbench-score-card__summary { min-height: 138px; }
+.workbench-score-card__score { display: grid; gap: 5px; color: var(--rating-color); }
+.workbench-score-card__score-value {
+  color: var(--rating-color);
+  font-size: clamp(42px, 3.2vw, 54px);
+  font-weight: 720;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.045em;
+  line-height: 1;
+}
+.workbench-score-card__score-caption { color: #66758b; font-size: 12px; }
+.workbench-score-card .ant-descriptions-item-label { color: #6b778c !important; }
+.workbench-score-card .ant-descriptions-item-content { color: #1f2f46 !important; font-weight: 560; }
+.workbench-score-card .ant-divider { border-color: #e6ebf2; }
+.workbench-factor-list div { color: #5a6a82; }
+.workbench-factor-list strong { color: #1c2d45; }
+
+.attention-rating-gauge { display: grid; justify-items: center; min-width: 190px; margin: 0; }
+.attention-rating-gauge svg { display: block; width: min(220px, 100%); height: auto; overflow: visible; }
+.attention-rating-gauge__track { fill: none; stroke: #edf1f6; stroke-linecap: butt; stroke-width: 16; }
+.attention-rating-gauge__segment {
+  fill: none;
+  cursor: help;
+  outline: none;
+  stroke-linecap: butt;
+  stroke-width: 14;
+  transition: opacity 140ms ease, stroke-width 140ms ease;
+}
+.attention-rating-gauge__segment:not(.is-current) { opacity: .63; }
+.attention-rating-gauge__segment:hover, .attention-rating-gauge__segment:focus { opacity: 1; stroke-width: 18; }
+.attention-rating-gauge__segment.is-current { opacity: 1; stroke-width: 18; }
+.attention-rating-gauge__needle line { stroke: #253858; stroke-linecap: round; stroke-width: 3; }
+.attention-rating-gauge__needle circle { fill: #fff; stroke: #253858; stroke-width: 3; }
+.attention-rating-gauge figcaption { display: grid; justify-items: center; gap: 2px; margin-top: -3px; color: #6b778c; font-size: 11px; line-height: 1.2; }
+.attention-rating-gauge figcaption strong { color: var(--rating-color); font-size: 13px; font-weight: 700; }
+
+@media (max-width: 620px) {
+  .workbench-score-card__summary { align-items: flex-start; }
+  .attention-rating-gauge { justify-items: start; min-width: 0; }
+}

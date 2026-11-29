@@ -1,0 +1,4 @@
+﻿sample_role,ts_code,started_at,model_name,prompt_version,latency_ms,status,reason_code,run_id,score,rating,coverage_rate,hard_risk_triggered,source_count,evidence_completeness,risk_level,brief_action,manager_reason_code,non_trading_disclaimer,non_trading_terms_absent
+高覆盖可研究,601899.SH,2026-07-28T11:54:41,deepseek-v4-pro,tradingagents-lite-v2,47162.631,succeeded,,84d13992ba0e4c18ac7e3084e4adc64a,72.49,moderate_attention,1.0,False,389,1.0,critical,review,,True,True
+数据覆盖边界,300293.SZ,2026-07-28T11:55:28,deepseek-v4-pro,tradingagents-lite-v2,35116.195,succeeded,,2753b7b586ba40d4b8cd80cd5f1ed47b,44.56,watch,0.75,False,343,1.0,critical,review,,True,True
+硬风险熄断,002759.SZ,2026-07-28T11:56:04,deepseek-v4-pro,tradingagents-lite-v2,52676.768,failed,llm_output_invalid,,49.49,cautious_avoid,0.75,True,,,,,,,

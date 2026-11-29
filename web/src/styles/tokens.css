@@ -1,0 +1,22 @@
+:root {
+  color-scheme: light;
+  --bg: #f3f6fb;
+  --panel: #ffffff;
+  --panel-raised: #f8faff;
+  --text: #11233f;
+  --muted: #60708b;
+  --border: #e0e7f0;
+  --info: #4f63f6;
+  --positive: #149968;
+  --watch: #d99016;
+  --risk: #df4b62;
+  --uncovered: #71809a;
+  --radius: 8px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --rail-width: 224px;
+  font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+}

@@ -1,0 +1,14 @@
+{
+  "baseline_kind": "historical_static_reference",
+  "verified_at": "2026-07-27",
+  "metrics": {
+    "automated_pass_rate": "未以当前 Golden Set 重跑",
+    "lineage_valid_rate": "未提供 claim 级完整率",
+    "source_resolution_rate": "按归档页面人工抽检",
+    "safe_degrade_rate": "仅有失败回退观察"
+  },
+  "limitations": [
+    "v1 不在本次环境重跑，不能作为严格回归基线。",
+    "v1 仅保留历史结构化失败和归档展示证据。"
+  ]
+}

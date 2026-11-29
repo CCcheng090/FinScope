@@ -1,0 +1,3051 @@
+"""Small, dependency-free SQLite repository used by the FinScope data layer."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import uuid
+from collections.abc import Iterable, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from finscope.data.models import Csi300Constituent, DailyBar, IntradayBar, Security
+from finscope.models import ResearchBrief, SourceReference, StockEvent
+from finscope.research.scoring import FinancialSnapshot, IndustryProfile, ResearchScorecard
+from finscope.research.facts import (
+    RiskSnapshot,
+    SourceStatus,
+    ValuationSnapshot,
+    VerifiedEvent,
+    VerifiedRiskPenalty,
+)
+from finscope.signals.config import SignalRuleConfig
+from finscope.watchlist.models import WatchlistEntry
+
+
+class Csi300CacheRefreshLeaseActiveError(ValueError):
+    """A running CSI 300 refresh still has a lease owned by a live worker."""
+
+
+@dataclass(frozen=True, slots=True)
+class SyncRun:
+    """Persisted outcome of one provider-to-cache synchronization."""
+
+    run_id: str
+    status: str
+    started_at: datetime
+    completed_at: datetime | None
+    symbols: tuple[str, ...]
+    start_date: str | None
+    end_date: str | None
+    provider_name: str
+    error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Notification:
+    notification_id: str
+    ts_code: str
+    category: str
+    title: str
+    body: str
+    created_at: datetime
+    read_at: datetime | None = None
+    dedupe_key: str | None = None
+    # `created` describes the result of add_notification.  Rows returned by
+    # list_notifications are existing records, so they retain the backwards-
+    # compatible default of True.
+    created: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledScanRun:
+    """One durable claim for a scheduled, deterministic cache scan.
+
+    A `(scope, style, trading_date)` job has one current ledger row.  A caller
+    may reclaim a stuck `running` row only by passing an explicit
+    ``retry_stale_after`` duration.  A failed terminal row can also be retried
+    only when ``retry_failed=True``; succeeded and skipped rows are immutable.
+    """
+
+    run_id: str
+    scope: str
+    style: str
+    trading_date: str
+    status: str
+    started_at: datetime
+    completed_at: datetime | None
+    scanned_count: int
+    candidate_count: int
+    notification_count: int
+    attempt_count: int
+    error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MarketRankingItem:
+    """One validated item in a user-refreshed A-share market ranking."""
+
+    ranking_type: Literal["gainers", "losers", "volume", "amount"]
+    rank: int
+    ts_code: str
+    name: str
+    latest_price: float
+    change_percent: float
+    volume: float
+    amount: float
+    as_of: datetime
+    industry_name: str | None = None
+    industry_source: str | None = None
+    industry_checked_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MarketRankingsCache:
+    """The most recently retained market-ranking cache and its source state."""
+
+    state: Literal["data_missing", "available", "unavailable"]
+    source: str
+    checked_at: datetime | None
+    error_code: str | None
+    items: dict[str, tuple[MarketRankingItem, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class IntradayCacheStatus:
+    state: Literal["data_missing", "available", "unavailable"]
+    ts_code: str
+    period: str
+    session_date: str
+    checked_at: datetime | None
+    as_of: datetime | None
+    error_code: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Csi300UniverseStatus:
+    state: Literal["data_missing", "available", "unavailable"]
+    checked_at: datetime | None
+    as_of: datetime | None
+    source_id: str | None
+    member_count: int
+    error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Csi300CacheRefreshRun:
+    """Durable progress summary for one frozen CSI 300 cache refresh."""
+
+    run_id: str
+    universe_source_id: str
+    universe_snapshot_hash: str
+    member_count: int
+    total_count: int
+    status: str
+    succeeded_count: int
+    partial_count: int
+    failed_count: int
+    skipped_count: int
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+    updated_at: datetime
+    lease_owner: str | None
+    lease_expires_at: datetime | None
+    error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Csi300CacheRefreshItem:
+    """Durable per-security work item for a CSI 300 cache refresh."""
+
+    run_id: str
+    ts_code: str
+    name: str
+    status: str
+    attempt_count: int
+    daily_state: str
+    financial_state: str
+    industry_state: str
+    valuation_state: str
+    risk_state: str
+    scorecard_recalculated: bool
+    error_code: str | None
+    started_at: datetime | None
+    completed_at: datetime | None
+    updated_at: datetime
+    lease_owner: str | None
+    lease_expires_at: datetime | None
+
+
+class ResearchRunInputSnapshot(BaseModel):
+    """Frozen, self-contained input supplied to one scorecard research run.
+
+    It deliberately embeds the source objects instead of source IDs alone.
+    History must remain truthful when the live cache is refreshed or pruned.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    version: Literal["scorecard-research-v1"] = "scorecard-research-v1"
+    scorecard_id: str = Field(min_length=1)
+    scorecard: ResearchScorecard
+    sources: tuple[SourceReference, ...]
+    resolved_source_ids: tuple[str, ...] = ()
+    unresolved_source_ids: tuple[str, ...] = ()
+    data_gaps: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def snapshot_members_must_be_consistent(self) -> "ResearchRunInputSnapshot":
+        expected_scorecard_id = (
+            f"scorecard-{self.scorecard.ts_code}-{self.scorecard.as_of:%Y%m%d%H%M%S}-"
+            f"{self.scorecard.style.value}"
+        )
+        if self.scorecard_id != expected_scorecard_id:
+            raise ValueError("snapshot scorecard identity does not match scorecard")
+        source_ids = tuple(item.source_id for item in self.sources)
+        if len(source_ids) != len(set(source_ids)):
+            raise ValueError("snapshot sources are not unique")
+        expected_derived_id = (
+            f"derived-scorecard-{self.scorecard.ts_code}-{self.scorecard.as_of:%Y%m%d%H%M%S}-"
+            f"{self.scorecard.style.value}"
+        )
+        if expected_derived_id not in source_ids:
+            raise ValueError("snapshot has no derived scorecard source")
+        if not set(self.resolved_source_ids).issubset(source_ids):
+            raise ValueError("snapshot resolved source is missing")
+        if set(self.resolved_source_ids) & set(self.unresolved_source_ids):
+            raise ValueError("snapshot source is both resolved and unresolved")
+        if set(self.unresolved_source_ids) & set(source_ids):
+            raise ValueError("snapshot unresolved source must not have an embedded source record")
+        return self
+
+    @property
+    def sources_by_id(self) -> dict[str, SourceReference]:
+        return {item.source_id: item for item in self.sources}
+
+
+@dataclass(frozen=True, slots=True)
+class ArchivedResearchRun:
+    """One stored research result and its optional immutable input snapshot."""
+
+    run_id: str
+    ts_code: str
+    scorecard_id: str | None
+    brief: ResearchBrief
+    model_name: str
+    prompt_version: str
+    created_at: datetime
+    snapshot: ResearchRunInputSnapshot | None
+    snapshot_state: Literal["valid", "legacy_missing", "invalid"]
+
+
+class SQLiteRepository:
+    """Store validated market records locally with idempotent writes.
+
+    The repository deliberately stores only a short error *code* for failed syncs.
+    Raw provider exceptions can contain request details and must never enter the cache.
+    """
+
+    def __init__(self, database_path: str | Path, *, read_only: bool = False) -> None:
+        self.database_path = Path(database_path)
+        self.read_only = read_only
+        self._memory_connection: sqlite3.Connection | None = None
+        if self.read_only and str(database_path) == ":memory:":
+            raise ValueError("an in-memory SQLite repository cannot be read-only")
+        if str(database_path) == ":memory:":
+            self._memory_connection = sqlite3.connect(":memory:")
+            self._memory_connection.row_factory = sqlite3.Row
+            self._memory_connection.execute("PRAGMA foreign_keys = ON")
+        if self.database_path != Path(":memory:") and not self.read_only:
+            self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.read_only:
+            self._initialize()
+
+    def _connect(self) -> sqlite3.Connection:
+        if self._memory_connection is not None:
+            return self._memory_connection
+        if self.read_only:
+            connection = sqlite3.connect(
+                f"{self.database_path.resolve().as_uri()}?mode=ro", uri=True, timeout=30,
+            )
+        else:
+            connection = sqlite3.connect(self.database_path, timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        # The two CSI 300 workers have independent connections.  A long busy
+        # timeout lets SQLite serialize their writes instead of turning normal
+        # short-lived lock contention into a failed refresh item.
+        connection.execute("PRAGMA busy_timeout = 30000")
+        return connection
+
+    @contextmanager
+    def _connection(self):
+        if self._memory_connection is not None:
+            yield self._memory_connection
+            return
+        connection = self._connect()
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    def _initialize(self) -> None:
+        with self._connection() as connection:
+            # WAL keeps status polling readers from blocking the two explicit
+            # refresh workers.  This is persistent database configuration,
+            # not a browser-triggered provider side effect.
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS securities (
+                    ts_code TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS security_directory (
+                    ts_code TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    exchange TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS sources (
+                    source_id TEXT PRIMARY KEY,
+                    source_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    published_at TEXT NOT NULL,
+                    url TEXT,
+                    excerpt TEXT NOT NULL DEFAULT '',
+                    stored_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_bars (
+                    ts_code TEXT NOT NULL,
+                    traded_at TEXT NOT NULL,
+                    open REAL NOT NULL,
+                    high REAL NOT NULL,
+                    low REAL NOT NULL,
+                    close REAL NOT NULL,
+                    volume REAL NOT NULL,
+                    source_id TEXT NOT NULL,
+                    PRIMARY KEY (ts_code, traded_at),
+                    FOREIGN KEY (ts_code) REFERENCES securities(ts_code),
+                    FOREIGN KEY (source_id) REFERENCES sources(source_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS intraday_bars (
+                    ts_code TEXT NOT NULL,
+                    period TEXT NOT NULL CHECK (period IN ('1', '5', '15', '30', '60')),
+                    traded_at TEXT NOT NULL,
+                    open REAL NOT NULL,
+                    high REAL NOT NULL,
+                    low REAL NOT NULL,
+                    close REAL NOT NULL,
+                    volume REAL NOT NULL,
+                    source_id TEXT NOT NULL,
+                    PRIMARY KEY (ts_code, period, traded_at),
+                    FOREIGN KEY (ts_code) REFERENCES securities(ts_code),
+                    FOREIGN KEY (source_id) REFERENCES sources(source_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS intraday_cache_status (
+                    ts_code TEXT NOT NULL,
+                    period TEXT NOT NULL CHECK (period IN ('1', '5', '15', '30', '60')),
+                    session_date TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('available', 'unavailable')),
+                    checked_at TEXT NOT NULL,
+                    as_of TEXT,
+                    error_code TEXT,
+                    PRIMARY KEY (ts_code, period, session_date)
+                );
+
+                CREATE TABLE IF NOT EXISTS sync_runs (
+                    run_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
+                    started_at TEXT NOT NULL,
+                    completed_at TEXT,
+                    symbols_json TEXT NOT NULL,
+                    start_date TEXT,
+                    end_date TEXT,
+                    provider_name TEXT NOT NULL,
+                    error_code TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS watchlist (
+                    ts_code TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                    added_at TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS signal_events (
+                    event_id TEXT PRIMARY KEY,
+                    ts_code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    detected_at TEXT NOT NULL,
+                    trigger_reason TEXT NOT NULL,
+                    trigger_value REAL,
+                    source_ids_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    origin TEXT NOT NULL DEFAULT 'legacy'
+                );
+
+                CREATE TABLE IF NOT EXISTS signal_rule_config (
+                    config_id INTEGER PRIMARY KEY CHECK (config_id = 1),
+                    config_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS financial_snapshots (
+                    ts_code TEXT PRIMARY KEY,
+                    snapshot_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS industry_profiles (
+                    ts_code TEXT PRIMARY KEY,
+                    profile_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS peer_industry_profiles (
+                    ts_code TEXT PRIMARY KEY,
+                    profile_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS research_scorecards (
+                    scorecard_id TEXT PRIMARY KEY,
+                    ts_code TEXT NOT NULL,
+                    as_of TEXT NOT NULL,
+                    style TEXT NOT NULL,
+                    scorecard_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(ts_code, as_of, style)
+                );
+
+                CREATE TABLE IF NOT EXISTS research_runs (
+                    run_id TEXT PRIMARY KEY,
+                    ts_code TEXT NOT NULL,
+                    scorecard_id TEXT,
+                    model_name TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL,
+                    brief_json TEXT NOT NULL,
+                    input_snapshot_json TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS notifications (
+                    notification_id TEXT PRIMARY KEY,
+                    ts_code TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    read_at TEXT,
+                    dedupe_key TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS scheduled_scan_runs (
+                    run_id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL,
+                    style TEXT NOT NULL,
+                    trading_date TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'skipped', 'failed')),
+                    started_at TEXT NOT NULL,
+                    completed_at TEXT,
+                    scanned_count INTEGER NOT NULL DEFAULT 0 CHECK (scanned_count >= 0),
+                    candidate_count INTEGER NOT NULL DEFAULT 0 CHECK (candidate_count >= 0),
+                    notification_count INTEGER NOT NULL DEFAULT 0 CHECK (notification_count >= 0),
+                    attempt_count INTEGER NOT NULL DEFAULT 1 CHECK (attempt_count >= 1),
+                    error_code TEXT,
+                    UNIQUE(scope, style, trading_date)
+                );
+
+                CREATE TABLE IF NOT EXISTS valuation_snapshots (
+                    ts_code TEXT PRIMARY KEY,
+                    snapshot_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS source_statuses (
+                    ts_code TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    status_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (ts_code, domain, provider, endpoint)
+                );
+
+                CREATE TABLE IF NOT EXISTS verified_events (
+                    event_id TEXT PRIMARY KEY,
+                    ts_code TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    event_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS risk_snapshots (
+                    ts_code TEXT PRIMARY KEY,
+                    snapshot_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS verified_risk_penalties (
+                    ts_code TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    penalty_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (ts_code, code, source_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS market_ranking_status (
+                    status_id INTEGER PRIMARY KEY CHECK (status_id = 1),
+                    source TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('available', 'unavailable')),
+                    checked_at TEXT NOT NULL,
+                    error_code TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS market_ranking_items (
+                    ranking_type TEXT NOT NULL CHECK (ranking_type IN ('gainers', 'losers', 'volume', 'amount')),
+                    rank INTEGER NOT NULL CHECK (rank >= 1 AND rank <= 10),
+                    ts_code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    latest_price REAL NOT NULL,
+                    change_percent REAL NOT NULL,
+                    volume REAL NOT NULL,
+                    amount REAL NOT NULL,
+                    as_of TEXT NOT NULL,
+                    refreshed_at TEXT NOT NULL,
+                    industry_name TEXT,
+                    industry_source TEXT,
+                    industry_checked_at TEXT,
+                    PRIMARY KEY (ranking_type, rank)
+                );
+
+                CREATE TABLE IF NOT EXISTS csi300_universe_status (
+                    status_id INTEGER PRIMARY KEY CHECK (status_id = 1),
+                    status TEXT NOT NULL CHECK (status IN ('available', 'unavailable')),
+                    checked_at TEXT NOT NULL,
+                    as_of TEXT,
+                    source_id TEXT,
+                    error_code TEXT,
+                    FOREIGN KEY (source_id) REFERENCES sources(source_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS csi300_constituents (
+                    ts_code TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    as_of TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    synced_at TEXT NOT NULL,
+                    FOREIGN KEY (source_id) REFERENCES sources(source_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS csi300_cache_refresh_runs (
+                    run_id TEXT PRIMARY KEY,
+                    universe_source_id TEXT NOT NULL CHECK (length(universe_source_id) > 0),
+                    universe_snapshot_hash TEXT NOT NULL CHECK (length(universe_snapshot_hash) > 0),
+                    member_count INTEGER NOT NULL CHECK (member_count = 300),
+                    total_count INTEGER NOT NULL DEFAULT 300 CHECK (total_count = 300),
+                    status TEXT NOT NULL CHECK (
+                        status IN ('queued', 'running', 'partial', 'completed', 'failed', 'stopped')
+                    ),
+                    succeeded_count INTEGER NOT NULL DEFAULT 0 CHECK (succeeded_count >= 0),
+                    partial_count INTEGER NOT NULL DEFAULT 0 CHECK (partial_count >= 0),
+                    failed_count INTEGER NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
+                    skipped_count INTEGER NOT NULL DEFAULT 0 CHECK (skipped_count >= 0),
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    lease_owner TEXT,
+                    lease_expires_at TEXT,
+                    error_code TEXT CHECK (
+                        error_code IS NULL OR (
+                            length(error_code) BETWEEN 1 AND 80
+                            AND error_code NOT GLOB '*[^a-z0-9_]*'
+                        )
+                    ),
+                    CHECK (
+                        succeeded_count + partial_count + failed_count + skipped_count
+                        <= member_count
+                    )
+                );
+
+                CREATE TABLE IF NOT EXISTS csi300_cache_refresh_items (
+                    run_id TEXT NOT NULL,
+                    ts_code TEXT NOT NULL CHECK (
+                        ts_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9].SZ'
+                        OR ts_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9].SH'
+                    ),
+                    name TEXT NOT NULL CHECK (length(name) > 0),
+                    status TEXT NOT NULL CHECK (
+                        status IN ('pending', 'running', 'succeeded', 'partial', 'failed', 'skipped')
+                    ),
+                    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+                    daily_state TEXT NOT NULL DEFAULT 'pending' CHECK (
+                        daily_state IN ('pending', 'succeeded', 'partial', 'failed', 'skipped',
+                            'available', 'unavailable', 'data_missing', 'not_applicable')
+                    ),
+                    financial_state TEXT NOT NULL DEFAULT 'pending' CHECK (
+                        financial_state IN ('pending', 'succeeded', 'partial', 'failed', 'skipped',
+                            'available', 'unavailable', 'data_missing', 'not_applicable')
+                    ),
+                    industry_state TEXT NOT NULL DEFAULT 'pending' CHECK (
+                        industry_state IN ('pending', 'succeeded', 'partial', 'failed', 'skipped',
+                            'available', 'unavailable', 'data_missing', 'not_applicable')
+                    ),
+                    valuation_state TEXT NOT NULL DEFAULT 'pending' CHECK (
+                        valuation_state IN ('pending', 'succeeded', 'partial', 'failed', 'skipped',
+                            'available', 'unavailable', 'data_missing', 'not_applicable')
+                    ),
+                    risk_state TEXT NOT NULL DEFAULT 'pending' CHECK (
+                        risk_state IN ('pending', 'succeeded', 'partial', 'failed', 'skipped',
+                            'available', 'unavailable', 'data_missing', 'not_applicable')
+                    ),
+                    scorecard_recalculated INTEGER NOT NULL DEFAULT 0 CHECK (
+                        scorecard_recalculated IN (0, 1)
+                    ),
+                    error_code TEXT CHECK (
+                        error_code IS NULL OR (
+                            length(error_code) BETWEEN 1 AND 80
+                            AND error_code NOT GLOB '*[^a-z0-9_]*'
+                        )
+                    ),
+                    started_at TEXT,
+                    completed_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    lease_owner TEXT,
+                    lease_expires_at TEXT,
+                    PRIMARY KEY (run_id, ts_code),
+                    FOREIGN KEY (run_id) REFERENCES csi300_cache_refresh_runs(run_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_daily_bars_symbol_date
+                    ON daily_bars(ts_code, traded_at);
+                CREATE INDEX IF NOT EXISTS idx_intraday_bars_symbol_period_time
+                    ON intraday_bars(ts_code, period, traded_at);
+                CREATE INDEX IF NOT EXISTS idx_security_directory_name
+                    ON security_directory(name, ts_code);
+                CREATE INDEX IF NOT EXISTS idx_sync_runs_started_at
+                    ON sync_runs(started_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_watchlist_enabled
+                    ON watchlist(enabled, ts_code);
+                CREATE INDEX IF NOT EXISTS idx_signal_events_occurred_at
+                    ON signal_events(occurred_at DESC, event_id DESC);
+                CREATE INDEX IF NOT EXISTS idx_signal_events_symbol_occurred_at
+                    ON signal_events(ts_code, occurred_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_scorecards_symbol_time
+                    ON research_scorecards(ts_code, as_of DESC);
+                CREATE INDEX IF NOT EXISTS idx_notifications_unread
+                    ON notifications(read_at, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_scheduled_scan_runs_latest
+                    ON scheduled_scan_runs(started_at DESC, run_id DESC);
+                CREATE INDEX IF NOT EXISTS idx_scheduled_scan_runs_scope_date
+                    ON scheduled_scan_runs(scope, trading_date DESC, started_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_source_statuses_symbol_domain
+                    ON source_statuses(ts_code, domain, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_verified_events_symbol_time
+                    ON verified_events(ts_code, occurred_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_verified_risk_penalties_symbol
+                    ON verified_risk_penalties(ts_code, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_market_ranking_items_type_rank
+                    ON market_ranking_items(ranking_type, rank);
+                CREATE INDEX IF NOT EXISTS idx_csi300_constituents_source
+                    ON csi300_constituents(source_id, ts_code);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_csi300_cache_refresh_one_active
+                    ON csi300_cache_refresh_runs((1))
+                    WHERE status IN ('queued', 'running');
+                CREATE INDEX IF NOT EXISTS idx_csi300_cache_refresh_runs_latest
+                    ON csi300_cache_refresh_runs(created_at DESC, run_id DESC);
+                CREATE INDEX IF NOT EXISTS idx_csi300_cache_refresh_items_claim
+                    ON csi300_cache_refresh_items(run_id, status, ts_code);
+                """
+            )
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(signal_events)").fetchall()
+            }
+            if "origin" not in columns:
+                connection.execute(
+                    "ALTER TABLE signal_events ADD COLUMN origin TEXT NOT NULL DEFAULT 'legacy'"
+                )
+            research_run_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(research_runs)").fetchall()
+            }
+            if "input_snapshot_json" not in research_run_columns:
+                connection.execute("ALTER TABLE research_runs ADD COLUMN input_snapshot_json TEXT")
+            notification_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(notifications)").fetchall()
+            }
+            if "dedupe_key" not in notification_columns:
+                connection.execute("ALTER TABLE notifications ADD COLUMN dedupe_key TEXT")
+            market_ranking_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(market_ranking_items)").fetchall()
+            }
+            for column in ("industry_name", "industry_source", "industry_checked_at"):
+                if column not in market_ranking_columns:
+                    connection.execute(f"ALTER TABLE market_ranking_items ADD COLUMN {column} TEXT")
+            csi300_refresh_run_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(csi300_cache_refresh_runs)"
+                ).fetchall()
+            }
+            if "total_count" not in csi300_refresh_run_columns:
+                connection.execute(
+                    """ALTER TABLE csi300_cache_refresh_runs
+                    ADD COLUMN total_count INTEGER NOT NULL DEFAULT 300
+                    CHECK (total_count = 300)"""
+                )
+            connection.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe_key
+                ON notifications(dedupe_key) WHERE dedupe_key IS NOT NULL"""
+            )
+            connection.commit()
+
+    @staticmethod
+    def _timestamp(value: datetime) -> str:
+        return value.isoformat()
+
+    @staticmethod
+    def _parse_timestamp(value: str) -> datetime:
+        return datetime.fromisoformat(value)
+
+    def upsert_securities(self, securities: Iterable[Security]) -> int:
+        records = list(securities)
+        if not records:
+            return 0
+        now = datetime.now().isoformat()
+        with self._connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO securities (ts_code, name, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET
+                    name = excluded.name,
+                    updated_at = excluded.updated_at
+                """,
+                [(item.ts_code, item.name, now) for item in records],
+            )
+            connection.commit()
+        return len(records)
+
+    def upsert_sources(self, sources: Iterable[SourceReference]) -> int:
+        records = list(sources)
+        if not records:
+            return 0
+        now = datetime.now().isoformat()
+        with self._connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO sources (
+                    source_id, source_type, title, published_at, url, excerpt, stored_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_id) DO UPDATE SET
+                    source_type = excluded.source_type,
+                    title = excluded.title,
+                    published_at = excluded.published_at,
+                    url = excluded.url,
+                    excerpt = excluded.excerpt,
+                    stored_at = excluded.stored_at
+                """,
+                [
+                    (
+                        item.source_id,
+                        item.source_type,
+                        item.title,
+                        self._timestamp(item.published_at),
+                        str(item.url) if item.url else None,
+                        item.excerpt,
+                        now,
+                    )
+                    for item in records
+                ],
+            )
+            connection.commit()
+        return len(records)
+
+    def update_source_url(self, source_id: str, url: str) -> bool:
+        """Attach one verified public URL to an existing source only."""
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE sources
+                SET url = ?, stored_at = ?
+                WHERE source_id = ? AND (url IS NULL OR TRIM(url) = '')
+                """,
+                (url, datetime.now().isoformat(), source_id),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
+    def upsert_daily_bars(self, bars: Iterable[DailyBar]) -> int:
+        records = list(bars)
+        if not records:
+            return 0
+        with self._connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO daily_bars (
+                    ts_code, traded_at, open, high, low, close, volume, source_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ts_code, traded_at) DO UPDATE SET
+                    open = excluded.open,
+                    high = excluded.high,
+                    low = excluded.low,
+                    close = excluded.close,
+                    volume = excluded.volume,
+                    source_id = excluded.source_id
+                """,
+                [
+                    (
+                        item.ts_code,
+                        self._timestamp(item.traded_at),
+                        item.open,
+                        item.high,
+                        item.low,
+                        item.close,
+                        item.volume,
+                        item.source_id,
+                    )
+                    for item in records
+                ],
+            )
+            connection.commit()
+        return len(records)
+
+    def get_intraday_bars(self, ts_code: str, *, period: str, session_date: date) -> list[IntradayBar]:
+        if period not in {"1", "5", "15", "30", "60"}:
+            raise ValueError("intraday period is invalid")
+        with self._connection() as connection:
+            known = connection.execute("SELECT 1 FROM securities WHERE ts_code = ?", (ts_code,)).fetchone()
+            if known is None:
+                raise KeyError(f"unknown security: {ts_code}")
+            try:
+                rows = connection.execute(
+                    """SELECT ts_code, period, traded_at, open, high, low, close, volume, source_id
+                    FROM intraday_bars WHERE ts_code = ? AND period = ? AND substr(traded_at, 1, 10) = ?
+                    ORDER BY traded_at ASC""",
+                    (ts_code, period, session_date.isoformat()),
+                ).fetchall()
+            except sqlite3.OperationalError as error:
+                if "no such table: intraday_bars" not in str(error).lower():
+                    raise
+                rows = []
+        return [IntradayBar(
+            ts_code=row["ts_code"], period=row["period"], traded_at=self._parse_timestamp(row["traded_at"]),
+            open=row["open"], high=row["high"], low=row["low"], close=row["close"],
+            volume=row["volume"], source_id=row["source_id"],
+        ) for row in rows]
+
+    def get_latest_intraday_session_date(self, ts_code: str, *, period: str) -> date | None:
+        if period not in {"1", "5", "15", "30", "60"}:
+            raise ValueError("intraday period is invalid")
+        with self._connection() as connection:
+            known = connection.execute("SELECT 1 FROM securities WHERE ts_code = ?", (ts_code,)).fetchone()
+            if known is None:
+                raise KeyError(f"unknown security: {ts_code}")
+            try:
+                row = connection.execute(
+                    """SELECT substr(traded_at, 1, 10) AS session_date FROM intraday_bars
+                    WHERE ts_code = ? AND period = ? ORDER BY traded_at DESC LIMIT 1""",
+                    (ts_code, period),
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                if "no such table: intraday_bars" not in str(error).lower():
+                    raise
+                row = None
+        return date.fromisoformat(row["session_date"]) if row is not None else None
+
+    def replace_intraday_bars(self, bars: Sequence[IntradayBar], *, checked_at: datetime) -> int:
+        records = list(bars)
+        if not records:
+            raise ValueError("intraday bars must not be empty")
+        identity = {(item.ts_code, item.period, item.traded_at.date()) for item in records}
+        if len(identity) != 1:
+            raise ValueError("intraday bars must share code, period, and session date")
+        ts_code, period, session_date = next(iter(identity))
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    "DELETE FROM intraday_bars WHERE ts_code = ? AND period = ? AND substr(traded_at, 1, 10) = ?",
+                    (ts_code, period, session_date.isoformat()),
+                )
+                connection.executemany(
+                    """INSERT INTO intraday_bars (ts_code, period, traded_at, open, high, low, close, volume, source_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [(item.ts_code, item.period, self._timestamp(item.traded_at), item.open, item.high, item.low,
+                      item.close, item.volume, item.source_id) for item in records],
+                )
+                connection.execute(
+                    """INSERT INTO intraday_cache_status (ts_code, period, session_date, state, checked_at, as_of, error_code)
+                    VALUES (?, ?, ?, 'available', ?, ?, NULL)
+                    ON CONFLICT(ts_code, period, session_date) DO UPDATE SET
+                    state = 'available', checked_at = excluded.checked_at, as_of = excluded.as_of, error_code = NULL""",
+                    (ts_code, period, session_date.isoformat(), self._timestamp(checked_at), self._timestamp(records[-1].traded_at)),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return len(records)
+
+    def record_intraday_cache_failure(self, ts_code: str, *, period: str, session_date: date, checked_at: datetime, error_code: str) -> None:
+        if period not in {"1", "5", "15", "30", "60"}:
+            raise ValueError("intraday period is invalid")
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO intraday_cache_status (ts_code, period, session_date, state, checked_at, as_of, error_code)
+                VALUES (?, ?, ?, 'unavailable', ?, NULL, ?)
+                ON CONFLICT(ts_code, period, session_date) DO UPDATE SET
+                state = 'unavailable', checked_at = excluded.checked_at, error_code = excluded.error_code""",
+                (ts_code, period, session_date.isoformat(), self._timestamp(checked_at), self._safe_error_code(error_code) or "provider_request_failed"),
+            )
+            connection.commit()
+
+    def get_intraday_cache_status(self, ts_code: str, *, period: str, session_date: date) -> IntradayCacheStatus:
+        with self._connection() as connection:
+            try:
+                row = connection.execute(
+                    "SELECT state, checked_at, as_of, error_code FROM intraday_cache_status WHERE ts_code = ? AND period = ? AND session_date = ?",
+                    (ts_code, period, session_date.isoformat()),
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                if "no such table: intraday_cache_status" not in str(error).lower():
+                    raise
+                row = None
+        if row is None:
+            return IntradayCacheStatus("data_missing", ts_code, period, session_date.isoformat(), None, None, None)
+        return IntradayCacheStatus(
+            row["state"], ts_code, period, session_date.isoformat(), self._parse_timestamp(row["checked_at"]),
+            self._parse_timestamp(row["as_of"]) if row["as_of"] else None, row["error_code"],
+        )
+
+    def list_securities(self) -> list[Security]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT ts_code, name FROM securities ORDER BY ts_code"
+            ).fetchall()
+        return [Security(ts_code=row["ts_code"], name=row["name"]) for row in rows]
+
+    # --- CSI 300 universe ------------------------------------------------
+    def replace_csi300_constituents(
+        self, constituents: Sequence[Csi300Constituent], *, source: SourceReference, synced_at: datetime,
+    ) -> None:
+        """Atomically retain one complete, source-backed 300-member directory."""
+
+        records = list(constituents)
+        codes = [item.ts_code for item in records]
+        if len(records) != 300:
+            raise ValueError("CSI 300 directory must contain exactly 300 members")
+        if len(set(codes)) != 300:
+            raise ValueError("CSI 300 directory must contain exactly 300 unique members")
+        if source.source_type != "market":
+            raise ValueError("CSI 300 directory source must be a market source")
+        if any(item.source_id != source.source_id for item in records):
+            raise ValueError("CSI 300 directory source identity is inconsistent")
+        as_of = max(item.as_of for item in records)
+        stored_at = datetime.now().isoformat()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    """INSERT INTO sources (source_id, source_type, title, published_at, url, excerpt, stored_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source_id) DO UPDATE SET source_type=excluded.source_type,
+                    title=excluded.title, published_at=excluded.published_at, url=excluded.url,
+                    excerpt=excluded.excerpt, stored_at=excluded.stored_at""",
+                    (source.source_id, source.source_type, source.title, self._timestamp(source.published_at),
+                     str(source.url) if source.url else None, source.excerpt, stored_at),
+                )
+                connection.executemany(
+                    """INSERT INTO securities (ts_code, name, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(ts_code) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at""",
+                    [(item.ts_code, item.name, self._timestamp(synced_at)) for item in records],
+                )
+                connection.execute("DELETE FROM csi300_constituents")
+                connection.executemany(
+                    """INSERT INTO csi300_constituents (ts_code, name, as_of, source_id, synced_at)
+                    VALUES (?, ?, ?, ?, ?)""",
+                    [(item.ts_code, item.name, self._timestamp(item.as_of), item.source_id,
+                      self._timestamp(synced_at)) for item in records],
+                )
+                connection.execute(
+                    """INSERT INTO csi300_universe_status
+                    (status_id, status, checked_at, as_of, source_id, error_code)
+                    VALUES (1, 'available', ?, ?, ?, NULL)
+                    ON CONFLICT(status_id) DO UPDATE SET status='available', checked_at=excluded.checked_at,
+                    as_of=excluded.as_of, source_id=excluded.source_id, error_code=NULL""",
+                    (self._timestamp(synced_at), self._timestamp(as_of), source.source_id),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+    def list_csi300_constituents(self) -> list[Csi300Constituent]:
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    "SELECT ts_code, name, as_of, source_id FROM csi300_constituents ORDER BY ts_code"
+                ).fetchall()
+            except sqlite3.OperationalError as error:
+                if "no such table: csi300_constituents" not in str(error).lower():
+                    raise
+                rows = []
+        return [Csi300Constituent(
+            ts_code=row["ts_code"], name=row["name"],
+            as_of=self._parse_timestamp(row["as_of"]), source_id=row["source_id"],
+        ) for row in rows]
+
+    def record_csi300_universe_failure(self, *, error_code: str, checked_at: datetime) -> None:
+        try:
+            safe_error = self._safe_error_code(error_code) or "provider_request_failed"
+        except ValueError:
+            safe_error = "provider_request_failed"
+        if safe_error not in {"provider_request_failed", "invalid_response", "provider_unavailable"}:
+            safe_error = "provider_request_failed"
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO csi300_universe_status
+                (status_id, status, checked_at, as_of, source_id, error_code)
+                VALUES (1, 'unavailable', ?, NULL, NULL, ?)
+                ON CONFLICT(status_id) DO UPDATE SET status='unavailable', checked_at=excluded.checked_at,
+                error_code=excluded.error_code""",
+                (self._timestamp(checked_at), safe_error),
+            )
+            connection.commit()
+
+    def get_csi300_universe_status(self) -> Csi300UniverseStatus:
+        with self._connection() as connection:
+            try:
+                row = connection.execute(
+                    "SELECT status, checked_at, as_of, source_id, error_code FROM csi300_universe_status WHERE status_id=1"
+                ).fetchone()
+                count = int(connection.execute("SELECT COUNT(*) AS total FROM csi300_constituents").fetchone()["total"])
+            except sqlite3.OperationalError as error:
+                if "no such table" not in str(error).lower():
+                    raise
+                row = None
+                count = 0
+        if row is None:
+            return Csi300UniverseStatus("data_missing", None, None, None, count, None)
+        return Csi300UniverseStatus(
+            row["status"], self._parse_timestamp(row["checked_at"]),
+            self._parse_timestamp(row["as_of"]) if row["as_of"] else None,
+            row["source_id"], count, row["error_code"],
+        )
+
+    # --- CSI 300 research-cache refresh ledger -------------------------
+    @staticmethod
+    def _csi300_cache_refresh_run_from_row(row: sqlite3.Row) -> Csi300CacheRefreshRun:
+        return Csi300CacheRefreshRun(
+            run_id=row["run_id"],
+            universe_source_id=row["universe_source_id"],
+            universe_snapshot_hash=row["universe_snapshot_hash"],
+            member_count=int(row["member_count"]),
+            total_count=(
+                int(row["total_count"])
+                if "total_count" in row.keys()
+                else int(row["member_count"])
+            ),
+            status=row["status"],
+            succeeded_count=int(row["succeeded_count"]),
+            partial_count=int(row["partial_count"]),
+            failed_count=int(row["failed_count"]),
+            skipped_count=int(row["skipped_count"]),
+            created_at=SQLiteRepository._parse_timestamp(row["created_at"]),
+            started_at=(
+                SQLiteRepository._parse_timestamp(row["started_at"])
+                if row["started_at"] else None
+            ),
+            completed_at=(
+                SQLiteRepository._parse_timestamp(row["completed_at"])
+                if row["completed_at"] else None
+            ),
+            updated_at=SQLiteRepository._parse_timestamp(row["updated_at"]),
+            lease_owner=row["lease_owner"],
+            lease_expires_at=(
+                SQLiteRepository._parse_timestamp(row["lease_expires_at"])
+                if row["lease_expires_at"] else None
+            ),
+            error_code=row["error_code"],
+        )
+
+    @staticmethod
+    def _csi300_cache_refresh_item_from_row(row: sqlite3.Row) -> Csi300CacheRefreshItem:
+        return Csi300CacheRefreshItem(
+            run_id=row["run_id"],
+            ts_code=row["ts_code"],
+            name=row["name"],
+            status=row["status"],
+            attempt_count=int(row["attempt_count"]),
+            daily_state=row["daily_state"],
+            financial_state=row["financial_state"],
+            industry_state=row["industry_state"],
+            valuation_state=row["valuation_state"],
+            risk_state=row["risk_state"],
+            scorecard_recalculated=bool(row["scorecard_recalculated"]),
+            error_code=row["error_code"],
+            started_at=(
+                SQLiteRepository._parse_timestamp(row["started_at"])
+                if row["started_at"] else None
+            ),
+            completed_at=(
+                SQLiteRepository._parse_timestamp(row["completed_at"])
+                if row["completed_at"] else None
+            ),
+            updated_at=SQLiteRepository._parse_timestamp(row["updated_at"]),
+            lease_owner=row["lease_owner"],
+            lease_expires_at=(
+                SQLiteRepository._parse_timestamp(row["lease_expires_at"])
+                if row["lease_expires_at"] else None
+            ),
+        )
+
+    @staticmethod
+    def _validate_csi300_cache_refresh_identity(
+        run_id: str, universe_source_id: str, universe_snapshot_hash: str
+    ) -> None:
+        for label, value in (
+            ("run_id", run_id),
+            ("universe_source_id", universe_source_id),
+        ):
+            if (
+                not isinstance(value, str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", value)
+            ):
+                raise ValueError(f"{label} must be a short safe identifier")
+        if not re.fullmatch(r"[a-f0-9]{64}", universe_snapshot_hash):
+            raise ValueError("universe_snapshot_hash must be a lowercase SHA-256 digest")
+
+    @staticmethod
+    def _validate_lease_owner(lease_owner: str) -> str:
+        if (
+            not isinstance(lease_owner, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", lease_owner)
+        ):
+            raise ValueError("lease_owner must be a short safe identifier")
+        return lease_owner
+
+    def create_csi300_cache_refresh_run(
+        self,
+        run_id: str,
+        members: Sequence[Csi300Constituent],
+        universe_source_id: str,
+        universe_snapshot_hash: str,
+        created_at: datetime,
+    ) -> Csi300CacheRefreshRun:
+        """Atomically freeze one verified 300-member refresh run.
+
+        Member validation happens before the active-run lookup so malformed
+        requests can never be hidden by an already queued job.
+        """
+
+        self._validate_csi300_cache_refresh_identity(
+            run_id, universe_source_id, universe_snapshot_hash
+        )
+        records = list(members)
+        if len(records) != 300:
+            raise ValueError("CSI 300 cache refresh requires exactly 300 members")
+        if any(not isinstance(item, Csi300Constituent) for item in records):
+            raise ValueError("CSI 300 cache refresh members must be verified constituents")
+        codes = [item.ts_code for item in records]
+        if len(set(codes)) != 300:
+            raise ValueError("CSI 300 cache refresh requires 300 unique members")
+        if any(item.source_id != universe_source_id for item in records):
+            raise ValueError("CSI 300 cache refresh member source is inconsistent")
+
+        timestamp = self._timestamp(created_at)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                active = connection.execute(
+                    """SELECT * FROM csi300_cache_refresh_runs
+                    WHERE status IN ('queued', 'running')
+                    ORDER BY created_at ASC, run_id ASC LIMIT 1"""
+                ).fetchone()
+                if active is not None:
+                    connection.commit()
+                    return self._csi300_cache_refresh_run_from_row(active)
+                connection.execute(
+                    """INSERT INTO csi300_cache_refresh_runs (
+                        run_id, universe_source_id, universe_snapshot_hash, member_count, total_count,
+                        status, succeeded_count, partial_count, failed_count, skipped_count,
+                        created_at, started_at, completed_at, updated_at,
+                        lease_owner, lease_expires_at, error_code
+                    ) VALUES (?, ?, ?, 300, 300, 'queued', 0, 0, 0, 0, ?, NULL, NULL, ?, NULL, NULL, NULL)""",
+                    (run_id, universe_source_id, universe_snapshot_hash, timestamp, timestamp),
+                )
+                connection.executemany(
+                    """INSERT INTO csi300_cache_refresh_items (
+                        run_id, ts_code, name, status, attempt_count,
+                        daily_state, financial_state, industry_state, valuation_state, risk_state,
+                        scorecard_recalculated, error_code, started_at, completed_at, updated_at,
+                        lease_owner, lease_expires_at
+                    ) VALUES (?, ?, ?, 'pending', 0, 'pending', 'pending', 'pending', 'pending',
+                        'pending', 0, NULL, NULL, NULL, ?, NULL, NULL)""",
+                    [(run_id, item.ts_code, item.name, timestamp) for item in records],
+                )
+                row = connection.execute(
+                    "SELECT * FROM csi300_cache_refresh_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return self._csi300_cache_refresh_run_from_row(row)
+
+    def get_csi300_cache_refresh_run(self, run_id: str) -> Csi300CacheRefreshRun | None:
+        with self._connection() as connection:
+            try:
+                row = connection.execute(
+                    "SELECT * FROM csi300_cache_refresh_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                if "no such table: csi300_cache_refresh_runs" not in str(error).lower():
+                    raise
+                row = None
+        return self._csi300_cache_refresh_run_from_row(row) if row is not None else None
+
+    def get_latest_csi300_cache_refresh_run(self) -> Csi300CacheRefreshRun | None:
+        with self._connection() as connection:
+            try:
+                row = connection.execute(
+                    """SELECT * FROM csi300_cache_refresh_runs
+                    ORDER BY created_at DESC, run_id DESC LIMIT 1"""
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                if "no such table: csi300_cache_refresh_runs" not in str(error).lower():
+                    raise
+                row = None
+        return self._csi300_cache_refresh_run_from_row(row) if row is not None else None
+
+    def list_csi300_cache_refresh_items(self, run_id: str) -> list[Csi300CacheRefreshItem]:
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    """SELECT * FROM csi300_cache_refresh_items
+                    WHERE run_id = ? ORDER BY ts_code ASC""",
+                    (run_id,),
+                ).fetchall()
+            except sqlite3.OperationalError as error:
+                if "no such table: csi300_cache_refresh_items" not in str(error).lower():
+                    raise
+                rows = []
+        return [self._csi300_cache_refresh_item_from_row(row) for row in rows]
+
+    def claim_next_csi300_cache_refresh_item(
+        self,
+        run_id: str,
+        lease_owner: str,
+        now: datetime,
+        lease_seconds: int,
+    ) -> Csi300CacheRefreshItem | None:
+        """Atomically lease one pending item without contacting a provider."""
+
+        lease_owner = self._validate_lease_owner(lease_owner)
+        if (
+            not isinstance(lease_seconds, int)
+            or isinstance(lease_seconds, bool)
+            or lease_seconds <= 0
+        ):
+            raise ValueError("lease_seconds must be a positive integer")
+        now_text = self._timestamp(now)
+        expires_text = self._timestamp(now + timedelta(seconds=lease_seconds))
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                run = connection.execute(
+                    "SELECT * FROM csi300_cache_refresh_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if run is None:
+                    connection.commit()
+                    return None
+                if run["status"] not in {"queued", "running"}:
+                    connection.commit()
+                    return None
+                pending = connection.execute(
+                    """SELECT ts_code FROM csi300_cache_refresh_items
+                    WHERE run_id = ? AND status = 'pending'
+                    ORDER BY ts_code ASC LIMIT 1""",
+                    (run_id,),
+                ).fetchone()
+                if pending is None:
+                    connection.commit()
+                    return None
+                cursor = connection.execute(
+                    """UPDATE csi300_cache_refresh_items SET
+                        status = 'running', attempt_count = attempt_count + 1,
+                        started_at = ?, completed_at = NULL, updated_at = ?,
+                        lease_owner = ?, lease_expires_at = ?, error_code = NULL
+                    WHERE run_id = ? AND ts_code = ? AND status = 'pending'""",
+                    (
+                        now_text, now_text, lease_owner, expires_text,
+                        run_id, pending["ts_code"],
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    connection.rollback()
+                    return None
+                connection.execute(
+                    """UPDATE csi300_cache_refresh_runs SET
+                        status = 'running', started_at = COALESCE(started_at, ?),
+                        updated_at = ?, lease_owner = ?, lease_expires_at = ?, error_code = NULL
+                    WHERE run_id = ? AND status IN ('queued', 'running')""",
+                    (now_text, now_text, lease_owner, expires_text, run_id),
+                )
+                row = connection.execute(
+                    """SELECT * FROM csi300_cache_refresh_items
+                    WHERE run_id = ? AND ts_code = ?""",
+                    (run_id, pending["ts_code"]),
+                ).fetchone()
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return self._csi300_cache_refresh_item_from_row(row)
+
+    def finish_csi300_cache_refresh_item(
+        self,
+        run_id: str,
+        ts_code: str,
+        status: str,
+        domain_states: dict[str, str],
+        scorecard_recalculated: bool,
+        error_code: str | None,
+        completed_at: datetime,
+    ) -> Csi300CacheRefreshItem:
+        terminal_statuses = {"succeeded", "partial", "failed", "skipped"}
+        if status not in terminal_statuses:
+            raise ValueError("item status must be succeeded, partial, failed, or skipped")
+        expected_domains = {"daily", "financial", "industry", "valuation", "risk"}
+        if not isinstance(domain_states, dict) or set(domain_states) != expected_domains:
+            raise ValueError("domain states must contain exactly daily, financial, industry, valuation, and risk")
+        allowed_domain_states = {
+            "pending", "succeeded", "partial", "failed", "skipped",
+            "available", "unavailable", "data_missing", "not_applicable",
+        }
+        if any(value not in allowed_domain_states for value in domain_states.values()):
+            raise ValueError("domain states contain an unsupported value")
+        if not isinstance(scorecard_recalculated, bool):
+            raise ValueError("scorecard_recalculated must be a boolean")
+        error_code = self._safe_error_code(error_code)
+        if status == "failed" and error_code is None:
+            raise ValueError("failed items require an error_code")
+        if status in {"succeeded", "skipped"} and error_code is not None:
+            raise ValueError("successful or skipped items may not have an error_code")
+        completed_text = self._timestamp(completed_at)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = connection.execute(
+                    """UPDATE csi300_cache_refresh_items SET
+                        status = ?, daily_state = ?, financial_state = ?, industry_state = ?,
+                        valuation_state = ?, risk_state = ?, scorecard_recalculated = ?,
+                        error_code = ?, completed_at = ?, updated_at = ?,
+                        lease_owner = NULL, lease_expires_at = NULL
+                    WHERE run_id = ? AND ts_code = ? AND status = 'running'""",
+                    (
+                        status, domain_states["daily"], domain_states["financial"],
+                        domain_states["industry"], domain_states["valuation"],
+                        domain_states["risk"], int(scorecard_recalculated), error_code,
+                        completed_text, completed_text, run_id, ts_code,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise KeyError(f"unknown or unclaimed CSI 300 cache refresh item: {ts_code}")
+                counts = connection.execute(
+                    """SELECT
+                        SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded_count,
+                        SUM(CASE WHEN status = 'partial' THEN 1 ELSE 0 END) AS partial_count,
+                        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+                        SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_count
+                    FROM csi300_cache_refresh_items WHERE run_id = ?""",
+                    (run_id,),
+                ).fetchone()
+                connection.execute(
+                    """UPDATE csi300_cache_refresh_runs SET
+                        succeeded_count = ?, partial_count = ?, failed_count = ?, skipped_count = ?,
+                        updated_at = ?
+                    WHERE run_id = ?""",
+                    (
+                        int(counts["succeeded_count"] or 0), int(counts["partial_count"] or 0),
+                        int(counts["failed_count"] or 0), int(counts["skipped_count"] or 0),
+                        completed_text, run_id,
+                    ),
+                )
+                row = connection.execute(
+                    """SELECT * FROM csi300_cache_refresh_items
+                    WHERE run_id = ? AND ts_code = ?""",
+                    (run_id, ts_code),
+                ).fetchone()
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return self._csi300_cache_refresh_item_from_row(row)
+
+    def request_stop_csi300_cache_refresh_run(
+        self, run_id: str, stopped_at: datetime
+    ) -> Csi300CacheRefreshRun:
+        stopped_text = self._timestamp(stopped_at)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT * FROM csi300_cache_refresh_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"unknown CSI 300 cache refresh run: {run_id}")
+                if row["status"] in {"queued", "running"}:
+                    connection.execute(
+                        """UPDATE csi300_cache_refresh_runs SET
+                            status = 'stopped', completed_at = ?, updated_at = ?,
+                            lease_owner = NULL, lease_expires_at = NULL, error_code = NULL
+                        WHERE run_id = ? AND status IN ('queued', 'running')""",
+                        (stopped_text, stopped_text, run_id),
+                    )
+                    row = connection.execute(
+                        "SELECT * FROM csi300_cache_refresh_runs WHERE run_id = ?", (run_id,)
+                    ).fetchone()
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return self._csi300_cache_refresh_run_from_row(row)
+
+    def resume_csi300_cache_refresh_run(
+        self,
+        run_id: str,
+        resumed_at: datetime,
+        stale_before: datetime,
+    ) -> Csi300CacheRefreshRun:
+        resumed_text = self._timestamp(resumed_at)
+        stale_text = self._timestamp(stale_before)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT * FROM csi300_cache_refresh_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"unknown CSI 300 cache refresh run: {run_id}")
+                if row["status"] == "completed":
+                    raise ValueError("completed run cannot be resumed")
+                if row["status"] not in {"stopped", "partial", "failed", "running"}:
+                    raise ValueError("only stopped, partial, failed, or stale running runs can be resumed")
+                run_lease_is_live = (
+                    row["lease_expires_at"] is not None
+                    and row["lease_expires_at"] > stale_text
+                )
+                live_item = connection.execute(
+                    """SELECT 1 FROM csi300_cache_refresh_items
+                    WHERE run_id = ? AND status = 'running'
+                      AND lease_expires_at IS NOT NULL AND lease_expires_at > ?
+                    LIMIT 1""",
+                    (run_id, stale_text),
+                ).fetchone()
+                if run_lease_is_live or live_item is not None:
+                    raise Csi300CacheRefreshLeaseActiveError(
+                        "CSI 300 refresh has a live lease"
+                    )
+                connection.execute(
+                    """UPDATE csi300_cache_refresh_items SET
+                        status = 'pending', updated_at = ?, lease_owner = NULL,
+                        lease_expires_at = NULL, completed_at = NULL, error_code = NULL
+                    WHERE run_id = ? AND status = 'running'""",
+                    (resumed_text, run_id),
+                )
+                connection.execute(
+                    """UPDATE csi300_cache_refresh_runs SET
+                        status = 'queued', completed_at = NULL, updated_at = ?,
+                        lease_owner = NULL, lease_expires_at = NULL, error_code = NULL
+                    WHERE run_id = ?""",
+                    (resumed_text, run_id),
+                )
+                row = connection.execute(
+                    "SELECT * FROM csi300_cache_refresh_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return self._csi300_cache_refresh_run_from_row(row)
+
+    def complete_csi300_cache_refresh_run(
+        self, run_id: str, completed_at: datetime
+    ) -> Csi300CacheRefreshRun:
+        completed_text = self._timestamp(completed_at)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT * FROM csi300_cache_refresh_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"unknown CSI 300 cache refresh run: {run_id}")
+                counts = connection.execute(
+                    """SELECT
+                        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                        SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running_count,
+                        SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded_count,
+                        SUM(CASE WHEN status = 'partial' THEN 1 ELSE 0 END) AS partial_count,
+                        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+                        SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_count
+                    FROM csi300_cache_refresh_items WHERE run_id = ?""",
+                    (run_id,),
+                ).fetchone()
+                pending_count = int(counts["pending_count"] or 0)
+                running_count = int(counts["running_count"] or 0)
+                partial_count = int(counts["partial_count"] or 0)
+                failed_count = int(counts["failed_count"] or 0)
+                if pending_count or running_count:
+                    final_status = "partial"
+                    error_code = "unfinished_items"
+                elif partial_count or failed_count:
+                    final_status = "partial"
+                    error_code = "item_failures"
+                else:
+                    final_status = "completed"
+                    error_code = None
+                connection.execute(
+                    """UPDATE csi300_cache_refresh_runs SET
+                        status = ?, succeeded_count = ?, partial_count = ?, failed_count = ?,
+                        skipped_count = ?, completed_at = ?, updated_at = ?,
+                        lease_owner = NULL, lease_expires_at = NULL, error_code = ?
+                    WHERE run_id = ?""",
+                    (
+                        final_status, int(counts["succeeded_count"] or 0), partial_count,
+                        failed_count, int(counts["skipped_count"] or 0), completed_text,
+                        completed_text, error_code, run_id,
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM csi300_cache_refresh_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return self._csi300_cache_refresh_run_from_row(row)
+
+    # --- Searchable stock directory ------------------------------------
+    # The full directory is separate from market-data cache.  A stock can be
+    # searched and added before its first daily-bar synchronization.
+    def upsert_security_directory(self, securities: Iterable[Security]) -> int:
+        records = list(securities)
+        if not records:
+            return 0
+        now = datetime.now().isoformat()
+        with self._connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO security_directory (ts_code, name, exchange, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET
+                    name = excluded.name,
+                    exchange = excluded.exchange,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (item.ts_code, item.name, item.ts_code.rsplit(".", 1)[1], now)
+                    for item in records
+                ],
+            )
+            connection.commit()
+        return len(records)
+
+    def list_security_directory(self) -> list[Security]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT ts_code, name FROM security_directory ORDER BY ts_code"
+            ).fetchall()
+        return [Security(ts_code=row["ts_code"], name=row["name"]) for row in rows]
+
+    def count_security_directory(self) -> int:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS total FROM security_directory"
+            ).fetchone()
+        return int(row["total"])
+
+    # --- User watchlist -------------------------------------------------
+    # Watchlist rows intentionally do not reference ``securities``.  A user
+    # can add a valid exchange code before the next market-data sync provides
+    # its display name to the cache.
+    def upsert_watchlist_entry(self, entry: WatchlistEntry) -> WatchlistEntry:
+        """Create or update one user-managed watchlist entry.
+
+        ``added_at`` represents the original addition time.  Subsequent saves
+        update user-editable fields while preserving that timestamp, which
+        keeps the operation idempotent and makes UI retries safe.
+        """
+
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO watchlist (ts_code, name, enabled, added_at, notes)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET
+                    name = excluded.name,
+                    enabled = excluded.enabled,
+                    notes = excluded.notes
+                """,
+                (
+                    entry.ts_code,
+                    entry.name,
+                    int(entry.enabled),
+                    self._timestamp(entry.added_at),
+                    entry.notes,
+                ),
+            )
+            connection.commit()
+        return self.get_watchlist_entry(entry.ts_code)
+
+    def get_watchlist_entry(self, ts_code: str) -> WatchlistEntry:
+        """Return a watchlist entry or raise ``KeyError`` when it is absent."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT ts_code, name, enabled, added_at, notes
+                FROM watchlist WHERE ts_code = ?""",
+                (ts_code,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown watchlist security: {ts_code}")
+        return self._watchlist_entry_from_row(row)
+
+    def list_watchlist_entries(self, *, enabled_only: bool = False) -> list[WatchlistEntry]:
+        """List saved entries in stable code order, optionally only enabled ones."""
+
+        query = "SELECT ts_code, name, enabled, added_at, notes FROM watchlist"
+        parameters: tuple[object, ...] = ()
+        if enabled_only:
+            query += " WHERE enabled = ?"
+            parameters = (1,)
+        query += " ORDER BY ts_code ASC"
+        with self._connection() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [self._watchlist_entry_from_row(row) for row in rows]
+
+    def set_watchlist_enabled(self, ts_code: str, *, enabled: bool) -> WatchlistEntry:
+        """Enable or pause monitoring without altering the rest of the entry."""
+
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE watchlist SET enabled = ? WHERE ts_code = ?",
+                (int(enabled), ts_code),
+            )
+            connection.commit()
+        if cursor.rowcount != 1:
+            raise KeyError(f"unknown watchlist security: {ts_code}")
+        return self.get_watchlist_entry(ts_code)
+
+    def delete_watchlist_entry(self, ts_code: str) -> None:
+        """Remove a user entry. Historical signal events remain auditable."""
+
+        with self._connection() as connection:
+            cursor = connection.execute("DELETE FROM watchlist WHERE ts_code = ?", (ts_code,))
+            connection.commit()
+        if cursor.rowcount != 1:
+            raise KeyError(f"unknown watchlist security: {ts_code}")
+
+    @staticmethod
+    def _watchlist_entry_from_row(row: sqlite3.Row) -> WatchlistEntry:
+        return WatchlistEntry(
+            ts_code=row["ts_code"],
+            name=row["name"],
+            enabled=bool(row["enabled"]),
+            added_at=SQLiteRepository._parse_timestamp(row["added_at"]),
+            notes=row["notes"],
+        )
+
+    # --- Detected signal events ----------------------------------------
+    def upsert_signal_events(
+        self, events: Iterable[StockEvent], *, origin: str = "cache"
+    ) -> int:
+        """Persist detected events by stable ``event_id`` without duplication.
+
+        A rerun of a rule may enrich an existing event (for example with a
+        newer detection timestamp), so conflicts replace all event payload
+        fields while preserving the single primary-key row.
+        """
+
+        if origin not in {"cache", "demo", "legacy"}:
+            raise ValueError("origin must be cache, demo, or legacy")
+        records = list(events)
+        if not records:
+            return 0
+        with self._connection() as connection:
+            connection.executemany(
+                """
+                INSERT INTO signal_events (
+                    event_id, ts_code, name, event_type, occurred_at, detected_at,
+                    trigger_reason, trigger_value, source_ids_json, metadata_json, origin
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_id) DO UPDATE SET
+                    ts_code = excluded.ts_code,
+                    name = excluded.name,
+                    event_type = excluded.event_type,
+                    occurred_at = excluded.occurred_at,
+                    detected_at = excluded.detected_at,
+                    trigger_reason = excluded.trigger_reason,
+                    trigger_value = excluded.trigger_value,
+                    source_ids_json = excluded.source_ids_json,
+                    metadata_json = excluded.metadata_json,
+                    origin = excluded.origin
+                """,
+                [(*self._signal_event_values(item), origin) for item in records],
+            )
+            connection.commit()
+        return len(records)
+
+    def get_signal_event(self, event_id: str) -> StockEvent:
+        """Return one stored event or raise ``KeyError`` if it does not exist."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM signal_events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown signal event: {event_id}")
+        return self._stock_event_from_row(row)
+
+    def list_signal_events(
+        self,
+        *,
+        ts_code: str | None = None,
+        origin: str | None = None,
+        limit: int | None = None,
+    ) -> list[StockEvent]:
+        """Read signal events newest-first, optionally for one security."""
+
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be a positive integer")
+        query = "SELECT * FROM signal_events"
+        parameters: list[object] = []
+        conditions: list[str] = []
+        if ts_code is not None:
+            conditions.append("ts_code = ?")
+            parameters.append(ts_code)
+        if origin is not None:
+            if origin not in {"cache", "demo", "legacy"}:
+                raise ValueError("origin must be cache, demo, or legacy")
+            conditions.append("origin = ?")
+            parameters.append(origin)
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        query += " ORDER BY occurred_at DESC, event_id DESC"
+        if limit is not None:
+            query += " LIMIT ?"
+            parameters.append(limit)
+        with self._connection() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [self._stock_event_from_row(row) for row in rows]
+
+    def save_signal_rule_config(self, config: SignalRuleConfig) -> SignalRuleConfig:
+        """Persist the single active deterministic-rule configuration."""
+
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO signal_rule_config (config_id, config_json, updated_at)
+                VALUES (1, ?, ?)
+                ON CONFLICT(config_id) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at""",
+                (config.model_dump_json(), datetime.now().isoformat()),
+            )
+            connection.commit()
+        return config
+
+    def load_signal_rule_config(self) -> SignalRuleConfig:
+        """Load the active configuration or return validated defaults."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT config_json FROM signal_rule_config WHERE config_id = 1"
+            ).fetchone()
+        return (
+            SignalRuleConfig.model_validate_json(row["config_json"])
+            if row is not None
+            else SignalRuleConfig()
+        )
+
+    # --- Research snapshots, scorecards, and notifications -----------------
+    # The JSON records preserve the exact policy output that an LLM later sees;
+    # database columns are only the indexed fields required for lookups.
+    def save_financial_snapshot(self, ts_code: str, snapshot: FinancialSnapshot) -> None:
+        if snapshot.source_id == "":
+            raise ValueError("financial snapshot requires a source ID")
+        self._assert_sources_exist([snapshot.source_id])
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO financial_snapshots (ts_code, snapshot_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET snapshot_json = excluded.snapshot_json,
+                    updated_at = excluded.updated_at""",
+                (ts_code, snapshot.model_dump_json(), datetime.now().isoformat()),
+            )
+            connection.commit()
+
+    def persist_financial_refresh(
+        self,
+        ts_code: str,
+        snapshot: FinancialSnapshot,
+        source: SourceReference,
+        status: SourceStatus,
+    ) -> None:
+        """Atomically persist one successful source, snapshot, and endpoint status."""
+
+        if snapshot.source_id != source.source_id or status.source_ids != (source.source_id,):
+            raise ValueError("financial refresh source IDs are inconsistent")
+        now = datetime.now().isoformat()
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO sources (source_id, source_type, title, published_at, url, excerpt, stored_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_id) DO UPDATE SET source_type=excluded.source_type,
+                    title=excluded.title, published_at=excluded.published_at,
+                    url=excluded.url, excerpt=excluded.excerpt, stored_at=excluded.stored_at""",
+                (source.source_id, source.source_type, source.title, self._timestamp(source.published_at),
+                 str(source.url) if source.url else None, source.excerpt, now),
+            )
+            connection.execute(
+                """INSERT INTO financial_snapshots (ts_code, snapshot_json, updated_at)
+                VALUES (?, ?, ?) ON CONFLICT(ts_code) DO UPDATE SET
+                    snapshot_json=excluded.snapshot_json, updated_at=excluded.updated_at""",
+                (ts_code, snapshot.model_dump_json(), now),
+            )
+            connection.execute(
+                """INSERT INTO source_statuses (ts_code, domain, provider, endpoint, status_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(ts_code, domain, provider, endpoint) DO UPDATE SET
+                    status_json=excluded.status_json, updated_at=excluded.updated_at""",
+                (status.ts_code, status.domain.value, status.provider, status.endpoint, status.model_dump_json(), now),
+            )
+            connection.commit()
+
+    def get_financial_snapshot(self, ts_code: str) -> FinancialSnapshot | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT snapshot_json FROM financial_snapshots WHERE ts_code = ?", (ts_code,)
+            ).fetchone()
+        return FinancialSnapshot.model_validate_json(row["snapshot_json"]) if row else None
+
+    def save_industry_profile(self, profile: IndustryProfile) -> None:
+        self._assert_sources_exist([profile.source_id])
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO industry_profiles (ts_code, profile_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET profile_json = excluded.profile_json,
+                    updated_at = excluded.updated_at""",
+                (profile.ts_code, profile.model_dump_json(), datetime.now().isoformat()),
+            )
+            connection.commit()
+
+    def get_industry_profile(self, ts_code: str) -> IndustryProfile | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT profile_json FROM industry_profiles WHERE ts_code = ?", (ts_code,)
+            ).fetchone()
+        return IndustryProfile.model_validate_json(row["profile_json"]) if row else None
+
+    def list_verified_industry_profiles(self) -> list[IndustryProfile]:
+        """Return only source-backed industry classifications kept in SQLite.
+
+        This deliberately reads the industry evidence store, rather than any
+        watchlist metadata.  A user-supplied watchlist name is never evidence
+        for an issuer's industry or for a peer comparison.
+        """
+
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT profile_json FROM industry_profiles ORDER BY ts_code"
+            ).fetchall()
+            known_source_ids = {
+                row["source_id"] for row in connection.execute("SELECT source_id FROM sources")
+            }
+        return [
+            profile
+            for row in rows
+            for profile in (IndustryProfile.model_validate_json(row["profile_json"]),)
+            if profile.source_verified and profile.source_id in known_source_ids
+        ]
+
+    def save_peer_industry_profile(self, profile: IndustryProfile) -> None:
+        """Persist the canonical taxonomy used only for peer comparisons."""
+
+        self._assert_sources_exist([profile.source_id])
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO peer_industry_profiles (ts_code, profile_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET profile_json = excluded.profile_json,
+                    updated_at = excluded.updated_at""",
+                (profile.ts_code, profile.model_dump_json(), datetime.now().isoformat()),
+            )
+            connection.commit()
+
+    def get_peer_industry_profile(self, ts_code: str) -> IndustryProfile | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT profile_json FROM peer_industry_profiles WHERE ts_code = ?", (ts_code,)
+            ).fetchone()
+        return IndustryProfile.model_validate_json(row["profile_json"]) if row else None
+
+    def list_verified_peer_industry_profiles(self) -> list[IndustryProfile]:
+        """Return one source-consistent taxonomy universe for valuation peers."""
+
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT profile_json FROM peer_industry_profiles ORDER BY ts_code"
+            ).fetchall()
+            known_source_ids = {
+                row["source_id"] for row in connection.execute("SELECT source_id FROM sources")
+            }
+        return [
+            profile
+            for row in rows
+            for profile in (IndustryProfile.model_validate_json(row["profile_json"]),)
+            if profile.source_verified and profile.source_id in known_source_ids
+        ]
+
+    def _assert_sources_exist(self, source_ids: Sequence[str]) -> None:
+        ids = list(dict.fromkeys(source_ids))
+        if not ids:
+            return
+        with self._connection() as connection:
+            placeholders = ", ".join("?" for _ in ids)
+            rows = connection.execute(
+                f"SELECT source_id FROM sources WHERE source_id IN ({placeholders})", ids
+            ).fetchall()
+        known = {row["source_id"] for row in rows}
+        missing = [source_id for source_id in ids if source_id not in known]
+        if missing:
+            raise ValueError("unresolvable source IDs: " + ", ".join(missing))
+
+    def save_valuation_snapshot(self, snapshot: ValuationSnapshot) -> None:
+        self._assert_sources_exist(snapshot.source_ids)
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO valuation_snapshots (ts_code, snapshot_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET snapshot_json = excluded.snapshot_json,
+                    updated_at = excluded.updated_at""",
+                (snapshot.ts_code, snapshot.model_dump_json(), datetime.now().isoformat()),
+            )
+            connection.commit()
+
+    def get_valuation_snapshot(self, ts_code: str) -> ValuationSnapshot | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT snapshot_json FROM valuation_snapshots WHERE ts_code = ?", (ts_code,)
+            ).fetchone()
+        return ValuationSnapshot.model_validate_json(row["snapshot_json"]) if row else None
+
+    def has_resolvable_sources(self, source_ids: Sequence[str]) -> bool:
+        """Whether every cited source ID still resolves in the local audit store."""
+
+        ids = list(dict.fromkeys(source_ids))
+        if not ids:
+            return False
+        with self._connection() as connection:
+            placeholders = ", ".join("?" for _ in ids)
+            count = connection.execute(
+                f"SELECT COUNT(*) AS count FROM sources WHERE source_id IN ({placeholders})", ids
+            ).fetchone()["count"]
+        return count == len(ids)
+
+    def save_source_status(self, status: SourceStatus) -> None:
+        self._assert_sources_exist(status.source_ids)
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO source_statuses (
+                    ts_code, domain, provider, endpoint, status_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ts_code, domain, provider, endpoint) DO UPDATE SET
+                    status_json = excluded.status_json, updated_at = excluded.updated_at""",
+                (
+                    status.ts_code, status.domain.value, status.provider, status.endpoint,
+                    status.model_dump_json(), datetime.now().isoformat(),
+                ),
+            )
+            connection.commit()
+
+    def list_source_statuses(self, ts_code: str) -> list[SourceStatus]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT status_json FROM source_statuses WHERE ts_code = ? ORDER BY domain, provider, endpoint",
+                (ts_code,),
+            ).fetchall()
+        return [SourceStatus.model_validate_json(row["status_json"]) for row in rows]
+
+    def upsert_verified_events(self, events: Iterable[VerifiedEvent]) -> int:
+        records = list(events)
+        self._assert_sources_exist([item.source_id for item in records])
+        if not records:
+            return 0
+        with self._connection() as connection:
+            connection.executemany(
+                """INSERT INTO verified_events (
+                    event_id, ts_code, kind, occurred_at, source_id, event_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_id) DO UPDATE SET kind = excluded.kind,
+                    occurred_at = excluded.occurred_at, source_id = excluded.source_id,
+                    event_json = excluded.event_json, updated_at = excluded.updated_at""",
+                [
+                    (item.event_id, item.ts_code, item.kind, self._timestamp(item.occurred_at),
+                     item.source_id, item.model_dump_json(), datetime.now().isoformat())
+                    for item in records
+                ],
+            )
+            connection.commit()
+        return len(records)
+
+    def list_verified_events(self, ts_code: str, *, limit: int = 50) -> list[VerifiedEvent]:
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT event_json FROM verified_events WHERE ts_code = ?
+                ORDER BY occurred_at DESC, event_id DESC LIMIT ?""", (ts_code, limit)
+            ).fetchall()
+        return [VerifiedEvent.model_validate_json(row["event_json"]) for row in rows]
+
+    def upsert_verified_risk_penalties(
+        self,
+        ts_code: str,
+        penalties: Iterable[VerifiedRiskPenalty],
+    ) -> int:
+        """Save only source-resolvable, explicitly verified soft-risk facts.
+
+        The risk fact intentionally contains no symbol itself, so the repository
+        owns the symbol scope.  Hard risks are saved in ``RiskSnapshot`` and are
+        never converted into a second, additive deduction here.
+        """
+
+        records = list(penalties)
+        self._assert_sources_exist([item.source_id for item in records])
+        if not records:
+            return 0
+        with self._connection() as connection:
+            connection.executemany(
+                """INSERT INTO verified_risk_penalties (
+                    ts_code, code, source_id, penalty_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(ts_code, code, source_id) DO UPDATE SET
+                    penalty_json = excluded.penalty_json,
+                    updated_at = excluded.updated_at""",
+                [
+                    (
+                        ts_code,
+                        item.code,
+                        item.source_id,
+                        item.model_dump_json(),
+                        datetime.now().isoformat(),
+                    )
+                    for item in records
+                ],
+            )
+            connection.commit()
+        return len(records)
+
+    def list_verified_risk_penalties(self, ts_code: str) -> list[VerifiedRiskPenalty]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT penalty_json FROM verified_risk_penalties WHERE ts_code = ?
+                ORDER BY code ASC, source_id ASC""",
+                (ts_code,),
+            ).fetchall()
+        records = [VerifiedRiskPenalty.model_validate_json(row["penalty_json"]) for row in rows]
+        self._assert_sources_exist([item.source_id for item in records])
+        return records
+
+    def save_risk_snapshot(self, snapshot: RiskSnapshot) -> None:
+        self._assert_sources_exist(snapshot.source_ids)
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO risk_snapshots (ts_code, snapshot_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET snapshot_json = excluded.snapshot_json,
+                    updated_at = excluded.updated_at""",
+                (snapshot.ts_code, snapshot.model_dump_json(), datetime.now().isoformat()),
+            )
+            connection.commit()
+
+    def get_risk_snapshot(self, ts_code: str) -> RiskSnapshot | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT snapshot_json FROM risk_snapshots WHERE ts_code = ?", (ts_code,)
+            ).fetchone()
+        return RiskSnapshot.model_validate_json(row["snapshot_json"]) if row else None
+
+    def save_scorecards(self, scorecards: Iterable[ResearchScorecard]) -> int:
+        records = list(scorecards)
+        if not records:
+            return 0
+        values = self._scorecard_values(records)
+        with self._connection() as connection:
+            self._insert_scorecards(connection, values)
+            connection.commit()
+        return len(records)
+
+    def _scorecard_values(self, records: Sequence[ResearchScorecard]) -> list[tuple[object, ...]]:
+        """Validate scorecard provenance and render the rows for one write unit."""
+
+        causal_source_ids: list[str] = []
+        for item in records:
+            causal_source_ids.extend(item.source_ids)
+            causal_source_ids.extend(item.risk_penalty_source_ids)
+            causal_source_ids.extend(flag.source_id for flag in item.hard_risk_flags)
+            for detail in item.factor_details.values():
+                factor_source_ids = detail.get("source_ids")
+                if isinstance(factor_source_ids, str):
+                    causal_source_ids.append(factor_source_ids)
+                elif isinstance(factor_source_ids, Sequence):
+                    causal_source_ids.extend(factor_source_ids)
+        self._assert_sources_exist(causal_source_ids)
+        now = datetime.now().isoformat()
+        values: list[tuple[object, ...]] = []
+        for item in records:
+            scorecard_id = f"scorecard-{item.ts_code}-{item.as_of:%Y%m%d%H%M%S}-{item.style.value}"
+            values.append((
+                scorecard_id, item.ts_code, self._timestamp(item.as_of), item.style.value,
+                item.model_dump_json(), now,
+            ))
+        return values
+
+    @staticmethod
+    def _insert_scorecards(connection: sqlite3.Connection, values: Sequence[tuple[object, ...]]) -> None:
+        if not values:
+            return
+        connection.executemany(
+            """INSERT INTO research_scorecards (
+                scorecard_id, ts_code, as_of, style, scorecard_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ts_code, as_of, style) DO UPDATE SET
+                scorecard_json = excluded.scorecard_json, created_at = excluded.created_at""",
+            values,
+        )
+
+    @staticmethod
+    def _validate_notification(notification: Notification) -> None:
+        if notification.dedupe_key is not None and (
+            not notification.dedupe_key or len(notification.dedupe_key) > 256
+        ):
+            raise ValueError("dedupe_key must be a non-empty string up to 256 characters")
+
+    def _insert_notification(
+        self, connection: sqlite3.Connection, notification: Notification,
+    ) -> Notification:
+        """Insert one pre-built notification without committing the current transaction."""
+
+        self._validate_notification(notification)
+        cursor = connection.execute(
+            """INSERT OR IGNORE INTO notifications (
+                notification_id, ts_code, category, title, body, created_at, read_at, dedupe_key
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)""",
+            (
+                notification.notification_id, notification.ts_code, notification.category,
+                notification.title, notification.body, self._timestamp(notification.created_at),
+                notification.dedupe_key,
+            ),
+        )
+        if notification.dedupe_key is None or cursor.rowcount == 1:
+            return notification
+        row = connection.execute(
+            "SELECT * FROM notifications WHERE dedupe_key = ?", (notification.dedupe_key,)
+        ).fetchone()
+        if row is None:  # defensive: a malformed legacy index must not masquerade as success
+            raise RuntimeError("notification dedupe conflict has no stored notification")
+        return self._notification_from_row(row, created=False)
+
+    def save_scorecards_and_notifications(
+        self,
+        scorecards: Iterable[ResearchScorecard],
+        notifications: Iterable[Notification],
+    ) -> int:
+        """Atomically persist one scan's scorecards and notification intents.
+
+        A cache-scan retry must recompute its original candidate/rating/risk
+        intents when delivery fails.  Therefore scorecards and their derived
+        notifications deliberately share one SQLite transaction: an insertion
+        error rolls back every scorecard update and every earlier notification
+        insertion from this call.  The return value counts only newly-created,
+        deduplicated notification rows.
+        """
+
+        records = list(scorecards)
+        intents = list(notifications)
+        values = self._scorecard_values(records) if records else []
+        for notification in intents:
+            self._validate_notification(notification)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._insert_scorecards(connection, values)
+                created = sum(
+                    int(self._insert_notification(connection, notification).created)
+                    for notification in intents
+                )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+        return created
+
+    def list_latest_scorecards(self, *, limit: int | None = None) -> list[ResearchScorecard]:
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be a positive integer")
+        query = """
+            SELECT scorecard_json FROM research_scorecards AS card
+            WHERE created_at = (
+                SELECT MAX(inner_card.created_at) FROM research_scorecards AS inner_card
+                WHERE inner_card.ts_code = card.ts_code AND inner_card.style = card.style
+            )
+            ORDER BY as_of DESC, ts_code ASC
+        """
+        parameters: list[object] = []
+        if limit is not None:
+            query += " LIMIT ?"
+            parameters.append(limit)
+        with self._connection() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [ResearchScorecard.model_validate_json(row["scorecard_json"]) for row in rows]
+
+    def save_research_run(
+        self,
+        brief: ResearchBrief,
+        *,
+        model_name: str,
+        prompt_version: str = "tradingagents-lite-v1",
+        scorecard_id: str | None = None,
+    ) -> str:
+        run_id = uuid.uuid4().hex
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO research_runs (
+                    run_id, ts_code, scorecard_id, model_name, prompt_version, brief_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run_id, brief.event.ts_code, scorecard_id, model_name, prompt_version,
+                    brief.model_dump_json(), self._timestamp(brief.generated_at),
+                ),
+            )
+            connection.commit()
+        return run_id
+
+    @staticmethod
+    def _scorecard_id_for(scorecard: ResearchScorecard) -> str:
+        return (
+            f"scorecard-{scorecard.ts_code}-{scorecard.as_of:%Y%m%d%H%M%S}-"
+            f"{scorecard.style.value}"
+        )
+
+    @staticmethod
+    def _source_ids_cited_by_brief(brief: ResearchBrief) -> set[str]:
+        source_ids = set(brief.event.source_ids)
+        for assessment in brief.assessments:
+            source_ids.update(assessment.evidence_ids)
+            for claim in assessment.claim_evidence:
+                source_ids.update(claim.evidence_ids)
+        return source_ids
+
+    @classmethod
+    def _snapshot_from_context(
+        cls, brief: ResearchBrief, context: Any
+    ) -> ResearchRunInputSnapshot:
+        """Validate a brief only against its frozen context before writing."""
+
+        required = (
+            "scorecard_id", "scorecard_snapshot", "scorecard_source", "event", "sources",
+            "resolved_source_ids", "unresolved_source_ids", "data_gaps",
+        )
+        if any(not hasattr(context, name) for name in required):
+            raise ValueError("research context is missing immutable snapshot fields")
+        try:
+            scorecard = ResearchScorecard.model_validate_json(context.scorecard_snapshot)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("research context has an invalid scorecard snapshot") from exc
+        if context.scorecard_id != cls._scorecard_id_for(scorecard):
+            raise ValueError("research context scorecard identity does not match its snapshot")
+        if brief.event.model_dump(mode="json") != context.event.model_dump(mode="json"):
+            raise ValueError("research brief event does not match its frozen context event")
+        try:
+            scorecard_source = SourceReference.model_validate(context.scorecard_source)
+            sources = tuple(SourceReference.model_validate(item) for item in tuple(context.sources))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("research context has an invalid snapshot source") from exc
+        source_ids = tuple(item.source_id for item in sources)
+        if len(source_ids) != len(set(source_ids)):
+            raise ValueError("research context snapshot sources must be unique")
+        expected_derived_id = (
+            f"derived-scorecard-{scorecard.ts_code}-{scorecard.as_of:%Y%m%d%H%M%S}-"
+            f"{scorecard.style.value}"
+        )
+        if scorecard_source.source_id != expected_derived_id or expected_derived_id not in source_ids:
+            raise ValueError("research context snapshot is missing its derived scorecard source")
+        snapshot_source_ids = set(source_ids)
+        if sources[source_ids.index(expected_derived_id)].model_dump(mode="json") != scorecard_source.model_dump(mode="json"):
+            raise ValueError("research context derived source differs from its same-ID snapshot source")
+        # The derived source is a deterministic rendering, not caller-provided
+        # prose.  Its regeneration performs no I/O and guards the archive from
+        # a forged scorecard excerpt with a legitimate-looking source ID.
+        from finscope.services.scorecard_research import _derived_scorecard_source
+
+        regenerated_source = _derived_scorecard_source(
+            scorecard,
+            data_gaps=tuple(context.data_gaps),
+            unresolved_source_ids=tuple(context.unresolved_source_ids),
+        )
+        if scorecard_source.model_dump(mode="json") != regenerated_source.model_dump(mode="json"):
+            raise ValueError("research context derived source cannot be regenerated from its frozen facts")
+        if not set(context.event.source_ids).issubset(snapshot_source_ids):
+            raise ValueError("research context event cites a source missing from its snapshot")
+        if not set(context.resolved_source_ids).issubset(snapshot_source_ids):
+            raise ValueError("research context resolved source is missing from its snapshot")
+        if set(context.resolved_source_ids) & set(context.unresolved_source_ids):
+            raise ValueError("research context source cannot be both resolved and unresolved")
+        if set(context.unresolved_source_ids) & snapshot_source_ids:
+            raise ValueError("research context unresolved source must not have an embedded source record")
+        unknown = sorted(cls._source_ids_cited_by_brief(brief) - snapshot_source_ids)
+        if unknown:
+            raise ValueError("research brief cites a source missing from its snapshot: " + ", ".join(unknown))
+        return ResearchRunInputSnapshot(
+            scorecard_id=context.scorecard_id, scorecard=scorecard, sources=sources,
+            resolved_source_ids=tuple(context.resolved_source_ids),
+            unresolved_source_ids=tuple(context.unresolved_source_ids), data_gaps=tuple(context.data_gaps),
+        )
+
+    def save_scorecard_research_run(
+        self, brief: ResearchBrief, *, context: Any, model_name: str,
+        prompt_version: str = "tradingagents-lite-v1",
+    ) -> str:
+        """Persist a successful LLM run with frozen scorecard/source inputs."""
+
+        snapshot = self._snapshot_from_context(brief, context)
+        run_id = uuid.uuid4().hex
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO research_runs (
+                    run_id, ts_code, scorecard_id, model_name, prompt_version, brief_json,
+                    input_snapshot_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (run_id, brief.event.ts_code, snapshot.scorecard_id, model_name, prompt_version,
+                 brief.model_dump_json(), snapshot.model_dump_json(), self._timestamp(brief.generated_at)),
+            )
+            connection.commit()
+        return run_id
+
+    @classmethod
+    def _research_run_from_row(cls, row: sqlite3.Row) -> ArchivedResearchRun:
+        snapshot: ResearchRunInputSnapshot | None = None
+        raw_snapshot = row["input_snapshot_json"]
+        if raw_snapshot is None:
+            snapshot_state: Literal["valid", "legacy_missing", "invalid"] = "legacy_missing"
+        else:
+            try:
+                snapshot = ResearchRunInputSnapshot.model_validate_json(raw_snapshot)
+            except (TypeError, ValueError):
+                snapshot_state = "invalid"
+            else:
+                snapshot_state = "valid"
+        return ArchivedResearchRun(
+            run_id=row["run_id"], ts_code=row["ts_code"], scorecard_id=row["scorecard_id"],
+            brief=ResearchBrief.model_validate_json(row["brief_json"]),
+            model_name=row["model_name"], prompt_version=row["prompt_version"],
+            created_at=cls._parse_timestamp(row["created_at"]), snapshot=snapshot,
+            snapshot_state=snapshot_state,
+        )
+
+    def list_scorecard_research_runs(
+        self, *, ts_code: str | None = None, limit: int = 50
+    ) -> list[ArchivedResearchRun]:
+        """List history newest-first without resolving mutable current sources."""
+
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        query = "SELECT * FROM research_runs"
+        parameters: list[object] = []
+        if ts_code is not None:
+            query += " WHERE ts_code = ?"
+            parameters.append(ts_code)
+        query += " ORDER BY created_at DESC, run_id DESC LIMIT ?"
+        parameters.append(limit)
+        with self._connection() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [self._research_run_from_row(row) for row in rows]
+
+    def get_scorecard_research_run(self, run_id: str) -> ArchivedResearchRun:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM research_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown research run: {run_id}")
+        return self._research_run_from_row(row)
+
+    def delete_scorecard_research_run(self, run_id: str) -> None:
+        """Delete one local research archive without touching its referenced facts.
+
+        Research runs keep their input snapshot in the same row.  Daily bars,
+        scorecards, sources, notifications, and all other research runs are
+        deliberately independent records and must remain intact.
+        """
+
+        with self._connection() as connection:
+            cursor = connection.execute("DELETE FROM research_runs WHERE run_id = ?", (run_id,))
+            connection.commit()
+        if cursor.rowcount != 1:
+            raise KeyError(f"unknown research run: {run_id}")
+
+    @staticmethod
+    def _scheduled_scan_key(*, scope: str, style: str, trading_date: str) -> tuple[str, str, str]:
+        """Validate the stable, human-readable identity of a scheduled job."""
+
+        if any(not isinstance(value, str) or not value.strip() for value in (scope, style, trading_date)):
+            raise ValueError("scope, style, and trading_date must be non-empty strings")
+        scope = scope.strip().lower()
+        style = style.strip().lower()
+        trading_date = trading_date.strip()
+        if any(not re.fullmatch(r"[a-z0-9_]+", value) for value in (scope, style)):
+            raise ValueError("scope and style must use lowercase letters, digits, or underscores")
+        try:
+            datetime.strptime(trading_date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError("trading_date must use YYYY-MM-DD") from exc
+        return scope, style, trading_date
+
+    @staticmethod
+    def _safe_error_code(error_code: str | None) -> str | None:
+        """Keep provider details out of a durable scan ledger."""
+
+        if error_code is None:
+            return None
+        if (
+            not isinstance(error_code, str)
+            or not error_code
+            or len(error_code) > 80
+            or any(character not in "abcdefghijklmnopqrstuvwxyz0123456789_" for character in error_code)
+        ):
+            raise ValueError("error_code must be lowercase letters, digits, or underscores")
+        return error_code
+
+    @staticmethod
+    def _scheduled_scan_from_row(row: sqlite3.Row) -> ScheduledScanRun:
+        return ScheduledScanRun(
+            run_id=row["run_id"], scope=row["scope"], style=row["style"],
+            trading_date=row["trading_date"], status=row["status"],
+            started_at=SQLiteRepository._parse_timestamp(row["started_at"]),
+            completed_at=(
+                SQLiteRepository._parse_timestamp(row["completed_at"])
+                if row["completed_at"] else None
+            ),
+            scanned_count=int(row["scanned_count"]), candidate_count=int(row["candidate_count"]),
+            notification_count=int(row["notification_count"]), attempt_count=int(row["attempt_count"]),
+            error_code=row["error_code"],
+        )
+
+    def claim_scheduled_scan(
+        self,
+        *,
+        scope: str,
+        style: str,
+        trading_date: str,
+        retry_stale_after: timedelta | None = None,
+        retry_failed: bool = False,
+        now: datetime | None = None,
+    ) -> ScheduledScanRun | None:
+        """Atomically claim one scan job, or return ``None`` when it is unavailable.
+
+        Succeeded and skipped jobs are immutable for their identity. A failed
+        job may be retried only with explicit ``retry_failed=True``. A running
+        job is left alone by default; passing a positive ``retry_stale_after``
+        permits an atomic takeover only after its lease is old enough. Every
+        retry receives a new run ID, fencing a superseded worker from finishing
+        a later claim.
+        """
+
+        scope, style, trading_date = self._scheduled_scan_key(
+            scope=scope, style=style, trading_date=trading_date,
+        )
+        if retry_stale_after is not None and retry_stale_after <= timedelta(0):
+            raise ValueError("retry_stale_after must be positive")
+        started_at = now or datetime.now()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    """SELECT * FROM scheduled_scan_runs
+                    WHERE scope = ? AND style = ? AND trading_date = ?""",
+                    (scope, style, trading_date),
+                ).fetchone()
+                if row is None:
+                    run = ScheduledScanRun(
+                        run_id=uuid.uuid4().hex, scope=scope, style=style,
+                        trading_date=trading_date, status="running", started_at=started_at,
+                        completed_at=None, scanned_count=0, candidate_count=0,
+                        notification_count=0, attempt_count=1,
+                    )
+                    connection.execute(
+                        """INSERT INTO scheduled_scan_runs (
+                            run_id, scope, style, trading_date, status, started_at, completed_at,
+                            scanned_count, candidate_count, notification_count, attempt_count, error_code
+                        ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, 1, NULL)""",
+                        (run.run_id, run.scope, run.style, run.trading_date, run.status,
+                         self._timestamp(run.started_at)),
+                    )
+                    connection.commit()
+                    return run
+
+                current = self._scheduled_scan_from_row(row)
+                should_retry_failed = current.status == "failed" and retry_failed
+                should_takeover_running = current.status == "running" and retry_stale_after is not None
+                if not should_retry_failed and not should_takeover_running:
+                    connection.commit()
+                    return None
+                if should_takeover_running and started_at - current.started_at < retry_stale_after:
+                    connection.commit()
+                    return None
+
+                run = ScheduledScanRun(
+                    run_id=uuid.uuid4().hex, scope=scope, style=style,
+                    trading_date=trading_date, status="running", started_at=started_at,
+                    completed_at=None, scanned_count=0, candidate_count=0,
+                    notification_count=0, attempt_count=current.attempt_count + 1,
+                )
+                cursor = connection.execute(
+                    """UPDATE scheduled_scan_runs SET
+                        run_id = ?, status = 'running', started_at = ?, completed_at = NULL,
+                        scanned_count = 0, candidate_count = 0, notification_count = 0,
+                        attempt_count = ?, error_code = NULL
+                    WHERE scope = ? AND style = ? AND trading_date = ?
+                      AND run_id = ? AND status = ?""",
+                    (run.run_id, self._timestamp(run.started_at), run.attempt_count,
+                     scope, style, trading_date, current.run_id, current.status),
+                )
+                if cursor.rowcount != 1:
+                    connection.rollback()
+                    return None
+                connection.commit()
+                return run
+            except Exception:
+                connection.rollback()
+                raise
+
+    def finish_scheduled_scan(
+        self,
+        run_id: str,
+        *,
+        status: Literal["succeeded", "skipped", "failed"],
+        scanned_count: int = 0,
+        candidate_count: int = 0,
+        notification_count: int = 0,
+        error_code: str | None = None,
+        now: datetime | None = None,
+    ) -> ScheduledScanRun:
+        """Finalize an active claim with audited counts and a safe error code."""
+
+        if status not in {"succeeded", "skipped", "failed"}:
+            raise ValueError("scheduled scan status must be succeeded, skipped, or failed")
+        if any(not isinstance(count, int) or isinstance(count, bool) or count < 0 for count in (
+            scanned_count, candidate_count, notification_count,
+        )):
+            raise ValueError("scheduled scan counts must be non-negative integers")
+        error_code = self._safe_error_code(error_code)
+        if status == "failed" and error_code is None:
+            raise ValueError("failed scheduled scans require an error_code")
+        if status == "succeeded" and error_code is not None:
+            raise ValueError("succeeded scheduled scans may not have an error_code")
+        completed_at = now or datetime.now()
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """UPDATE scheduled_scan_runs SET
+                    status = ?, completed_at = ?, scanned_count = ?, candidate_count = ?,
+                    notification_count = ?, error_code = ?
+                WHERE run_id = ? AND status = 'running'""",
+                (status, self._timestamp(completed_at), scanned_count, candidate_count,
+                 notification_count, error_code, run_id),
+            )
+            if cursor.rowcount != 1:
+                connection.rollback()
+                raise KeyError(f"unknown or superseded scheduled scan run: {run_id}")
+            row = connection.execute(
+                "SELECT * FROM scheduled_scan_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            connection.commit()
+        return self._scheduled_scan_from_row(row)
+
+    def get_scheduled_scan_run(self, run_id: str) -> ScheduledScanRun:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM scheduled_scan_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown scheduled scan run: {run_id}")
+        return self._scheduled_scan_from_row(row)
+
+    def get_scheduled_scan_run_for_key(
+        self, *, scope: str, style: str, trading_date: str
+    ) -> ScheduledScanRun | None:
+        """Return the current ledger row for one normalized scan identity."""
+
+        scope, style, trading_date = self._scheduled_scan_key(
+            scope=scope, style=style, trading_date=trading_date,
+        )
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT * FROM scheduled_scan_runs
+                WHERE scope = ? AND style = ? AND trading_date = ?""",
+                (scope, style, trading_date),
+            ).fetchone()
+        return self._scheduled_scan_from_row(row) if row is not None else None
+
+    def latest_scheduled_scan_run(self, *, scope: str | None = None) -> ScheduledScanRun | None:
+        query = "SELECT * FROM scheduled_scan_runs"
+        parameters: tuple[str, ...] = ()
+        if scope is not None:
+            query += " WHERE scope = ?"
+            parameters = (scope,)
+        query += " ORDER BY started_at DESC, run_id DESC LIMIT 1"
+        with self._connection() as connection:
+            row = connection.execute(query, parameters).fetchone()
+        return self._scheduled_scan_from_row(row) if row is not None else None
+
+    def list_scheduled_scan_runs(
+        self, *, scope: str | None = None, limit: int = 50
+    ) -> list[ScheduledScanRun]:
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        query = "SELECT * FROM scheduled_scan_runs"
+        parameters: list[object] = []
+        if scope is not None:
+            query += " WHERE scope = ?"
+            parameters.append(scope)
+        query += " ORDER BY started_at DESC, run_id DESC LIMIT ?"
+        parameters.append(limit)
+        with self._connection() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [self._scheduled_scan_from_row(row) for row in rows]
+
+    @staticmethod
+    def _notification_from_row(row: sqlite3.Row, *, created: bool = True) -> Notification:
+        return Notification(
+            notification_id=row["notification_id"], ts_code=row["ts_code"],
+            category=row["category"], title=row["title"], body=row["body"],
+            created_at=SQLiteRepository._parse_timestamp(row["created_at"]),
+            read_at=(
+                SQLiteRepository._parse_timestamp(row["read_at"])
+                if row["read_at"] else None
+            ),
+            dedupe_key=row["dedupe_key"], created=created,
+        )
+
+    def add_notification(
+        self, *, ts_code: str, category: str, title: str, body: str, dedupe_key: str | None = None,
+    ) -> Notification:
+        """Store a notification, idempotently when a non-null key is supplied.
+
+        Calls without ``dedupe_key`` preserve legacy append-only behavior.
+        Calls with a key return the existing record and ``created=False`` if a
+        previous delivery already used that key.
+        """
+
+        notification = Notification(
+            notification_id=uuid.uuid4().hex, ts_code=ts_code, category=category,
+            title=title, body=body, created_at=datetime.now(), dedupe_key=dedupe_key,
+        )
+        with self._connection() as connection:
+            stored = self._insert_notification(connection, notification)
+            connection.commit()
+        return stored
+
+    def list_notifications(self, *, unread_only: bool = False, limit: int = 50) -> list[Notification]:
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        query = "SELECT * FROM notifications"
+        if unread_only:
+            query += " WHERE read_at IS NULL"
+        query += " ORDER BY created_at DESC LIMIT ?"
+        with self._connection() as connection:
+            rows = connection.execute(query, (limit,)).fetchall()
+        return [self._notification_from_row(row) for row in rows]
+
+    def mark_notification_read(self, notification_id: str) -> bool:
+        """Mark one existing notification read.
+
+        Returns ``True`` when this call changed an unread row and ``False``
+        when the notification was already read.  An unknown identifier remains
+        a caller error, rather than being silently treated as a read record.
+        """
+
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE notifications SET read_at = ? WHERE notification_id = ? AND read_at IS NULL",
+                (datetime.now().isoformat(), notification_id),
+            )
+            if cursor.rowcount == 1:
+                connection.commit()
+                return True
+            row = connection.execute(
+                "SELECT 1 FROM notifications WHERE notification_id = ?", (notification_id,)
+            ).fetchone()
+            connection.commit()
+        if row is None:
+            raise KeyError(f"unknown notification: {notification_id}")
+        return False
+
+    def mark_research_completion_notification_read(self, run_id: str) -> Notification:
+        """Acknowledge the durable completion notification associated with one brief."""
+
+        dedupe_key = f"research-complete:{run_id}"
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM notifications WHERE dedupe_key = ?", (dedupe_key,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown research completion notification: {run_id}")
+            if row["read_at"] is None:
+                connection.execute(
+                    "UPDATE notifications SET read_at = ? WHERE notification_id = ?",
+                    (datetime.now().isoformat(), row["notification_id"]),
+                )
+                row = connection.execute(
+                    "SELECT * FROM notifications WHERE notification_id = ?", (row["notification_id"],)
+                ).fetchone()
+            connection.commit()
+        return self._notification_from_row(row)
+
+    def mark_all_notifications_read(self) -> int:
+        """Mark every unread local notification read and return the changed count.
+
+        The single guarded UPDATE makes repeated UI clicks safe: already-read
+        rows are not touched and a second request returns zero.
+        """
+
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE notifications SET read_at = ? WHERE read_at IS NULL",
+                (datetime.now().isoformat(),),
+            )
+            connection.commit()
+        return int(cursor.rowcount)
+
+    @staticmethod
+    def _signal_event_values(event: StockEvent) -> tuple[object, ...]:
+        return (
+            event.event_id,
+            event.ts_code,
+            event.name,
+            event.event_type.value,
+            SQLiteRepository._timestamp(event.occurred_at),
+            SQLiteRepository._timestamp(event.detected_at),
+            event.trigger_reason,
+            event.trigger_value,
+            json.dumps(event.source_ids, ensure_ascii=False),
+            json.dumps(event.metadata, ensure_ascii=False, sort_keys=True),
+        )
+
+    @staticmethod
+    def _stock_event_from_row(row: sqlite3.Row) -> StockEvent:
+        return StockEvent(
+            event_id=row["event_id"],
+            ts_code=row["ts_code"],
+            name=row["name"],
+            event_type=row["event_type"],
+            occurred_at=SQLiteRepository._parse_timestamp(row["occurred_at"]),
+            detected_at=SQLiteRepository._parse_timestamp(row["detected_at"]),
+            trigger_reason=row["trigger_reason"],
+            trigger_value=row["trigger_value"],
+            source_ids=json.loads(row["source_ids_json"]),
+            metadata=json.loads(row["metadata_json"]),
+        )
+
+    def count_daily_bars(self) -> int:
+        """Return the number of cached daily bars."""
+
+        with self._connection() as connection:
+            row = connection.execute("SELECT COUNT(*) AS total FROM daily_bars").fetchone()
+        return int(row["total"])
+
+    def latest_data_time(self) -> datetime | None:
+        """Return the most recent cached trading timestamp, if any."""
+
+        with self._connection() as connection:
+            row = connection.execute("SELECT MAX(traded_at) AS latest FROM daily_bars").fetchone()
+        return self._parse_timestamp(row["latest"]) if row and row["latest"] else None
+
+    def get_daily_bars(
+        self, ts_code: str, *, limit: int | None = None
+    ) -> list[DailyBar]:
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be a positive integer")
+        with self._connection() as connection:
+            known = connection.execute(
+                "SELECT 1 FROM securities WHERE ts_code = ?", (ts_code,)
+            ).fetchone()
+            if known is None:
+                raise KeyError(f"unknown security: {ts_code}")
+            query = """
+                SELECT ts_code, traded_at, open, high, low, close, volume, source_id
+                FROM daily_bars WHERE ts_code = ? ORDER BY traded_at ASC
+            """
+            rows = connection.execute(query, (ts_code,)).fetchall()
+        bars = [
+            DailyBar(
+                ts_code=row["ts_code"],
+                traded_at=self._parse_timestamp(row["traded_at"]),
+                open=row["open"],
+                high=row["high"],
+                low=row["low"],
+                close=row["close"],
+                volume=row["volume"],
+                source_id=row["source_id"],
+            )
+            for row in rows
+        ]
+        return bars[-limit:] if limit is not None else bars
+
+    def replace_market_rankings(
+        self, items: Sequence[MarketRankingItem], *, refreshed_at: datetime, source: str = "AKShare",
+    ) -> None:
+        """Atomically replace all four cached rankings after a validated refresh."""
+
+        types = ("gainers", "losers", "volume", "amount")
+        keys = [(item.ranking_type, item.rank) for item in items]
+        if not items or len(keys) != len(set(keys)):
+            raise ValueError("market ranking cache must contain unique items")
+        if any(item.ranking_type not in types or item.rank < 1 or item.rank > 10 for item in items):
+            raise ValueError("invalid market ranking item")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute("DELETE FROM market_ranking_items")
+                connection.executemany(
+                    """INSERT INTO market_ranking_items (
+                        ranking_type, rank, ts_code, name, latest_price, change_percent,
+                        volume, amount, as_of, refreshed_at, industry_name, industry_source,
+                        industry_checked_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [
+                        (
+                            item.ranking_type, item.rank, item.ts_code, item.name,
+                            item.latest_price, item.change_percent, item.volume, item.amount,
+                            self._timestamp(item.as_of), self._timestamp(refreshed_at),
+                            item.industry_name, item.industry_source,
+                            self._timestamp(item.industry_checked_at) if item.industry_checked_at else None,
+                        )
+                        for item in items
+                    ],
+                )
+                connection.execute(
+                    """INSERT INTO market_ranking_status (status_id, source, status, checked_at, error_code)
+                    VALUES (1, ?, 'available', ?, NULL)
+                    ON CONFLICT(status_id) DO UPDATE SET
+                        source = excluded.source, status = excluded.status,
+                        checked_at = excluded.checked_at, error_code = NULL""",
+                    (source, self._timestamp(refreshed_at)),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+    def record_market_rankings_failure(
+        self, *, error_code: str, checked_at: datetime, source: str = "AKShare",
+    ) -> None:
+        """Keep the last good cache while recording that the latest source call failed."""
+
+        safe_error = self._safe_error_code(error_code) or "provider_request_failed"
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO market_ranking_status (status_id, source, status, checked_at, error_code)
+                VALUES (1, ?, 'unavailable', ?, ?)
+                ON CONFLICT(status_id) DO UPDATE SET
+                    source = excluded.source, status = excluded.status,
+                    checked_at = excluded.checked_at, error_code = excluded.error_code""",
+                (source, self._timestamp(checked_at), safe_error),
+            )
+            connection.commit()
+
+    def get_market_rankings(self) -> MarketRankingsCache:
+        """Read the retained cache only; this method never contacts a provider."""
+
+        types = ("gainers", "losers", "volume", "amount")
+        with self._connection() as connection:
+            status = connection.execute("SELECT * FROM market_ranking_status WHERE status_id = 1").fetchone()
+            rows = connection.execute(
+                """SELECT ranking_type, rank, ts_code, name, latest_price, change_percent,
+                volume, amount, as_of, industry_name, industry_source, industry_checked_at
+                FROM market_ranking_items
+                ORDER BY ranking_type ASC, rank ASC"""
+            ).fetchall()
+        grouped: dict[str, list[MarketRankingItem]] = {ranking_type: [] for ranking_type in types}
+        for row in rows:
+            grouped[row["ranking_type"]].append(MarketRankingItem(
+                ranking_type=row["ranking_type"], rank=int(row["rank"]), ts_code=row["ts_code"],
+                name=row["name"], latest_price=float(row["latest_price"]),
+                change_percent=float(row["change_percent"]), volume=float(row["volume"]),
+                amount=float(row["amount"]), as_of=self._parse_timestamp(row["as_of"]),
+                industry_name=row["industry_name"], industry_source=row["industry_source"],
+                industry_checked_at=(
+                    self._parse_timestamp(row["industry_checked_at"])
+                    if row["industry_checked_at"] else None
+                ),
+            ))
+        if status is None:
+            return MarketRankingsCache("data_missing", "AKShare", None, None, {key: tuple(value) for key, value in grouped.items()})
+        return MarketRankingsCache(
+            state=status["status"], source=status["source"],
+            checked_at=self._parse_timestamp(status["checked_at"]), error_code=status["error_code"],
+            items={key: tuple(value) for key, value in grouped.items()},
+        )
+
+    def get_sources(
+        self, source_ids: Sequence[str] | None = None
+    ) -> list[SourceReference]:
+        with self._connection() as connection:
+            if source_ids is None:
+                rows = connection.execute(
+                    """SELECT source_id, source_type, title, published_at, url, excerpt
+                    FROM sources ORDER BY published_at ASC, source_id ASC"""
+                ).fetchall()
+            else:
+                ids = list(source_ids)
+                if not ids:
+                    return []
+                placeholders = ", ".join("?" for _ in ids)
+                fetched = connection.execute(
+                    f"""SELECT source_id, source_type, title, published_at, url, excerpt
+                    FROM sources WHERE source_id IN ({placeholders})""",
+                    ids,
+                ).fetchall()
+                by_id = {row["source_id"]: row for row in fetched}
+                missing = [source_id for source_id in ids if source_id not in by_id]
+                if missing:
+                    raise KeyError(f"unknown source IDs: {', '.join(missing)}")
+                rows = [by_id[source_id] for source_id in ids]
+        return [
+            SourceReference(
+                source_id=row["source_id"],
+                source_type=row["source_type"],
+                title=row["title"],
+                published_at=self._parse_timestamp(row["published_at"]),
+                url=row["url"],
+                excerpt=row["excerpt"],
+            )
+            for row in rows
+        ]
+
+    def start_sync_run(
+        self,
+        *,
+        symbols: Sequence[str],
+        start_date: str | None,
+        end_date: str | None,
+        provider_name: str,
+    ) -> SyncRun:
+        run = SyncRun(
+            run_id=uuid.uuid4().hex,
+            status="running",
+            started_at=datetime.now(),
+            completed_at=None,
+            symbols=tuple(symbols),
+            start_date=start_date,
+            end_date=end_date,
+            provider_name=provider_name,
+        )
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO sync_runs (
+                    run_id, status, started_at, completed_at, symbols_json, start_date,
+                    end_date, provider_name, error_code
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run.run_id,
+                    run.status,
+                    self._timestamp(run.started_at),
+                    None,
+                    json.dumps(run.symbols),
+                    run.start_date,
+                    run.end_date,
+                    run.provider_name,
+                    None,
+                ),
+            )
+            connection.commit()
+        return run
+
+    def finish_sync_run(self, run_id: str, *, error_code: str | None = None) -> SyncRun:
+        status = "failed" if error_code else "succeeded"
+        completed_at = datetime.now()
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """UPDATE sync_runs
+                SET status = ?, completed_at = ?, error_code = ?
+                WHERE run_id = ? AND status = 'running'""",
+                (status, self._timestamp(completed_at), error_code, run_id),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(f"unknown or completed sync run: {run_id}")
+            row = connection.execute(
+                "SELECT * FROM sync_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            connection.commit()
+        return self._sync_run_from_row(row)
+
+    def get_sync_run(self, run_id: str) -> SyncRun:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM sync_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown sync run: {run_id}")
+        return self._sync_run_from_row(row)
+
+    def latest_sync_run(self) -> SyncRun | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM sync_runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+        return self._sync_run_from_row(row) if row is not None else None
+
+    @classmethod
+    def _sync_run_from_row(cls, row: sqlite3.Row) -> SyncRun:
+        return SyncRun(
+            run_id=row["run_id"],
+            status=row["status"],
+            started_at=cls._parse_timestamp(row["started_at"]),
+            completed_at=(
+                cls._parse_timestamp(row["completed_at"])
+                if row["completed_at"]
+                else None
+            ),
+            symbols=tuple(json.loads(row["symbols_json"])),
+            start_date=row["start_date"],
+            end_date=row["end_date"],
+            provider_name=row["provider_name"],
+            error_code=row["error_code"],
+        )

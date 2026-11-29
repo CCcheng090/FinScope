@@ -1,0 +1,37 @@
+.stock-kline-chart__ohlc { align-items: center; gap: 12px 22px; }
+.stock-kline-chart__latest-close {
+  display: grid;
+  flex: 0 0 198px;
+  gap: 5px;
+  padding-right: 22px;
+  border-right: 1px solid #e7ecf3;
+}
+.stock-kline-chart__latest-close > span { color: #697a93; font-size: 12px; font-weight: 650; }
+.stock-kline-chart__latest-close > div { display: flex; align-items: baseline; gap: 9px; }
+.stock-kline-chart__latest-close strong { margin-left: 0; color: #283b57; font-size: 27px; font-variant-numeric: tabular-nums; line-height: 1; }
+.stock-kline-chart__daily-change { font-size: 14px; font-style: normal; font-weight: 700; font-variant-numeric: tabular-nums; }
+.stock-kline-chart__daily-change--up { color: #d74345; }
+.stock-kline-chart__daily-change--down { color: #1b9b6b; }
+.stock-kline-chart__daily-change--flat { color: #657897; }
+.stock-kline-chart__daily-change--uncovered { color: #9f6510; font-size: 12px; font-weight: 600; }
+.stock-kline-chart__market-facts {
+  display: grid;
+  flex: 1 1 540px;
+  grid-template-columns: repeat(5, minmax(78px, 1fr));
+  gap: 14px 20px;
+}
+.stock-kline-chart__market-facts > span { color: #697a93; font-size: 12px; white-space: nowrap; }
+.stock-kline-chart__market-facts strong { margin-left: 6px; color: #283b57; font-size: 15px; font-variant-numeric: tabular-nums; }
+.stock-kline-chart__fact--up { color: #d74345 !important; }
+.stock-kline-chart__fact--down { color: #1b9b6b !important; }
+.stock-kline-chart__fact--flat { color: #657897 !important; }
+.stock-kline-chart__tooltip--structured { display: grid; gap: 3px; min-width: 205px; padding: 11px 13px; border-color: #cdd6e4; border-radius: 7px; background: rgb(255 255 255 / 97%); box-shadow: 0 7px 18px rgb(28 48 80 / 22%); line-height: 1.7; }
+.stock-kline-chart__tooltip--structured > strong { margin-bottom: 2px; color: #536278; font-size: 13px; font-weight: 650; }
+.stock-kline-chart__tooltip--structured > div { display: grid; grid-template-columns: 11px minmax(0, 1fr) auto; align-items: center; gap: 5px; color: #6b778c; }
+.stock-kline-chart__tooltip--structured i { width: 8px; height: 8px; border-radius: 50%; }
+.stock-kline-chart__tooltip--structured b { color: #253858; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 760px) {
+  .stock-kline-chart__latest-close { flex-basis: 100%; padding-right: 0; padding-bottom: 11px; border-right: 0; border-bottom: 1px solid #e7ecf3; }
+  .stock-kline-chart__market-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+}
