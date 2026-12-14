@@ -123,26 +123,51 @@ class ActionService:
             },
         )
 
-    def refresh_stock(self, ts_code: str) -> ActionOutcome:
-        """Synchronize one saved watchlist stock; this never calls an LLM."""
+    def _resolve_stock_entry(self, ts_code: str):
+        """Resolve a security from watchlist first, then full market directory."""
+
+        from finscope.watchlist import WatchlistEntry
 
         try:
-            entry = self.repository.get_watchlist_entry(ts_code)
+            return self.repository.get_watchlist_entry(ts_code)
         except KeyError:
+            pass
+        getter = getattr(self.repository, "get_security", None)
+        if callable(getter):
+            security = getter(ts_code)
+            if security is not None:
+                return WatchlistEntry(ts_code=security.ts_code, name=security.name, enabled=True)
+        return None
+
+    def refresh_stock(self, ts_code: str) -> ActionOutcome:
+        """Synchronize one locally known stock using configured or free sources; never calls LLM."""
+
+        entry = self._resolve_stock_entry(ts_code)
+        if entry is None:
             return ActionOutcome("refresh", "not_found", "watchlist_stock_not_found")
-        if not self.settings.has_tushare_token:
-            return ActionOutcome("refresh", "unavailable", "provider_not_configured")
         try:
             daily = self._refresh_daily(entry.ts_code, entry.name)
-            financial = self._refresh_financial(entry.ts_code)
-            market = self._refresh_market_facts(entry.ts_code, watchlist_name=entry.name)
-            soft_risk = self._refresh_soft_risk_facts(entry.ts_code)
+            if isinstance(self.repository, SQLiteRepository):
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=3, thread_name_prefix="finscope-stock-refresh") as pool:
+                    fin_future = pool.submit(self._refresh_financial, entry.ts_code)
+                    mkt_future = pool.submit(self._refresh_market_facts, entry.ts_code, watchlist_name=entry.name)
+                    risk_future = pool.submit(self._refresh_soft_risk_facts, entry.ts_code)
+                    financial = fin_future.result()
+                    market = mkt_future.result()
+                    soft_risk = risk_future.result()
+            else:
+                financial = self._refresh_financial(entry.ts_code)
+                market = self._refresh_market_facts(entry.ts_code, watchlist_name=entry.name)
+                soft_risk = self._refresh_soft_risk_facts(entry.ts_code)
         except Exception:
             return ActionOutcome("refresh", "failed", "provider_request_failed")
         if daily["status"] != "succeeded":
             return ActionOutcome("refresh", "failed", str(daily.get("error_code") or "provider_request_failed"))
         try:
             self._recalculate_refreshed_scorecard(entry)
+            self._sync_single_screener_row(entry)
         except Exception:
             return ActionOutcome("refresh", "failed", "scorecard_recalculation_failed")
         return ActionOutcome(
@@ -154,6 +179,74 @@ class ActionService:
                 "scorecard_recalculated": True,
             },
         )
+
+    def _sync_single_screener_row(self, entry) -> None:
+        """Refresh one stock's screener snapshot row after an explicit refresh."""
+
+        if not hasattr(self.repository, "bulk_upsert_screener_snapshots"):
+            return
+        from finscope.research.scoring import RATING_LABELS
+        from finscope.services.fast_market_sync import _candidate_risk_summary, _card_reason
+        from finscope.storage import ScreenerSnapshotRow
+
+        cards = [c for c in self.repository.list_latest_scorecards() if c.ts_code == entry.ts_code]
+        if not cards:
+            return
+        card = max(cards, key=lambda item: item.as_of)
+        ind = self._cached_research_value("get_industry_profile", entry.ts_code)
+        val = self._cached_research_value("get_valuation_snapshot", entry.ts_code)
+        risk_snap = self._cached_research_value("get_risk_snapshot", entry.ts_code)
+        risk_label, risk_tone, risk_wording = _candidate_risk_summary(card, risk_snap)
+        in_watchlist = False
+        try:
+            wl = self.repository.get_watchlist_entry(entry.ts_code)
+            in_watchlist = bool(wl.enabled)
+        except KeyError:
+            in_watchlist = False
+        csi300_codes = {
+            m.ts_code for m in self._cached_research_list("list_csi300_constituents", entry.ts_code)
+        } if False else {
+            m.ts_code for m in getattr(self.repository, "list_csi300_constituents", lambda: [])()
+        }
+        now = datetime.now()
+        self.repository.bulk_upsert_screener_snapshots([
+            ScreenerSnapshotRow(
+                ts_code=entry.ts_code,
+                name=entry.name,
+                industry_name=ind.industry_name if ind else (val.industry_name if val else None),
+                latest_price=None,
+                change_percent=None,
+                turnover_rate=None,
+                volume=None,
+                amount=None,
+                pe_ttm=val.pe_ttm if val else None,
+                pb=val.pb if val else None,
+                hot_rank=None,
+                is_csi300=entry.ts_code in csi300_codes,
+                in_watchlist=in_watchlist,
+                score=card.score,
+                rating=RATING_LABELS[card.rating],
+                coverage_rate=card.coverage_rate,
+                hard_risk_triggered=card.hard_risk_triggered,
+                risk_penalty=card.risk_penalty,
+                risk_label=risk_label,
+                risk_tone=risk_tone,
+                risk_qualified_wording=risk_wording,
+                reason=_card_reason(card),
+                data_gaps=tuple(card.data_gaps),
+                as_of=card.as_of,
+                updated_at=now,
+                technical_score=card.factor_scores.get("technical"),
+                fundamental_score=card.factor_scores.get("fundamental"),
+                valuation_score=card.factor_scores.get("valuation"),
+                event_delta=float(card.factor_details.get("event", {}).get("delta") or 0.0),
+                technical_rating=(
+                    str(card.factor_details.get("technical", {}).get("tv_rating"))
+                    if card.factor_details.get("technical", {}).get("tv_rating") is not None
+                    else None
+                ),
+            )
+        ])
 
     def refresh_csi300_constituent(self, ts_code: str, name: str):
         """Refresh one verified CSI 300 constituent without watchlist membership.
@@ -252,9 +345,10 @@ class ActionService:
 
         from finscope.services.research_scan import scan_watchlist_from_cache
 
+        active_entry = entry.model_copy(update={"enabled": True}) if hasattr(entry, "model_copy") else entry
         scan_watchlist_from_cache(
             self.repository,
-            [entry],
+            [active_entry],
             emit_notifications=False,
         )
 
@@ -304,9 +398,8 @@ class ActionService:
     def refresh_intraday(self, ts_code: str, *, period: str, session_date: date | None) -> ActionOutcome:
         """Fetch one intraday session only after the user explicitly requests it."""
 
-        try:
-            self.repository.get_watchlist_entry(ts_code)
-        except KeyError:
+        entry = self._resolve_stock_entry(ts_code)
+        if entry is None:
             return ActionOutcome("intraday_refresh", "not_found", "watchlist_stock_not_found")
         from finscope.services.intraday_refresh import IntradayRefreshService
 
@@ -319,15 +412,19 @@ class ActionService:
             "intraday_refresh", "succeeded", details={"bars_written": result.bars_written},
         )
 
-    def generate_research(self, ts_code: str) -> ActionOutcome:
+    def generate_research(self, ts_code: str, *, enrich_if_needed: bool = False) -> ActionOutcome:
         """Build a frozen scorecard context, then run and persist one LLM brief."""
 
-        try:
-            entry = self.repository.get_watchlist_entry(ts_code)
-        except KeyError:
+        entry = self._resolve_stock_entry(ts_code)
+        if entry is None:
             return ActionOutcome("research", "not_found", "watchlist_stock_not_found")
         if not self.settings.can_use_llm:
             return ActionOutcome("research", "unavailable", "llm_not_configured")
+        if enrich_if_needed:
+            # Fast full-market warmup intentionally defers per-stock financial statements,
+            # official CNINFO announcements/news, and soft-risk checks. Enrich any missing
+            # domain on demand right before LLM synthesis (works even with free sources only).
+            self._enrich_stock_before_research(entry)
         cards = [card for card in self.repository.list_latest_scorecards() if card.ts_code == ts_code]
         if not cards:
             return ActionOutcome("research", "unavailable", "scorecard_missing")
@@ -417,6 +514,113 @@ class ActionService:
             details={"run_id": run_id, "notification_id": notification.notification_id},
         )
 
+    def _enrich_stock_before_research(self, entry) -> None:
+        """Fill missing/stale daily, financial, event, valuation, and soft-risk facts before LLM synthesis."""
+
+        from concurrent.futures import ThreadPoolExecutor
+        from finscope.research.scoring import ScorePolicy
+
+        now = datetime.now()
+        policy = ScorePolicy()
+
+        # Check which domains actually need enrichment (all fast SQLite reads)
+        needs_daily = False
+        try:
+            bars = self.repository.get_daily_bars(entry.ts_code)
+            if not bars:
+                needs_daily = True
+            else:
+                latest_bar_dt = max(bar.traded_at for bar in bars)
+                if (now.date() - latest_bar_dt.date()).days > policy.market_max_age_days:
+                    needs_daily = True
+        except Exception:
+            pass
+
+        needs_fin = False
+        try:
+            fin = self._cached_research_value("get_financial_snapshot", entry.ts_code)
+            needs_fin = fin is None or bool(fin.missing_required_fields(as_of=now, policy=policy))
+        except Exception:
+            needs_fin = True
+
+        needs_market = False
+        try:
+            cached_events = self._cached_research_list("list_verified_events", entry.ts_code)
+            has_official_ann = any(
+                getattr(ev, "kind", None) in {"company_announcement", "official_announcement", "regulatory_announcement"}
+                for ev in cached_events
+            )
+            ind = self._cached_research_value("get_industry_profile", entry.ts_code)
+            val = self._cached_research_value("get_valuation_snapshot", entry.ts_code)
+            val_stale = (
+                val is None
+                or getattr(val, "as_of", None) is None
+                or (now.date() - val.as_of.date()).days > policy.valuation_max_age_days
+                or (
+                    getattr(val, "industry_pe_percentile", None) is None
+                    and getattr(val, "industry_pb_percentile", None) is None
+                )
+            )
+            risk_snap = self._cached_research_value("get_risk_snapshot", entry.ts_code)
+            if not has_official_ann or ind is None or val_stale or risk_snap is None:
+                needs_market = True
+        except Exception:
+            needs_market = True
+
+        needs_soft_risk = False
+        try:
+            statuses = self._cached_research_list("list_source_statuses", entry.ts_code)
+            covered_endpoints = {
+                getattr(st, "endpoint", None)
+                for st in statuses
+                if getattr(getattr(st, "availability", None), "value", None) in {"available", "empty"}
+            }
+            if not {"individual_pledge", "shareholder_change", "share_float"}.issubset(covered_endpoints):
+                needs_soft_risk = True
+        except Exception:
+            needs_soft_risk = True
+
+        tasks: list[tuple[str, Callable[[], Any]]] = []
+        if needs_daily:
+            tasks.append(("daily", lambda: self._refresh_daily(entry.ts_code, entry.name)))
+        if needs_fin:
+            tasks.append(("financial", lambda: self._refresh_financial(entry.ts_code)))
+        if needs_market:
+            tasks.append(("market", lambda: self._refresh_market_facts(entry.ts_code, watchlist_name=entry.name)))
+        if needs_soft_risk:
+            tasks.append(("soft_risk", lambda: self._refresh_soft_risk_facts(entry.ts_code)))
+
+        if not tasks:
+            return
+
+        changed = False
+        if isinstance(self.repository, SQLiteRepository) and len(tasks) > 1:
+            pool = ThreadPoolExecutor(max_workers=min(4, len(tasks)), thread_name_prefix="finscope-prebrief")
+            futures = [(name, pool.submit(fn)) for name, fn in tasks]
+            try:
+                for _name, fut in futures:
+                    try:
+                        fut.result(timeout=18.0)
+                        changed = True
+                    except Exception:
+                        pass
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+        else:
+            for _name, fn in tasks:
+                try:
+                    fn()
+                    changed = True
+                except Exception:
+                    pass
+
+        if changed:
+            try:
+                self._recalculate_refreshed_scorecard(entry)
+                self._sync_single_screener_row(entry)
+            except Exception:
+                pass
+
     def _cached_research_value(self, method_name: str, ts_code: str) -> Any | None:
         """Read one optional SQLite fact without falling back to a provider."""
 
@@ -444,6 +648,7 @@ class ActionService:
         from finscope.services.technical_research_facts import (
             AKShareMoneyFlowAdapter,
             MoneyFlowCollection,
+            SinaMoneyFlowAdapter,
             TushareMoneyFlowAdapter,
             collect_money_flow,
         )
@@ -473,8 +678,10 @@ class ActionService:
                 )
             return result
 
+        from finscope.services.http_resilience import DEFAULT_CIRCUIT_BREAKER
+
         tushare_adapter = None
-        if self.settings.has_tushare_token:
+        if self.settings.has_tushare_token and not DEFAULT_CIRCUIT_BREAKER.is_open("tushare:moneyflow"):
             try:
                 import tushare
                 tushare_adapter = TushareMoneyFlowAdapter(
@@ -482,13 +689,20 @@ class ActionService:
                 )
             except Exception:
                 tushare_adapter = None
-        try:
-            import akshare as ak
-            akshare_adapter = AKShareMoneyFlowAdapter(client=ak)
-        except Exception:
-            akshare_adapter = None
+        akshare_adapter = None
+        if not DEFAULT_CIRCUIT_BREAKER.is_open("akshare:moneyflow"):
+            try:
+                import akshare as ak
+                akshare_adapter = AKShareMoneyFlowAdapter(client=ak)
+            except Exception:
+                akshare_adapter = None
+        sina_adapter = SinaMoneyFlowAdapter()
         return collect_money_flow(
-            ts_code, tushare=tushare_adapter, akshare=akshare_adapter, checked_at=checked_at,
+            ts_code,
+            tushare=tushare_adapter,
+            akshare=akshare_adapter,
+            extra_providers=(sina_adapter,),
+            checked_at=checked_at,
             reference_as_of=reference_as_of,
         )
 
@@ -703,9 +917,14 @@ class ActionService:
         # EMA288/EMA338 intentionally remain subject to the same evidence rule.
         start_date = end_date - timedelta(days=760)
         securities = (Security(ts_code=ts_code, name=name),)
-        provider = FallbackMarketProvider(
-            TushareProvider(token=self.settings.tushare_token, watchlist=securities, start_date=start_date, end_date=end_date),
-            AKShareProvider(watchlist=securities, start_date=start_date, end_date=end_date),
+        ak_provider = AKShareProvider(watchlist=securities, start_date=start_date, end_date=end_date)
+        provider = (
+            FallbackMarketProvider(
+                TushareProvider(token=self.settings.tushare_token, watchlist=securities, start_date=start_date, end_date=end_date),
+                ak_provider,
+            )
+            if self.settings.has_tushare_token
+            else ak_provider
         )
         result = SyncService(provider, self.repository).sync(
             [ts_code], securities=securities, start_date=start_date, end_date=end_date,
@@ -717,19 +936,33 @@ class ActionService:
         }
 
     def _refresh_financial(self, ts_code: str) -> dict[str, Any]:
-        """Reuse the existing financial adapter without returning provider details."""
+        """Reuse fast Eastmoney datacenter F10 -> Tushare -> AKShare -> Baostock chain."""
 
         from finscope.services.akshare_financial import AKShareFinancialProvider
+        from finscope.services.baostock_financial import BaostockFinancialProvider
+        from finscope.services.eastmoney_datacenter_financial import (
+            EastmoneyDatacenterFinancialProvider,
+        )
         from finscope.services.financial_refresh import FinancialRefreshService
-        from finscope.services.tushare_financial import TushareFinancialProvider
 
-        import tushare
+        dc_provider = EastmoneyDatacenterFinancialProvider()
+        ak_provider = AKShareFinancialProvider()
+        bs_provider = BaostockFinancialProvider()
+        if self.settings.has_tushare_token:
+            import tushare
+            from finscope.services.tushare_financial import TushareFinancialProvider
 
-        result = FinancialRefreshService(
-            self.repository,
-            TushareFinancialProvider(client=tushare.pro_api(self.settings.tushare_token)),
-            AKShareFinancialProvider(),
-        ).refresh(ts_code)
+            service = FinancialRefreshService(
+                self.repository,
+                dc_provider,
+                TushareFinancialProvider(client=tushare.pro_api(self.settings.tushare_token)),
+                extra_fallbacks=(ak_provider, bs_provider),
+            )
+        else:
+            service = FinancialRefreshService(
+                self.repository, dc_provider, ak_provider, extra_fallbacks=(bs_provider,),
+            )
+        result = service.refresh(ts_code)
         return {"cache_state": result.cache_state, "used_provider": result.used_provider}
 
     def _refresh_soft_risk_facts(self, ts_code: str) -> dict[str, int]:
@@ -764,28 +997,54 @@ class ActionService:
         from finscope.services.akshare_market_facts import AKShareMarketFactsProvider
 
         provider = AKShareMarketFactsProvider()
-        profile = provider.fetch_profile(ts_code)
-        announcements = provider.fetch_announcements(ts_code)
-        if hasattr(provider, "fetch_performance_forecasts"):
-            forecasts = provider.fetch_performance_forecasts(ts_code)
-        else:
-            # Keep injected legacy adapters safely conservative: without the
-            # dedicated forecast query this risk scope remains uncovered.
-            from finscope.services.akshare_market_facts import EventFacts
+        if isinstance(self.repository, SQLiteRepository):
+            from concurrent.futures import ThreadPoolExecutor
 
-            forecasts = EventFacts(
-                (),
-                (),
-                SourceStatus(
-                    ts_code=ts_code,
-                    domain=FactDomain.EVENT,
-                    provider="AKShare",
-                    endpoint="stock_yjyg_em",
-                    availability=FactAvailability.NOT_COVERED,
-                    checked_at=datetime.now(),
-                ),
-            )
-        news = provider.fetch_news(ts_code)
+            def _fetch_forecasts():
+                if hasattr(provider, "fetch_performance_forecasts"):
+                    return provider.fetch_performance_forecasts(ts_code)
+                from finscope.services.akshare_market_facts import EventFacts
+
+                return EventFacts(
+                    (), (), SourceStatus(
+                        ts_code=ts_code, domain=FactDomain.EVENT, provider="AKShare",
+                        endpoint="stock_yjyg_em", availability=FactAvailability.NOT_COVERED,
+                        checked_at=datetime.now(),
+                    ),
+                )
+
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="finscope-mkt-facts") as pool:
+                f_profile = pool.submit(provider.fetch_profile, ts_code)
+                f_anns = pool.submit(provider.fetch_announcements, ts_code)
+                f_forecasts = pool.submit(_fetch_forecasts)
+                f_news = pool.submit(provider.fetch_news, ts_code)
+                profile = f_profile.result()
+                announcements = f_anns.result()
+                forecasts = f_forecasts.result()
+                news = f_news.result()
+        else:
+            profile = provider.fetch_profile(ts_code)
+            announcements = provider.fetch_announcements(ts_code)
+            if hasattr(provider, "fetch_performance_forecasts"):
+                forecasts = provider.fetch_performance_forecasts(ts_code)
+            else:
+                # Keep injected legacy adapters safely conservative: without the
+                # dedicated forecast query this risk scope remains uncovered.
+                from finscope.services.akshare_market_facts import EventFacts
+
+                forecasts = EventFacts(
+                    (),
+                    (),
+                    SourceStatus(
+                        ts_code=ts_code,
+                        domain=FactDomain.EVENT,
+                        provider="AKShare",
+                        endpoint="stock_yjyg_em",
+                        availability=FactAvailability.NOT_COVERED,
+                        checked_at=datetime.now(),
+                    ),
+                )
+            news = provider.fetch_news(ts_code)
         fallback_provider = None
         fallback_profile = None
         fallback_announcements = None
@@ -891,6 +1150,8 @@ class ActionService:
                 *(fallback_announcements.events if fallback_announcements else ()),
             )
             for event in official_announcements:
+                if cninfo_links_updated >= 5:
+                    break
                 if event.kind not in {"official_announcement", "company_announcement"}:
                     continue
                 source = source_by_id.get(event.source_id)
@@ -920,27 +1181,42 @@ class ActionService:
             self.repository.save_source_status(status)
         if industry is not None:
             self.repository.save_industry_profile(industry)
-        if valuation is not None:
-            self.repository.save_valuation_snapshot(valuation)
-        valuation_enrichment_status = None
-        peer_industry_profiles = 0
-        if self.settings.has_tushare_token:
-            import tushare
-            valuation_client = tushare.pro_api(self.settings.tushare_token)
-            peer_industry_profiles = self._refresh_peer_industry_universe(checked_at=datetime.now())
-            self._prepare_tushare_peer_industries(
-                ts_code, client=valuation_client, checked_at=datetime.now(),
+        existing_valuation = self._cached_research_value("get_valuation_snapshot", ts_code)
+        has_fresh_peer_valuation = (
+            existing_valuation is not None
+            and getattr(existing_valuation, "source_verified", False) is True
+            and (
+                getattr(existing_valuation, "industry_pe_percentile", None) is not None
+                or getattr(existing_valuation, "industry_pb_percentile", None) is not None
             )
-            valuation_enrichment_status = self._enrich_tushare_valuation(
-                ts_code,
-                client=valuation_client,
-                # Peer statistics must be pinned to the last actual trading
-                # session in the local daily-bar cache.  The raw valuation
-                # provider's ``as_of`` can be a wall-clock refresh timestamp
-                # (for example, a Sunday), which is not auditable as a market
-                # data cutoff.
-                as_of=self._peer_valuation_cutoff(ts_code, fallback=datetime.now()),
-            ).availability.value
+            and getattr(existing_valuation, "as_of", None) is not None
+            and 0 <= (datetime.now().date() - existing_valuation.as_of.date()).days <= 5
+        )
+        if valuation is not None and not has_fresh_peer_valuation:
+            self.repository.save_valuation_snapshot(valuation)
+        valuation_enrichment_status = "available" if has_fresh_peer_valuation else None
+        peer_industry_profiles = 0
+        if not has_fresh_peer_valuation:
+            if self.settings.has_tushare_token:
+                import tushare
+                valuation_client = tushare.pro_api(self.settings.tushare_token)
+                peer_industry_profiles = self._refresh_peer_industry_universe(checked_at=datetime.now())
+                self._prepare_tushare_peer_industries(
+                    ts_code, client=valuation_client, checked_at=datetime.now(),
+                )
+                valuation_enrichment_status = self._enrich_tushare_valuation(
+                    ts_code,
+                    client=valuation_client,
+                    as_of=self._peer_valuation_cutoff(ts_code, fallback=datetime.now()),
+                ).availability.value
+            else:
+                peer_industry_profiles = self._refresh_peer_industry_universe(checked_at=datetime.now())
+                from finscope.services.eastmoney_valuation_universe import EastmoneyValuationUniverseProvider
+                valuation_enrichment_status = self._enrich_tushare_valuation(
+                    ts_code,
+                    client=EastmoneyValuationUniverseProvider(),
+                    as_of=self._peer_valuation_cutoff(ts_code, fallback=datetime.now()),
+                ).availability.value
         written = self.repository.upsert_verified_events(events)
         self.repository.save_risk_snapshot(build_hard_risk_snapshot(
             ts_code=ts_code,
@@ -1002,6 +1278,33 @@ class ActionService:
                 self.repository, client=client
             ).enrich(ts_code, as_of=as_of, checked_at=checked_at)
             if result.status.availability in {FactAvailability.UNAVAILABLE, FactAvailability.EMPTY}:
+                cached_result = self._enrich_valuation_from_cached_peers(
+                    ts_code, as_of=as_of, checked_at=checked_at,
+                )
+                if cached_result is not None:
+                    result = cached_result
+            if (
+                result.status.availability in {FactAvailability.UNAVAILABLE, FactAvailability.EMPTY}
+                and getattr(client, "provider_name", None) != "Tencent"
+            ):
+                from finscope.services.tencent_valuation_universe import TencentValuationUniverseProvider
+
+                known_codes = tuple(
+                    self.repository.list_all_industry_profiles().keys()
+                    if hasattr(self.repository, "list_all_industry_profiles")
+                    else ()
+                )
+                if known_codes:
+                    tx_result = TushareValuationEnrichmentService(
+                        self.repository,
+                        client=TencentValuationUniverseProvider(ts_codes=known_codes),
+                    ).enrich(ts_code, as_of=as_of, checked_at=checked_at)
+                    if tx_result.status.availability is FactAvailability.AVAILABLE:
+                        result = tx_result
+            if (
+                result.status.availability in {FactAvailability.UNAVAILABLE, FactAvailability.EMPTY}
+                and getattr(client, "provider_name", None) != "Eastmoney"
+            ):
                 from finscope.services.eastmoney_valuation_universe import EastmoneyValuationUniverseProvider
                 result = TushareValuationEnrichmentService(
                     self.repository, client=EastmoneyValuationUniverseProvider()
@@ -1029,6 +1332,129 @@ class ActionService:
         if result.snapshot is not None:
             self.repository.save_valuation_snapshot(result.snapshot)
         return result.status
+
+    def _enrich_valuation_from_cached_peers(
+        self, ts_code: str, *, as_of: datetime, checked_at: datetime,
+    ):
+        """Compute auditable exact-industry peer percentiles from fresh SQLite valuation snapshots."""
+
+        if not hasattr(self.repository, "list_all_valuation_snapshots") or not hasattr(self.repository, "list_all_industry_profiles"):
+            return None
+        from hashlib import sha256
+        import json
+        from finscope.models import SourceReference
+        from finscope.research import FactAvailability, FactDomain, SourceStatus, ValuationSnapshot
+        from finscope.services.tushare_valuation_enrichment import (
+            MIN_EFFECTIVE_PEERS,
+            PERCENTILE_FORMULA,
+            ValuationEnrichmentResult,
+            _percentile,
+        )
+
+        list_peer_profiles = getattr(self.repository, "list_verified_peer_industry_profiles", None)
+        peer_profile_list = list_peer_profiles() if callable(list_peer_profiles) else []
+        if peer_profile_list:
+            profiles = {prof.ts_code: prof for prof in peer_profile_list}
+        else:
+            profiles = self.repository.list_all_industry_profiles()
+        target_profile = profiles.get(ts_code)
+        if target_profile is None or not target_profile.source_verified:
+            return None
+        all_vals = self.repository.list_all_valuation_snapshots()
+        target_val = all_vals.get(ts_code)
+        if target_val is None or not target_val.source_verified:
+            return None
+        target_pe = target_val.pe_ttm if (target_val.pe_ttm is not None and target_val.pe_ttm > 0) else None
+        target_pb = target_val.pb if (target_val.pb is not None and target_val.pb > 0) else None
+        if target_pe is None and target_pb is None:
+            return None
+
+        peer_pe: list[float] = []
+        peer_pb: list[float] = []
+        peer_method: str | None = None
+        peer_as_of: datetime | None = None
+        for peer_code, prof in profiles.items():
+            if peer_code == ts_code or not prof.source_verified or prof.industry_name != target_profile.industry_name:
+                continue
+            val = all_vals.get(peer_code)
+            if val is None or not val.source_verified:
+                continue
+            if not (0 <= (as_of.date() - val.as_of.date()).days <= 10):
+                continue
+            if val.pe_ttm is not None and val.pe_ttm > 0:
+                peer_pe.append(float(val.pe_ttm))
+            if val.pb is not None and val.pb > 0:
+                peer_pb.append(float(val.pb))
+            if peer_method is None and val.valuation_method in {
+                "tushare_daily_basic_exact_industry",
+                "eastmoney_clist_exact_industry",
+                "sina_hq_node_exact_industry",
+                "tencent_qt_exact_industry",
+            }:
+                peer_method = val.valuation_method
+            if peer_as_of is None or val.as_of > peer_as_of:
+                peer_as_of = val.as_of
+
+        pe_pct = _percentile(target_pe, peer_pe) if target_pe is not None else None
+        pb_pct = _percentile(target_pb, peer_pb) if target_pb is not None else None
+        if pe_pct is None and pb_pct is None:
+            return None
+
+        resolved_method = peer_method or "tushare_daily_basic_exact_industry"
+        resolved_as_of = peer_as_of or as_of
+        evidence = {
+            "schema": "finscope.valuation-peer-evidence.v1",
+            "method": resolved_method,
+            "method_version": "v1",
+            "formula": PERCENTILE_FORMULA,
+            "as_of": resolved_as_of.strftime("%Y-%m-%d"),
+            "industry_name": target_profile.industry_name,
+            "target_ts_code": ts_code,
+            "pe_peer_count": len(peer_pe) if len(peer_pe) >= MIN_EFFECTIVE_PEERS else None,
+            "pb_peer_count": len(peer_pb) if len(peer_pb) >= MIN_EFFECTIVE_PEERS else None,
+        }
+        excerpt = json.dumps(evidence, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        source_id = f"cached-peer-valuation-{ts_code}-{sha256(excerpt.encode()).hexdigest()[:12]}"
+        source = SourceReference(
+            source_id=source_id,
+            source_type="financial",
+            title=f"已验证全市场行业估值分位 {ts_code} ({resolved_as_of:%Y-%m-%d})",
+            published_at=resolved_as_of,
+            excerpt=excerpt,
+        )
+        all_source_ids = tuple(dict.fromkeys([*target_val.source_ids, source_id]))
+        snapshot = ValuationSnapshot(
+            ts_code=ts_code,
+            as_of=resolved_as_of,
+            source_ids=all_source_ids,
+            pe_ttm=target_pe,
+            pb=target_pb,
+            pe_dynamic=target_val.pe_dynamic,
+            pe_static=target_val.pe_static,
+            pb_mrq=target_val.pb_mrq,
+            ps_mrq=target_val.ps_mrq,
+            ps_ttm=target_val.ps_ttm,
+            industry_name=target_profile.industry_name,
+            industry_pe_percentile=round(pe_pct, 4) if pe_pct is not None else None,
+            industry_pb_percentile=round(pb_pct, 4) if pb_pct is not None else None,
+            pe_peer_count=len(peer_pe) if pe_pct is not None else None,
+            pb_peer_count=len(peer_pb) if pb_pct is not None else None,
+            valuation_method=resolved_method,
+            valuation_method_version="v1",
+            peer_evidence_source_id=source_id,
+            source_verified=True,
+        )
+        status = SourceStatus(
+            ts_code=ts_code,
+            domain=FactDomain.VALUATION,
+            provider="CachedPeerUniverse",
+            endpoint="cached_peer_industry_percentile",
+            availability=FactAvailability.AVAILABLE,
+            checked_at=checked_at,
+            as_of=resolved_as_of,
+            source_ids=(source_id,),
+        )
+        return ValuationEnrichmentResult(snapshot=snapshot, source=source, status=status)
 
     def _prepare_tushare_peer_industries(self, ts_code: str, *, client: Any, checked_at: datetime):
         """Persist the explicit, bounded industry universe needed by P2 only."""

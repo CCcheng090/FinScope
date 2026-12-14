@@ -179,6 +179,119 @@ export interface ResearchRunListItem {
 
 export interface ResearchRunDeletion { run_id: string; deleted: boolean }
 
+export type ScreenerScope = 'all' | 'watchlist' | 'csi300' | 'high_score' | 'risk' | 'hot'
+export type ScreenerSort = 'score_desc' | 'change_desc' | 'amount_desc' | 'hot_asc' | 'coverage_desc'
+export type ScreenerStyle = 'balanced' | 'momentum' | 'value'
+
+export interface ScreenerItem {
+  ts_code: string
+  name: string
+  industry_name: string | null
+  latest_price: number | null
+  change_percent: number | null
+  turnover_rate: number | null
+  volume: number | null
+  amount: number | null
+  pe_ttm: number | null
+  pb: number | null
+  hot_rank: number | null
+  is_csi300: boolean
+  in_watchlist: boolean
+  score: number | null
+  rating: string | null
+  coverage_rate: number | null
+  hard_risk_triggered: boolean
+  risk_penalty: number
+  risk_status: CandidateRiskStatus
+  reason: string
+  data_gaps: string[]
+  as_of: string | null
+  technical_score?: number | null
+  fundamental_score?: number | null
+  valuation_score?: number | null
+  technical_rating?: string | null
+}
+
+export interface ScreenerSummary {
+  total_count: number
+  scored_count: number
+  eligible_count: number
+  strong_count: number
+  hard_risk_count: number
+  watchlist_count: number
+  csi300_count: number
+  latest_as_of: string | null
+}
+
+export interface ScreenerPage {
+  items: ScreenerItem[]
+  total: number
+  page: number
+  page_size: number
+  style?: ScreenerStyle
+  industries: string[]
+  summary: ScreenerSummary
+}
+
+export type HotStockCategory = 'popularity' | 'amount' | 'gainers' | 'high_score'
+
+export interface HotStockItem {
+  category: HotStockCategory
+  rank: number
+  ts_code: string
+  name: string
+  industry_name: string | null
+  latest_price: number | null
+  change_percent: number | null
+  amount: number | null
+  score: number | null
+  rating: string | null
+  hard_risk_triggered: boolean
+  risk_label: string | null
+  risk_tone: string | null
+  as_of: string
+}
+
+export interface HotStocksResult {
+  items: Record<HotStockCategory, HotStockItem[]>
+}
+
+export type WarmupState = 'idle' | 'syncing' | 'ready' | 'offline_cached' | 'failed'
+
+export interface WarmupStatus {
+  state: WarmupState
+  stage: string
+  stage_label: string
+  progress_percent: number
+  data_as_of: string | null
+  covered_count: number
+  total_count: number
+  scored_count: number
+  started_at: string | null
+  completed_at: string | null
+  updated_at: string | null
+  error_code: string | null
+}
+
+export interface ResearchJob {
+  job_id: string
+  ts_code: string
+  name: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed'
+  stage: string
+  run_id: string | null
+  notification_id: string | null
+  error_code: string | null
+  created_at: string
+  started_at: string | null
+  completed_at: string | null
+  updated_at: string
+}
+
+export interface ResearchJobList {
+  items: ResearchJob[]
+}
+
 export interface Assessment {
   agent_name: string
   stance: string
@@ -220,4 +333,63 @@ export interface ResearchRunDetail extends ResearchRunListItem {
     assessments: Assessment[]
   }
   snapshot: FrozenSnapshot | null
+}
+
+export type CredentialSource = 'saved' | 'env' | 'unset'
+
+export interface LLMProviderPreset {
+  id: string
+  label: string
+  base_url: string
+  default_model: string
+  models: string[]
+}
+
+export interface RuntimeConfig {
+  llm_enabled: boolean
+  llm_base_url: string
+  llm_model: string
+  has_llm_api_key: boolean
+  llm_api_key_masked: string | null
+  llm_api_key_source: CredentialSource
+  llm_timeout_seconds: number
+  llm_max_tokens: number
+  has_tushare_token: boolean
+  tushare_token_masked: string | null
+  tushare_token_source: CredentialSource
+  updated_at: string | null
+  presets: LLMProviderPreset[]
+}
+
+export interface RuntimeConfigUpdate {
+  llm_enabled?: boolean
+  llm_base_url?: string
+  llm_model?: string
+  llm_api_key?: string
+  clear_llm_api_key?: boolean
+  llm_timeout_seconds?: number
+  llm_max_tokens?: number
+  tushare_token?: string
+  clear_tushare_token?: boolean
+}
+
+export interface LLMConnectionTestPayload {
+  llm_base_url?: string
+  llm_model?: string
+  llm_api_key?: string
+  llm_timeout_seconds?: number
+}
+
+export interface TushareConnectionTestPayload {
+  tushare_token?: string
+}
+
+export interface ConnectionTestResult {
+  ok: boolean
+  target: 'llm' | 'tushare'
+  provider_url: string
+  model: string | null
+  latency_ms: number
+  message: string
+  error_code: string | null
 }

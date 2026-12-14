@@ -6,16 +6,21 @@ from .sqlite import (
     Csi300CacheRefreshLeaseActiveError,
     Csi300CacheRefreshRun,
     Csi300UniverseStatus,
+    HotStockItem,
     MarketRankingItem,
     MarketRankingsCache,
     Notification,
+    ResearchJob,
     ResearchRunInputSnapshot,
     ScheduledScanRun,
+    ScreenerPage,
+    ScreenerSnapshotRow,
     SQLiteRepository,
     SyncRun,
 )
 
 __all__ = [
-    "ArchivedResearchRun", "Csi300CacheRefreshItem", "Csi300CacheRefreshLeaseActiveError", "Csi300CacheRefreshRun", "Csi300UniverseStatus", "MarketRankingItem", "MarketRankingsCache", "Notification", "ResearchRunInputSnapshot",
-    "ScheduledScanRun", "SQLiteRepository", "SyncRun",
+    "ArchivedResearchRun", "Csi300CacheRefreshItem", "Csi300CacheRefreshLeaseActiveError", "Csi300CacheRefreshRun", "Csi300UniverseStatus",
+    "HotStockItem", "MarketRankingItem", "MarketRankingsCache", "Notification", "ResearchJob", "ResearchRunInputSnapshot",
+    "ScheduledScanRun", "ScreenerPage", "ScreenerSnapshotRow", "SQLiteRepository", "SyncRun",
 ]

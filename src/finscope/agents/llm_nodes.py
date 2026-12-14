@@ -106,7 +106,8 @@ _NUMERIC_FACT = re.compile(
 )
 _RATING_FACT = re.compile(
     r"(?:当前|本次|确定性)?\s*(?:评级|rating)\s*(?:为|是|:|：)?\s*"
-    r"(?P<value>强烈关注|适度关注|观望|谨慎规避|strong_attention|moderate_attention|watch|cautious_avoid)",
+    r"(?P<value>强烈看多|看多|中立|看空|强烈看空|strong_bull|bull|neutral|bear|strong_bear"
+    r"|强烈关注|适度关注|观望|谨慎规避|strong_attention|moderate_attention|watch|cautious_avoid)",
     re.IGNORECASE,
 )
 _WEIGHT_FACT = re.compile(
@@ -303,8 +304,11 @@ def _upstream_claim_projection(
         )
 
     alias_to_id, id_to_alias = _claim_aliases(claims)
-    projection = [
-        {
+    projection: list[dict[str, object]] = []
+    for upstream_agent, item in claims:
+        if item.claim_id is None:
+            continue
+        entry: dict[str, object] = {
             "claim_id": id_to_alias[item.claim_id],
             "agent_name": upstream_agent,
             "claim": item.claim,
@@ -314,9 +318,13 @@ def _upstream_claim_projection(
                 if source_id in id_to_source_alias
             ],
         }
-        for upstream_agent, item in claims
-        if item.claim_id is not None
-    ]
+        if item.upstream_claim_ids:
+            entry["upstream_claim_ids"] = [
+                id_to_alias[uid]
+                for uid in item.upstream_claim_ids
+                if uid in id_to_alias
+            ]
+        projection.append(entry)
     return projection, alias_to_id
 
 
@@ -443,6 +451,7 @@ def _validate_required_upstream_lineage(
     mappings: list[ClaimEvidence],
     upstream_agent_by_claim_id: dict[str, str],
     data_gaps: list[str],
+    upstream_item_by_claim_id: dict[str, ClaimEvidence] | None = None,
 ) -> None:
     """Enforce Bull/Bear lineage contracts after prompt aliases are remapped."""
 
@@ -461,19 +470,62 @@ def _validate_required_upstream_lineage(
             raise LLMOutputError("LLM omitted data gaps despite unavailable upstream claims")
         return
 
+    items_by_id = upstream_item_by_claim_id or {}
+
+    def _domain_ancestors(claim_id: str, seen: set[str] | None = None) -> set[str]:
+        seen = seen or set()
+        if claim_id in seen or claim_id not in items_by_id:
+            return set()
+        ancestors: set[str] = set()
+        for uid in items_by_id[claim_id].upstream_claim_ids:
+            if upstream_agent_by_claim_id.get(uid) in _DOMAIN_AGENT_NAMES:
+                ancestors.add(uid)
+            ancestors.update(_domain_ancestors(uid, {*seen, claim_id}))
+        return ancestors
+
     for item in mappings:
         upstream_agents = {
             upstream_agent_by_claim_id.get(claim_id)
             for claim_id in item.upstream_claim_ids
         }
         has_domain = bool(upstream_agents.intersection(_DOMAIN_AGENT_NAMES))
-        if agent_name == "bull_researcher" and not has_domain:
-            raise LLMOutputError("Bull finding must cite a domain upstream claim")
+        if agent_name == "bull_researcher":
+            if not has_domain:
+                raise LLMOutputError("Bull finding must cite a domain upstream claim")
+            if items_by_id:
+                required_evidence = {
+                    evidence_id
+                    for uid in item.upstream_claim_ids
+                    if upstream_agent_by_claim_id.get(uid) in _DOMAIN_AGENT_NAMES
+                    and uid in items_by_id
+                    for evidence_id in items_by_id[uid].evidence_ids
+                }
+                if not required_evidence.issubset(item.evidence_ids):
+                    raise LLMOutputError("Bull evidence must include upstream domain evidence")
         if agent_name == "bear_researcher":
             if "bull_researcher" not in upstream_agents or not has_domain:
                 raise LLMOutputError(
                     "Bear finding must cite both Bull and domain upstream claims"
                 )
+            if items_by_id:
+                bull_ids = {
+                    uid
+                    for uid in item.upstream_claim_ids
+                    if upstream_agent_by_claim_id.get(uid) == "bull_researcher"
+                }
+                cited_domains = {
+                    uid
+                    for uid in item.upstream_claim_ids
+                    if upstream_agent_by_claim_id.get(uid) in _DOMAIN_AGENT_NAMES
+                }
+                bull_domain_ancestors = (
+                    set().union(*(_domain_ancestors(bid) for bid in bull_ids))
+                    if bull_ids else set()
+                )
+                if bull_domain_ancestors and (cited_domains - bull_domain_ancestors):
+                    raise LLMOutputError(
+                        "Bear domain upstream must be an ancestor of its Bull claim"
+                    )
 
 
 def _load_json_object(content: object, *, stage: str) -> dict[str, Any]:
@@ -567,15 +619,30 @@ def request_llm_assessment(
     """
 
     last_error: LLMOutputError | None = None
+    repair_hint: str = ""
     for repair_attempt in range(2):
         try:
             return _request_llm_assessment_once(
                 client=client, model=model, max_tokens=max_tokens, state=state,
                 agent_name=agent_name, stance=stance, repair_attempt=repair_attempt,
+                repair_hint=repair_hint,
                 request_extra_body=request_extra_body,
             )
         except LLMOutputError as exc:
             last_error = exc
+            msg = str(exc)
+            if "ancestor of its Bull claim" in msg:
+                repair_hint = (
+                    "上次Bear的upstream_claim_ids引用了不属于该Bull结论上游的领域C别名。"
+                    "请只保留被质疑Bull结论自身upstream_claim_ids中的领域C别名，其他反证来源放入evidence_ids。"
+                )
+            elif "Bull evidence must include upstream domain evidence" in msg:
+                repair_hint = (
+                    "上次Bull的evidence_ids遗漏了所引用领域结论的部分evidence_ids，"
+                    "请将所引用领域结论的全部evidence_ids一并放入本条finding的evidence_ids。"
+                )
+            else:
+                repair_hint = "只修正JSON结构、字段和来源/结论ID，不增加新事实。"
     return AgentAssessment(
         agent_name=agent_name,
         stance=stance,
@@ -600,6 +667,7 @@ def _request_llm_assessment_once(
     agent_name: str,
     stance: Literal["support", "risk", "neutral"],
     repair_attempt: int,
+    repair_hint: str = "",
     request_extra_body: dict[str, Any] | None,
 ) -> AgentAssessment:
     scoped_sources = _sources_for_role(state, agent_name)
@@ -620,6 +688,12 @@ def _request_llm_assessment_once(
     upstream_agent_by_claim_id = {
         claim_alias_to_id[item["claim_id"]]: item["agent_name"]
         for item in upstream_claims
+    }
+    upstream_item_by_claim_id = {
+        item.claim_id: item
+        for assessment in state["assessments"]
+        for item in assessment.claim_evidence
+        if item.claim_id is not None and item.claim_id in upstream_agent_by_claim_id
     }
     event = state["event"]
     user_payload = {
@@ -673,17 +747,19 @@ def _request_llm_assessment_once(
         "评分、评级、覆盖率、因子权重、扣分和硬风险均来自不可修改的scorecard_boundary；"
         "不得在输出中复述为新字段、改写或推断这些确定性字段。"
         + (
-            "Bull的每条finding必须在upstream_claim_ids中至少引用一条领域结论C别名；"
+            "Bull的每条finding必须在upstream_claim_ids中至少引用一条领域结论C别名，"
+            "且evidence_ids必须包含所引用领域结论的全部evidence_ids；"
             "若upstream_claims为空，findings必须为[]并在data_gaps说明无前序可用结论。"
             if agent_name == "bull_researcher" else ""
         )
         + (
             "Bear的每条finding必须在upstream_claim_ids中至少引用一条Bull结论C别名和"
-            "至少一条领域结论C别名；若任一类前序结论不可用，findings必须为[]并在"
-            "data_gaps说明无前序可用结论。"
+            "至少一条该Bull结论对应的领域结论C别名（领域C别名必须取自所引用Bull结论的upstream_claim_ids中；"
+            "其他领域的反证来源只放入evidence_ids，不要放入upstream_claim_ids）；"
+            "若任一类前序结论不可用，findings必须为[]并在data_gaps说明无前序可用结论。"
             if agent_name == "bear_researcher" else ""
         )
-        + ("这是受限修订：只修正JSON结构、字段和来源ID，不增加新事实。" if repair_attempt else "")
+        + (f"这是受限修订：{repair_hint or '只修正JSON结构、字段和来源ID，不增加新事实。'}" if repair_attempt else "")
     )
     try:
         request_kwargs: dict[str, Any] = {
@@ -810,6 +886,7 @@ def _request_llm_assessment_once(
         mappings=claim_evidence,
         upstream_agent_by_claim_id=upstream_agent_by_claim_id,
         data_gaps=gaps,
+        upstream_item_by_claim_id=upstream_item_by_claim_id,
     )
     claim_evidence = _assign_claim_ids(agent_name, claim_evidence)
     referenced_ids = {
@@ -913,8 +990,9 @@ def _request_llm_synthesis_once(
         "你是FinScope综合裁判Agent。只能依据给定来源和观点输出中文JSON对象，"
         "不得给出买卖、目标价或涨跌预测。final_summary必须包含：关键事实、"
         "支持与风险的分歧、仍缺失的信息；避免空泛措辞。"
-        "key_facts必须是最多3项[{claim,evidence_ids,upstream_claim_ids}]，且只能引用"
-        "allowed_source_ids和allowed_claim_ids中的C别名。"
+        "key_facts必须是最多3项[{claim,evidence_ids,upstream_claim_ids}]，且每条必须引用"
+        "allowed_source_ids和至少一条allowed_claim_ids中的C别名。"
+        "final_summary控制在400字以内，每条key_fact的claim控制在120字以内，避免输出被截断。"
         "若没有可验证关键事实，key_facts必须为[]，final_summary必须以“证据不足，建议人工复核”开头。"
         "输出字段仅限final_summary、key_facts、disagreement、data_gaps、confidence。"
         "scorecard_boundary为不可变确定性事实：只能解释其边界，不能改写评分、评级、覆盖率、权重、扣分或硬风险。"
@@ -965,6 +1043,8 @@ def _request_llm_synthesis_once(
         alias_to_id=alias_to_id,
         claim_alias_to_id=claim_alias_to_id,
     )
+    if claim_alias_to_id and any(item.claim and not item.upstream_claim_ids for item in remapped_facts):
+        raise LLMOutputError("Manager finding must cite an upstream claim alias")
     gaps = result.data_gaps if isinstance(result.data_gaps, list) else [result.data_gaps]
     assessment = AgentAssessment(
         agent_name="llm_synthesizer",

@@ -8,10 +8,25 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 
 from finscope.api.deps import get_repository, get_settings
 from finscope.api.schemas.common import ApiEnvelope
-from finscope.api.schemas.stocks import DailyBarSeriesDTO, IntradayBarSeriesDTO, StockListDTO, StockSearchItemDTO, WatchlistCreateDTO, WorkbenchDTO
+from finscope.api.schemas.stocks import (
+    DailyBarSeriesDTO,
+    HotStocksDTO,
+    IntradayBarSeriesDTO,
+    ScreenerPageDTO,
+    StockListDTO,
+    StockSearchItemDTO,
+    WatchlistCreateDTO,
+    WorkbenchDTO,
+)
 from finscope.config import Settings
 from finscope.services.actions import ActionService
-from finscope.services.read_models import daily_bar_series, search_stocks, workbench
+from finscope.services.read_models import (
+    daily_bar_series,
+    hot_stocks_view,
+    screener_page,
+    search_stocks,
+    workbench,
+)
 from finscope.storage import SQLiteRepository
 from finscope.watchlist import WatchlistEntry
 
@@ -58,6 +73,49 @@ def get_stocks(
     return ApiEnvelope[StockListDTO](data={"items": search_stocks(repository, query=query, enabled=enabled)})
 
 
+@router.get("/screener", response_model=ApiEnvelope[ScreenerPageDTO])
+def get_stock_screener(
+    scope: Literal["all", "watchlist", "csi300", "high_score", "risk", "hot"] = Query(default="all"),
+    q: str = Query(default="", max_length=80),
+    industry: str | None = Query(default=None, max_length=80),
+    rating: str | None = Query(default=None, max_length=32),
+    min_score: float | None = Query(default=None, ge=0, le=100),
+    exclude_hard_risk: bool = Query(default=False),
+    sort: Literal["score_desc", "change_desc", "amount_desc", "hot_asc", "coverage_desc"] = Query(default="score_desc"),
+    style: Literal["balanced", "momentum", "value"] = Query(default="balanced"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[ScreenerPageDTO]:
+    """Read-only paginated full-market screener served directly from SQLite."""
+
+    return ApiEnvelope[ScreenerPageDTO](
+        data=screener_page(
+            repository,
+            scope=scope,
+            query=q,
+            industry=industry,
+            rating=rating,
+            min_score=min_score,
+            exclude_hard_risk=exclude_hard_risk,
+            sort=sort,
+            style=style,
+            page=page,
+            page_size=page_size,
+        )
+    )
+
+
+@router.get("/hot", response_model=ApiEnvelope[HotStocksDTO])
+def get_hot_stocks(
+    limit: int = Query(default=20, ge=1, le=50),
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[HotStocksDTO]:
+    """Read-only popular/active stocks strip served from local SQLite cache."""
+
+    return ApiEnvelope[HotStocksDTO](data=hot_stocks_view(repository, limit=limit))
+
+
 @router.post("/watchlist", response_model=ApiEnvelope[StockSearchItemDTO])
 def add_watchlist_entry(
     payload: WatchlistCreateDTO,
@@ -72,6 +130,7 @@ def add_watchlist_entry(
     if ts_code not in known:
         raise HTTPException(status_code=404)
     entry = repository.upsert_watchlist_entry(WatchlistEntry(ts_code=ts_code, name=payload.name, enabled=True))
+    repository.sync_screener_watchlist_flag(entry.ts_code, True)
     background_tasks.add_task(
         initialize_soft_risk_cache, repository, settings, entry.ts_code, entry.name,
     )
@@ -92,6 +151,7 @@ def remove_watchlist_entry(
     disabled = repository.upsert_watchlist_entry(
         WatchlistEntry(ts_code=entry.ts_code, name=entry.name, enabled=False)
     )
+    repository.sync_screener_watchlist_flag(disabled.ts_code, False)
     return ApiEnvelope[StockSearchItemDTO](data={"ts_code": disabled.ts_code, "name": disabled.name, "enabled": disabled.enabled})
 
 

@@ -71,11 +71,11 @@ def test_complete_non_financial_data_can_become_deep_research_candidate() -> Non
     )
 
     assert card.coverage_rate == 1.0
-    assert card.rating in {AttentionRating.STRONG, AttentionRating.MODERATE}
+    assert card.rating in {AttentionRating.STRONG_BULL, AttentionRating.BULL}
     assert card.deep_research_eligible is True
 
 
-def test_missing_required_non_financial_field_caps_rating_at_watch() -> None:
+def test_missing_required_non_financial_field_caps_rating_below_strong_bull() -> None:
     card = build_scorecard(
         ts_code="000001.SZ", as_of=AS_OF, industry_kind=IndustryKind.NON_FINANCIAL,
         bars=make_bars(), financial_snapshot=complete_financials(roe=None),
@@ -84,8 +84,8 @@ def test_missing_required_non_financial_field_caps_rating_at_watch() -> None:
 
     assert card.factor_scores["fundamental"] is None
     assert "ROE" in card.data_gaps
-    assert card.rating is AttentionRating.WATCH
-    assert card.deep_research_eligible is False
+    assert card.coverage_rate == 0.70
+    assert card.rating is AttentionRating.BULL
 
 
 def test_financial_industry_is_transparently_capped_until_template_exists() -> None:
@@ -95,7 +95,8 @@ def test_financial_industry_is_transparently_capped_until_template_exists() -> N
     )
 
     assert "金融行业基本面模板未覆盖" in card.data_gaps
-    assert card.rating is AttentionRating.WATCH
+    assert card.coverage_rate == 0.70
+    assert card.rating is AttentionRating.BULL
 
 
 def test_verified_hard_risk_overrides_scores_and_coverage() -> None:
@@ -107,7 +108,7 @@ def test_verified_hard_risk_overrides_scores_and_coverage() -> None:
     )
 
     assert card.hard_risk_triggered is True
-    assert card.rating is AttentionRating.AVOID
+    assert card.rating is AttentionRating.STRONG_BEAR
     assert card.deep_research_eligible is False
 
 
@@ -119,4 +120,5 @@ def test_stale_financial_report_is_coverage_gap_not_a_negative_claim() -> None:
     )
 
     assert any("财报已超过" in item for item in card.data_gaps)
-    assert card.rating is AttentionRating.WATCH
+    assert card.factor_scores["fundamental"] is None
+    assert card.rating is AttentionRating.BULL

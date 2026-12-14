@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from threading import Thread
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -25,7 +26,13 @@ def _actions(request: Request, repository: SQLiteRepository, settings: Settings)
     """Allow tests/hosts to inject a safe adapter without provider creation at GET time."""
 
     supplied = getattr(request.app.state, "action_service", None)
-    return supplied if supplied is not None else ActionService(repository, settings)
+    if supplied is not None:
+        return supplied
+    from finscope.services.runtime_settings import resolve_effective_settings
+
+    base_settings = getattr(request.app.state, "base_env_settings", settings)
+    effective, _, _ = resolve_effective_settings(base_settings, repository)
+    return ActionService(repository, effective)
 
 
 def _outcome_or_not_found(outcome) -> ApiEnvelope[ActionOutcomeDTO]:
@@ -104,11 +111,12 @@ def start_csi300_refresh(
 
     from finscope.services.actions import ActionOutcome
 
-    if not settings.has_tushare_token:
+    actions = _actions(request, repository, settings)
+    if not actions.settings.has_tushare_token:
         return _outcome_or_not_found(ActionOutcome(
             "csi300_cache_refresh", "unavailable", "provider_not_configured",
         ))
-    service = _csi300_refresh_service(request, repository, settings)
+    service = _csi300_refresh_service(request, repository, actions.settings)
     try:
         run = service.create_run()
     except ValueError:
@@ -245,11 +253,124 @@ def refresh_intraday_bars(
     )
 
 
+@router.post("/operations/warmup", response_model=ApiEnvelope[ActionOutcomeDTO])
+def trigger_market_warmup(
+    request: Request,
+    force: bool = Query(default=False),
+    repository: SQLiteRepository = Depends(get_repository),
+    settings: Settings = Depends(get_settings),
+) -> ApiEnvelope[ActionOutcomeDTO]:
+    """Explicitly trigger one single-flight fast cross-sectional full-market warmup."""
+
+    from finscope.services.actions import ActionOutcome
+
+    coordinator = getattr(request.app.state, "warmup_coordinator", None)
+    if coordinator is None:
+        from finscope.services.fast_market_sync import WarmupCoordinator
+
+        coordinator = WarmupCoordinator(
+            repository_factory=lambda: repository,
+            settings=settings,
+        )
+        request.app.state.warmup_coordinator = coordinator
+    status = coordinator.trigger_async(force=force)
+    return _outcome_or_not_found(
+        ActionOutcome("market_warmup", "queued", details=status.as_dict())
+    )
+
+
+def _run_async_research_job(
+    *,
+    job_id: str,
+    ts_code: str,
+    repository: SQLiteRepository,
+    action_service: ActionService,
+) -> None:
+    try:
+        repository.update_research_job(
+            job_id, status="running", stage="generating", started_at=datetime.now(),
+        )
+        try:
+            outcome = action_service.generate_research(ts_code, enrich_if_needed=True)
+        except TypeError:
+            outcome = action_service.generate_research(ts_code)
+        if outcome.status == "succeeded":
+            details = outcome.details or {}
+            repository.update_research_job(
+                job_id,
+                status="succeeded",
+                stage="completed",
+                run_id=str(details["run_id"]) if details.get("run_id") else None,
+                notification_id=str(details["notification_id"]) if details.get("notification_id") else None,
+                completed_at=datetime.now(),
+            )
+        else:
+            repository.update_research_job(
+                job_id,
+                status="failed",
+                stage="failed",
+                error_code=outcome.error_code or outcome.status,
+                completed_at=datetime.now(),
+            )
+    except Exception:
+        try:
+            repository.update_research_job(
+                job_id,
+                status="failed",
+                stage="failed",
+                error_code="research_failed",
+                completed_at=datetime.now(),
+            )
+        except Exception:
+            pass
+
+
 @router.post("/stocks/{ts_code}/research-runs", response_model=ApiEnvelope[ActionOutcomeDTO])
 def generate_research(
     ts_code: str,
     request: Request,
+    async_mode: bool = Query(default=False),
     repository: SQLiteRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
 ) -> ApiEnvelope[ActionOutcomeDTO]:
-    return _outcome_or_not_found(_actions(request, repository, settings).generate_research(_canonical_ts_code(ts_code)))
+    code = _canonical_ts_code(ts_code)
+    actions = _actions(request, repository, settings)
+    if not async_mode:
+        return _outcome_or_not_found(actions.generate_research(code))
+
+    from finscope.services.actions import ActionOutcome
+
+    # Verify security exists before queuing
+    security = None
+    try:
+        security = repository.get_watchlist_entry(code)
+    except KeyError:
+        security = repository.get_security(code)
+    if security is None:
+        raise HTTPException(status_code=404)
+    if getattr(request.app.state, "action_service", None) is None and not actions.settings.can_use_llm:
+        return _outcome_or_not_found(ActionOutcome("research", "unavailable", "llm_not_configured"))
+
+    job = repository.create_research_job(
+        job_id=f"research-job-{uuid4().hex[:12]}",
+        ts_code=code,
+        name=security.name,
+    )
+    Thread(
+        target=_run_async_research_job,
+        kwargs={
+            "job_id": job.job_id,
+            "ts_code": code,
+            "repository": repository,
+            "action_service": actions,
+        },
+        daemon=True,
+        name=f"finscope-research-{job.job_id[:16]}",
+    ).start()
+    return _outcome_or_not_found(
+        ActionOutcome(
+            "research",
+            "queued",
+            details={"job_id": job.job_id, "ts_code": code, "name": security.name},
+        )
+    )

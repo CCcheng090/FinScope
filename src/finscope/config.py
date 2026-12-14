@@ -20,12 +20,13 @@ class Settings:
     tushare_token: str | None = None
     llm_api_key: str | None = None
     llm_base_url: str = "https://api.deepseek.com"
-    llm_model: str = "deepseek-chat"
+    llm_model: str = "deepseek-flash"
     llm_enabled: bool = False
     llm_timeout_seconds: float = 90.0
     llm_max_tokens: int = 4096
     scheduled_scan_cache_max_age_days: int = 10
     scheduled_scan_stale_lease_minutes: int = 30
+    auto_warmup: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -37,8 +38,14 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        env_name = os.getenv("FINSCOPE_ENV", "development")
+        raw_warmup = os.getenv("FINSCOPE_AUTO_WARMUP")
+        if raw_warmup is None or not raw_warmup.strip():
+            auto_warmup = env_name.strip().lower() != "test"
+        else:
+            auto_warmup = raw_warmup.strip().lower() in {"1", "true", "yes", "on"}
         return cls(
-            environment=os.getenv("FINSCOPE_ENV", "development"),
+            environment=env_name,
             database_path=Path(
                 os.getenv("FINSCOPE_DATABASE_PATH", "data/finscope.db")
             ),
@@ -46,7 +53,7 @@ class Settings:
             tushare_token=os.getenv("TUSHARE_TOKEN") or None,
             llm_api_key=os.getenv("LLM_API_KEY") or None,
             llm_base_url=os.getenv("LLM_BASE_URL", "https://api.deepseek.com"),
-            llm_model=os.getenv("LLM_MODEL", "deepseek-chat"),
+            llm_model=os.getenv("LLM_MODEL", "deepseek-flash"),
             llm_enabled=os.getenv("FINSCOPE_LLM_ENABLED", "false").strip().lower()
             in {"1", "true", "yes", "on"},
             llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "90")),
@@ -57,6 +64,7 @@ class Settings:
             scheduled_scan_stale_lease_minutes=int(
                 os.getenv("SCHEDULED_SCAN_STALE_LEASE_MINUTES", "30")
             ),
+            auto_warmup=auto_warmup,
         )
 
     @property

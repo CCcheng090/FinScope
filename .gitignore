@@ -15,6 +15,7 @@ data/*.db-wal
 data/*.db-shm
 data/cache/
 data/pytest-tmp/
+data/runtime/
 reports/generated/
 .review_*.sqlite3
 .tmp-*

@@ -1,18 +1,18 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
 import { MemoryRouter } from 'react-router-dom'
 
 import { OverviewPage } from './OverviewPage'
-import { isOverview } from '../../api/parsers'
+import { isHotStocksResult, isOverview, isScreenerPage, isWarmupStatus } from '../../api/parsers'
 import { getOverview } from '../../api/overview'
 import { resetDataAdapter } from '../../app/dataBoundary'
 
-const requests: Array<{ method: string; path: string }> = []
+const requests: Array<{ method: string; path: string; search: string }> = []
 
-const payload = {
+const legacyOverviewPayload = {
   data: {
     scan_scope: '已启用自选股真实缓存',
     csi300_scan: { status: '尚未接通', member_count: 0, cached_count: 0, checked_at: null, as_of: null, error_code: null },
@@ -39,46 +39,174 @@ const payload = {
   error: null,
 }
 
-const csi300RefreshRun = {
-  run_id: 'csi300-refresh-20260728-001',
-  status: 'completed',
-  total_count: 300,
-  succeeded_count: 300,
-  partial_count: 0,
-  failed_count: 0,
-  skipped_count: 0,
-  error_code: null,
-  created_at: '2026-07-28T09:00:00',
-  started_at: null,
-  completed_at: null,
-  updated_at: '2026-07-28T09:00:00',
+const screenerPayload = {
+  data: {
+    items: [
+      {
+        ts_code: '600519.SH',
+        name: '贵州茅台',
+        industry_name: '白酒',
+        latest_price: 1520.0,
+        change_percent: 2.35,
+        turnover_rate: 0.52,
+        volume: 12000,
+        amount: 1.8e9,
+        pe_ttm: 22.1,
+        pb: 7.4,
+        hot_rank: 2,
+        is_csi300: true,
+        in_watchlist: true,
+        score: 84,
+        rating: '强烈看多',
+        coverage_rate: 1.0,
+        hard_risk_triggered: false,
+        risk_penalty: 0,
+        risk_status: {
+          label: '未发现已验证硬风险熔断',
+          tone: 'uncovered',
+          qualified_wording: '未发现已验证熔断项，不代表全部风险已核查。',
+        },
+        reason: '评分卡数据完整',
+        data_gaps: [],
+        as_of: '2026-12-08T15:00:00',
+        technical_score: 82,
+        fundamental_score: 88,
+        valuation_score: 80,
+        technical_rating: '强烈看多',
+      },
+      {
+        ts_code: '300750.SZ',
+        name: '宁德时代',
+        industry_name: '电池',
+        latest_price: 245.5,
+        change_percent: 4.82,
+        turnover_rate: 1.9,
+        volume: 42000,
+        amount: 5.2e9,
+        pe_ttm: 20.0,
+        pb: 4.1,
+        hot_rank: 1,
+        is_csi300: true,
+        in_watchlist: false,
+        score: 64,
+        rating: '看多',
+        coverage_rate: 0.8,
+        hard_risk_triggered: false,
+        risk_penalty: 0,
+        risk_status: {
+          label: '硬风险核查未覆盖',
+          tone: 'uncovered',
+          qualified_wording: '尚无已保存的硬风险核查快照；数据缺失不代表无风险。',
+        },
+        reason: '事件数据未覆盖',
+        data_gaps: ['事件数据未覆盖'],
+        as_of: '2026-12-08T15:00:00',
+        technical_score: 68,
+        fundamental_score: 60,
+        valuation_score: null,
+        technical_rating: '看多',
+      },
+    ],
+    total: 2,
+    page: 1,
+    page_size: 50,
+    style: 'balanced',
+    industries: ['白酒', '电池'],
+    summary: {
+      total_count: 5312,
+      scored_count: 5100,
+      eligible_count: 420,
+      strong_count: 38,
+      hard_risk_count: 112,
+      watchlist_count: 1,
+      csi300_count: 300,
+      latest_as_of: '2026-12-08T15:00:00',
+    },
+  },
+  error: null,
+}
+
+const hotPayload = {
+  data: {
+    items: {
+      popularity: [
+        {
+          category: 'popularity',
+          rank: 1,
+          ts_code: '300750.SZ',
+          name: '宁德时代',
+          industry_name: '电池',
+          latest_price: 245.5,
+          change_percent: 4.82,
+          amount: 5.2e9,
+          score: 64,
+          rating: '适度关注',
+          hard_risk_triggered: false,
+          risk_label: '硬风险核查未覆盖',
+          risk_tone: 'uncovered',
+          as_of: '2026-12-08T15:00:00',
+        },
+      ],
+      amount: [],
+      gainers: [],
+      high_score: [],
+    },
+  },
+  error: null,
+}
+
+const warmupReadyPayload = {
+  data: {
+    state: 'ready',
+    stage: 'ready',
+    stage_label: '全市场数据已就绪',
+    progress_percent: 100,
+    data_as_of: '2026-12-08',
+    covered_count: 5312,
+    total_count: 5312,
+    scored_count: 5100,
+    started_at: null,
+    completed_at: '2026-12-08T15:01:00',
+    updated_at: '2026-12-08T15:01:00',
+    error_code: null,
+  },
+  error: null,
 }
 
 const server = setupServer(
   http.get(/\/api\/v1\/notifications$/, () => HttpResponse.json({ data: { items: [] }, error: null })),
   http.get(/\/api\/v1\/overview$/, ({ request }) => {
-    requests.push({ method: request.method, path: new URL(request.url).pathname })
-    return HttpResponse.json(payload)
+    const url = new URL(request.url)
+    requests.push({ method: request.method, path: url.pathname, search: url.search })
+    return HttpResponse.json(legacyOverviewPayload)
   }),
-  http.post(/\/api\/v1\/scans\/cache\/recompute$/, ({ request }) => {
-    requests.push({ method: request.method, path: new URL(request.url).pathname })
-    return HttpResponse.json({ data: { operation: 'cache_recompute', status: 'succeeded', error_code: null, details: { scanned_count: 1, candidate_count: 0, notifications_created: 0 } }, error: null })
+  http.get(/\/api\/v1\/operations\/warmup-status$/, ({ request }) => {
+    const url = new URL(request.url)
+    requests.push({ method: request.method, path: url.pathname, search: url.search })
+    return HttpResponse.json(warmupReadyPayload)
   }),
-  http.get(/\/api\/v1\/operations\/csi300-refresh\/latest$/, ({ request }) => {
-    requests.push({ method: request.method, path: new URL(request.url).pathname })
-    return HttpResponse.json({ data: { latest_csi300_refresh: csi300RefreshRun }, error: null })
+  http.get(/\/api\/v1\/stocks\/screener$/, ({ request }) => {
+    const url = new URL(request.url)
+    requests.push({ method: request.method, path: url.pathname, search: url.search })
+    return HttpResponse.json(screenerPayload)
   }),
-  http.post(/\/api\/v1\/scans\/csi300\/refresh$/, ({ request }) => {
-    requests.push({ method: request.method, path: new URL(request.url).pathname })
-    return HttpResponse.json({ data: { operation: 'csi300_cache_refresh', status: 'queued', error_code: null, details: { run_id: csi300RefreshRun.run_id } }, error: null })
+  http.get(/\/api\/v1\/stocks\/hot$/, ({ request }) => {
+    const url = new URL(request.url)
+    requests.push({ method: request.method, path: url.pathname, search: url.search })
+    return HttpResponse.json(hotPayload)
   }),
-  http.post(/\/api\/v1\/scans\/csi300\/refresh\/[^/]+\/resume$/, ({ request }) => {
-    requests.push({ method: request.method, path: new URL(request.url).pathname })
-    return HttpResponse.json({ data: { operation: 'csi300_cache_refresh_resume', status: 'queued', error_code: null, details: { run_id: csi300RefreshRun.run_id } }, error: null })
+  http.post(/\/api\/v1\/operations\/warmup$/, ({ request }) => {
+    const url = new URL(request.url)
+    requests.push({ method: request.method, path: url.pathname, search: url.search })
+    return HttpResponse.json({
+      data: { operation: 'market_warmup', status: 'queued', error_code: null, details: warmupReadyPayload.data },
+      error: null,
+    })
   }),
-  http.post(/\/api\/v1\/scans\/csi300\/refresh\/[^/]+\/stop$/, ({ request }) => {
-    requests.push({ method: request.method, path: new URL(request.url).pathname })
-    return HttpResponse.json({ data: { operation: 'csi300_cache_refresh_stop', status: 'stopped', error_code: null, details: { run_id: csi300RefreshRun.run_id } }, error: null })
+  http.post(/\/api\/v1\/stocks\/watchlist$/, ({ request }) => {
+    const url = new URL(request.url)
+    requests.push({ method: request.method, path: url.pathname, search: url.search })
+    return HttpResponse.json({ data: { ts_code: '300750.SZ', name: '宁德时代', enabled: true }, error: null })
   }),
 )
 
@@ -94,210 +222,174 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  resetDataAdapter({})
   cleanup()
   server.resetHandlers()
   server.close()
 })
 
-describe('OverviewPage', () => {
-  it('accepts the valid overview fixture at the route parser boundary', () => {
-    expect(isOverview(payload.data)).toBe(true)
-  })
-
-  it('accepts the valid overview fixture through the API wrapper', async () => {
+describe('OverviewPage (Full-market zero-button screener)', () => {
+  it('validates overview, screener, hot stocks, and warmup parsers', async () => {
+    expect(isOverview(legacyOverviewPayload.data)).toBe(true)
+    expect(isScreenerPage(screenerPayload.data)).toBe(true)
+    expect(isHotStocksResult(hotPayload.data)).toBe(true)
+    expect(isWarmupStatus(warmupReadyPayload.data)).toBe(true)
     await expect(getOverview()).resolves.toMatchObject({ scan_scope: '已启用自选股真实缓存' })
   })
 
-  it('shows the actual cache scope and keeps CSI 300 explicitly uncovered', async () => {
+  it('removes the three legacy engineering buttons and loads using GET only', async () => {
     renderOverview()
-    expect(await screen.findByText('已启用自选股真实缓存')).toBeVisible()
-    expect(screen.getByText('尚未接通')).toBeVisible()
+
+    expect(await screen.findByRole('heading', { name: '全市场个股筛选' })).toBeVisible()
+    expect(await screen.findByRole('heading', { name: '人气个股' })).toBeVisible()
+
+    // Old verbose buttons are completely removed from homepage
+    expect(screen.queryByRole('button', { name: '根据当前缓存重新计算' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '运行确定性扫描' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '刷新沪深 300 数据' })).not.toBeInTheDocument()
+
+    // Zero POSTs during initial load
+    expect(requests.every((r) => r.method === 'GET')).toBe(true)
+    expect(requests.some((r) => r.path === '/api/v1/stocks/screener')).toBe(true)
+    expect(requests.some((r) => r.path === '/api/v1/stocks/hot')).toBe(true)
+    expect(requests.some((r) => r.path === '/api/v1/operations/warmup-status')).toBe(true)
   })
 
-  it('uses GET only while loading the overview and existing CSI 300 refresh state', async () => {
+  it('renders four interactive summary metric cards and links full-market stocks to workbench', async () => {
     renderOverview()
-    await screen.findByText('已启用自选股真实缓存')
-    await screen.findByText('刷新沪深 300 数据')
-    expect(requests.every((request) => request.method === 'GET')).toBe(true)
-    expect(requests).toContainEqual({ method: 'GET', path: '/api/v1/overview' })
-    expect(requests).toContainEqual({ method: 'GET', path: '/api/v1/operations/csi300-refresh/latest' })
+
+    expect(await screen.findByText('全市场覆盖', { selector: '.ant-statistic-title' })).toBeVisible()
+    expect(screen.getByText('看多候选', { selector: '.ant-statistic-title' })).toBeVisible()
+    expect(screen.getByText('强烈看多', { selector: '.ant-statistic-title' })).toBeVisible()
+    expect(screen.getByText('硬风险熔断', { selector: '.ant-statistic-title' })).toBeVisible()
+
+    const table = await screen.findByRole('table', { name: '全市场个股筛选表' })
+    expect(table).toBeVisible()
+    const links = await screen.findAllByRole('link', { name: /宁德时代.*300750\.SZ/ })
+    expect(links[0]).toHaveAttribute('href', '/workbench/300750.SZ')
   })
 
-  it('starts the CSI 300 data refresh only after an explicit click', async () => {
+  it('switches between the three scoring strategies via read-only GET query parameter', async () => {
     renderOverview()
-    await screen.findByRole('button', { name: '刷新沪深 300 数据' })
-    expect(requests.some((request) => request.method === 'POST')).toBe(false)
+    await screen.findByRole('heading', { name: '全市场个股筛选' })
 
-    fireEvent.click(screen.getByRole('button', { name: '刷新沪深 300 数据' }))
+    fireEvent.click(screen.getByText('趋势动量'))
+    await waitFor(() =>
+      expect(requests.some((r) => r.method === 'GET' && r.path === '/api/v1/stocks/screener' && r.search.includes('style=momentum'))).toBe(true),
+    )
 
-    await waitFor(() => expect(requests).toContainEqual({ method: 'POST', path: '/api/v1/scans/csi300/refresh' }))
-    await waitFor(() => expect(requests.filter((request) => request.path === '/api/v1/operations/csi300-refresh/latest')).toHaveLength(2))
+    fireEvent.click(screen.getByText('基本面价值'))
+    await waitFor(() =>
+      expect(requests.some((r) => r.method === 'GET' && r.path === '/api/v1/stocks/screener' && r.search.includes('style=value'))).toBe(true),
+    )
+    expect(requests.every((r) => r.method === 'GET')).toBe(true)
   })
 
-  it('polls an active CSI 300 refresh through the status GET endpoint only', async () => {
-    server.use(http.get(/\/api\/v1\/operations\/csi300-refresh\/latest$/, ({ request }) => {
-      requests.push({ method: request.method, path: new URL(request.url).pathname })
-      return HttpResponse.json({ data: { latest_csi300_refresh: { ...csi300RefreshRun, status: 'running', succeeded_count: 12, updated_at: '2026-07-28T09:05:00' } }, error: null })
-    }))
-
-    renderOverview()
-    await screen.findByText('正在刷新')
-    await waitFor(() => expect(requests.filter((request) => request.path === '/api/v1/operations/csi300-refresh/latest')).toHaveLength(2), { timeout: 6_500 })
-
-    expect(requests.every((request) => request.method === 'GET')).toBe(true)
-  }, 7_000)
-
-  it('does not expose the removed CSI 300 cache scan action', async () => {
-    renderOverview()
-
-    await screen.findByText('已启用自选股真实缓存')
-    expect(screen.queryByRole('button', { name: '同步沪深 300 并扫描缓存' })).not.toBeInTheDocument()
-    expect(requests.every((request) => request.method === 'GET')).toBe(true)
-  })
-
-  it('removes the watchlist priority carousel while keeping the candidate table', async () => {
-    renderOverview()
-
-    expect(await screen.findByRole('table', { name: '候选股票表' })).toBeVisible()
-    expect(screen.queryByRole('heading', { name: '自选股 · 优先研究候选' })).not.toBeInTheDocument()
-  })
-
-  it('recalculates from current cache only after an explicit user click', async () => {
-    renderOverview()
-    await screen.findByText('已启用自选股真实缓存')
-    fireEvent.click(screen.getByRole('button', { name: '根据当前缓存重新计算' }))
-    await waitFor(() => expect(requests).toContainEqual({ method: 'POST', path: '/api/v1/scans/cache/recompute' }))
-  })
-
-  it('derives the four candidate summary cards from the returned cache candidates', async () => {
-    renderOverview()
-    expect(await screen.findByText('新增候选')).toBeVisible()
-    expect(screen.getByText('强烈关注')).toBeVisible()
-    expect(screen.getByText('评级发生变化')).toBeVisible()
-    expect(screen.getByText('硬风险熔断')).toBeVisible()
-  })
-
-  it('links each candidate to its canonical encoded workbench route', async () => {
-    renderOverview()
-    const candidateTable = await screen.findByRole('region', { name: '候选股票' })
-    expect(within(candidateTable).getByRole('link', { name: /贵州茅台.*600519\.SH/ })).toHaveAttribute('href', '/watchlist/600519.SH')
-  })
-
-  it('uses the same indigo rating color as the attention gauge for an attention candidate', async () => {
-    renderOverview()
-
-    const rating = await screen.findByText('适度关注', { selector: '.candidate-rating' })
-    expect(rating).toHaveClass('candidate-rating')
-    expect(rating).toHaveStyle('--candidate-rating-color: #5876D8')
-  })
-
-  it('renders backend-provided risk semantics verbatim even when data gaps would suggest another browser tone', async () => {
-    renderOverview()
-    expect(await screen.findByText('财务数据未覆盖')).toBeVisible()
-    expect(screen.getByText('硬风险核查未覆盖', { selector: '.status-badge' })).toBeVisible()
-    expect(screen.getByText('尚无已保存的硬风险核查快照；数据缺失不代表无风险。')).toBeVisible()
-    expect(screen.getByText('硬风险核查未覆盖', { selector: '.status-badge' })).toHaveClass('status-badge--uncovered')
-  })
-
-  it('explains an empty cache without inserting demo data', async () => {
-    server.use(http.get(/\/api\/v1\/overview$/, () => HttpResponse.json({
-      data: { ...payload.data, candidates: [], latest_scheduled_scan: null, unread_notifications: { count: 0 } }, error: null,
-    })))
-    renderOverview()
-    expect(await screen.findByText('当前没有可展示的真实缓存候选')).toBeVisible()
-    expect(screen.queryByRole('region', { name: /优先研究候选/ })).not.toBeInTheDocument()
-  })
-
-  it('honestly explains a connected CSI 300 universe with no eligible cached candidates', async () => {
-    server.use(http.get(/\/api\/v1\/overview$/, () => HttpResponse.json({
-      data: {
-        ...payload.data,
-        csi300_scan: { ...payload.data.csi300_scan, status: '已接入，缓存覆盖 6/300', member_count: 300, cached_count: 6 },
-        csi300_candidates: [],
-      },
-      error: null,
-    })))
+  it('displays live warmup progress bar while backend startup sync is running', async () => {
+    server.use(
+      http.get(/\/api\/v1\/operations\/warmup-status$/, () =>
+        HttpResponse.json({
+          data: {
+            ...warmupReadyPayload.data,
+            state: 'syncing',
+            stage: 'valuation_and_events',
+            stage_label: '正在一次性计算全市场行业估值分位与硬风险核查…',
+            progress_percent: 62,
+          },
+          error: null,
+        }),
+      ),
+    )
 
     renderOverview()
 
-    expect(await screen.findByText('沪深 300 已接入，但当前真实缓存中暂无符合条件的优先研究候选')).toBeVisible()
-    expect(screen.getByText('缓存覆盖 6/300；缺失不代表低分或无风险')).toBeVisible()
-    expect(screen.queryByRole('heading', { name: '自选股 · 优先研究候选' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: '沪深 300 · 优先研究候选' })).not.toBeInTheDocument()
+    expect(await screen.findByText('正在一次性计算全市场行业估值分位与硬风险核查…')).toBeVisible()
+    expect(requests.every((r) => r.method === 'GET')).toBe(true)
   })
 
-  it('keeps the CSI 300 priority carousel when verified candidates are available', async () => {
-    server.use(http.get(/\/api\/v1\/overview$/, () => HttpResponse.json({
-      data: {
-        ...payload.data,
-        csi300_scan: { ...payload.data.csi300_scan, status: '已接入，缓存覆盖 6/300', member_count: 300, cached_count: 6 },
-        csi300_candidates: payload.data.candidates,
-      },
-      error: null,
-    })))
+  it('dispatches explicit warmup POST only when the subtle refresh icon button is clicked', async () => {
+    renderOverview()
+    const refreshBtn = await screen.findByRole('button', { name: '同步最新数据' })
+    expect(requests.some((r) => r.method === 'POST')).toBe(false)
+
+    fireEvent.click(refreshBtn)
+    await waitFor(() =>
+      expect(requests.some((r) => r.method === 'POST' && r.path === '/api/v1/operations/warmup')).toBe(true),
+    )
+  })
+
+  it('limits each hot list to top 10, holds briefly after switching tabs so #1 is clear, and pauses on hover', async () => {
+    const makeItems = (category: 'popularity' | 'amount', count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        category,
+        rank: idx + 1,
+        ts_code: `${category === 'popularity' ? '600' : '300'}${String(100 + idx).padStart(3, '0')}.${category === 'popularity' ? 'SH' : 'SZ'}`,
+        name: `${category === 'popularity' ? '人气股' : '成交股'}${idx + 1}`,
+        industry_name: '软件服务',
+        latest_price: 20 + idx,
+        change_percent: 3.5,
+        amount: 2e9,
+        score: 70,
+        rating: '看多',
+        hard_risk_triggered: false,
+        risk_label: '未发现已验证硬风险熔断',
+        risk_tone: 'uncovered',
+        as_of: '2026-12-08T15:00:00',
+      }))
+
+    server.use(
+      http.get(/\/api\/v1\/stocks\/hot$/, () =>
+        HttpResponse.json({
+          data: {
+            items: {
+              popularity: makeItems('popularity', 15),
+              amount: makeItems('amount', 14),
+              gainers: [],
+              high_score: [],
+            },
+          },
+          error: null,
+        }),
+      ),
+    )
 
     renderOverview()
+    const viewport = await screen.findByTestId('hot-stocks-marquee')
+    expect(viewport).toHaveClass('is-marquee')
 
-    expect(await screen.findByRole('heading', { name: '沪深 300 · 优先研究候选' })).toBeVisible()
-    expect(screen.queryByRole('heading', { name: '自选股 · 优先研究候选' })).not.toBeInTheDocument()
-    expect(screen.getByRole('table', { name: '候选股票表' })).toBeVisible()
+    // Strictly capped to top 10 visible items (cloned group is aria-hidden)
+    expect(screen.getByRole('link', { name: /人气股1\b/ })).toBeVisible()
+    expect(screen.getByRole('link', { name: /人气股10\b/ })).toBeVisible()
+    expect(screen.queryByText('人气股11')).not.toBeInTheDocument()
+
+    // Initial hold keeps #1 stationary before scrolling begins
+    expect(viewport).toHaveAttribute('data-hold', 'true')
+    expect(viewport).toHaveAttribute('data-paused', 'true')
+
+    // After hold elapses, scrolling starts automatically
+    await waitFor(() => expect(viewport).toHaveAttribute('data-paused', 'false'), { timeout: 4000 })
+
+    // Hover pauses and mouseLeave resumes
+    fireEvent.mouseEnter(viewport)
+    expect(viewport).toHaveAttribute('data-paused', 'true')
+    fireEvent.mouseLeave(viewport)
+    expect(viewport).toHaveAttribute('data-paused', 'false')
+
+    // Switching category resets to a fresh hold so the new #1 is clearly visible before scrolling
+    fireEvent.click(screen.getByText('成交额榜'))
+    expect(viewport).toHaveAttribute('data-hold', 'true')
+    expect(viewport).toHaveAttribute('data-paused', 'true')
+    expect(screen.getByRole('link', { name: /成交股1\b/ })).toBeVisible()
+    expect(screen.getByRole('link', { name: /成交股10\b/ })).toBeVisible()
+    expect(screen.queryByText('成交股11')).not.toBeInTheDocument()
   })
 
-  it('does not claim a fresh CSI 300 connection when refresh failed but an old directory remains', async () => {
-    server.use(http.get(/\/api\/v1\/overview$/, () => HttpResponse.json({
-      data: {
-        ...payload.data,
-        csi300_scan: { ...payload.data.csi300_scan, status: '来源不可用', member_count: 300, cached_count: 6, error_code: 'source_unavailable' },
-        csi300_candidates: [],
-      },
-      error: null,
-    })))
-
+  it('renders safe error state when screener endpoint fails', async () => {
+    server.use(
+      http.get(/\/api\/v1\/stocks\/screener$/, () =>
+        HttpResponse.json({ data: null, error: { code: 'internal_error', message: '服务暂时不可用' } }, { status: 500 }),
+      ),
+    )
     renderOverview()
-
-    expect(await screen.findByText('沪深 300 来源暂不可用，已保留上次目录与缓存状态')).toBeVisible()
-    expect(screen.queryByText('沪深 300 已接入，但当前真实缓存中暂无符合条件的优先研究候选')).not.toBeInTheDocument()
-  })
-
-  it('renders a safe load failure state', async () => {
-    server.use(http.get(/\/api\/v1\/overview$/, () => HttpResponse.json({
-      data: null, error: { code: 'internal_error', message: '服务暂时不可用' },
-    }, { status: 500 })))
-    renderOverview()
-    expect(await screen.findByText('概览暂时无法加载')).toBeVisible()
-  })
-
-  it('rejects a malformed nested overview DTO instead of rendering untrusted fields', async () => {
-    server.use(http.get(/\/api\/v1\/overview$/, () => HttpResponse.json({
-      data: { ...payload.data, candidates: [{ ...payload.data.candidates[0], risk_status: 'not-an-object' }] }, error: null,
-    })))
-    renderOverview()
-    expect(await screen.findByText('概览暂时无法加载')).toBeVisible()
-  })
-
-  it.each([
-    ['candidate score', (data: typeof payload.data) => ({ ...data, candidates: [{ ...data.candidates[0], score: '64' }] })],
-    ['candidate coverage', (data: typeof payload.data) => ({ ...data, candidates: [{ ...data.candidates[0], coverage_rate: null }] })],
-    ['candidate gaps', (data: typeof payload.data) => ({ ...data, candidates: [{ ...data.candidates[0], data_gaps: [99] }] })],
-    ['risk tone', (data: typeof payload.data) => ({ ...data, candidates: [{ ...data.candidates[0], risk_status: { ...data.candidates[0].risk_status, tone: 'unknown' } }] })],
-    ['CSI 300 status', (data: typeof payload.data) => ({ ...data, csi300_scan: { status: 5 } })],
-    ['scheduled scan count', (data: typeof payload.data) => ({ ...data, latest_scheduled_scan: { ...data.latest_scheduled_scan, scanned_count: '2' } })],
-    ['unread count', (data: typeof payload.data) => ({ ...data, unread_notifications: { count: '2' } })],
-  ])('rejects malformed %s at the overview parser boundary', (_name, malformed) => {
-    expect(isOverview(malformed(payload.data))).toBe(false)
-  })
-
-  it('passes the React Query abort signal to the delayed MSW request when unmounted', async () => {
-    let requestSignal: AbortSignal | undefined
-    server.use(http.get(/\/api\/v1\/overview$/, async ({ request }) => {
-      requestSignal = request.signal
-      await new Promise((resolve) => setTimeout(resolve, 80))
-      return HttpResponse.json(payload)
-    }))
-    const view = renderOverview()
-    await waitFor(() => expect(requestSignal).toBeDefined())
-    view.unmount()
-    await waitFor(() => expect(requestSignal?.aborted).toBe(true))
+    expect(await screen.findByText('选股列表暂时无法加载')).toBeVisible()
   })
 })

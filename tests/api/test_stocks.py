@@ -216,3 +216,41 @@ def test_workbench_unknown_stock_uses_safe_not_found_envelope(api_client) -> Non
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"
+
+
+def test_workbench_exposes_compact_tv_votes_in_scorecard_factor_details(api_client, api_repository) -> None:
+    from datetime import timedelta
+    from finscope.research import build_scorecard
+
+    api_repository.upsert_securities([Security(ts_code=CODE, name="贵州茅台")])
+    api_repository.upsert_sources([
+        SourceReference(source_id=f"bar-{i}", source_type="market", title="日线", published_at=AS_OF)
+        for i in range(60)
+    ])
+    bars = [
+        DailyBar(
+            ts_code=CODE,
+            traded_at=AS_OF - timedelta(days=59 - i),
+            open=100 + i * 0.5,
+            high=102 + i * 0.5,
+            low=99 + i * 0.5,
+            close=101 + i * 0.5,
+            volume=10_000 + i * 100,
+            source_id=f"bar-{i}",
+        )
+        for i in range(60)
+    ]
+    api_repository.upsert_daily_bars(bars)
+    card = build_scorecard(ts_code=CODE, as_of=AS_OF, industry_kind=IndustryKind.NON_FINANCIAL, bars=bars)
+    api_repository.save_scorecards([card])
+
+    response = api_client.get(f"/api/v1/stocks/{CODE}/workbench")
+    assert response.status_code == 200
+    sc = response.json()["data"]["scorecard"]["data"]
+    tech = sc["factor_details"]["technical"]
+    assert "source_ids" not in tech
+    assert tech["ma_total"] > 0
+    assert tech["osc_total"] > 0
+    assert tech["tv_total"] == tech["ma_total"] + tech["osc_total"]
+    assert tech["tv_rating"] in {"强烈看多", "看多", "中立", "看空", "强烈看空"}
+

@@ -217,7 +217,7 @@ describe('PriorityCandidateCarousel', () => {
       <MemoryRouter initialEntries={['/']}>
         <Routes>
           <Route path="/" element={<PriorityCandidateCarousel candidates={candidates} csi300Status="尚未接通" />} />
-          <Route path="/watchlist/:tsCode" element={<p>已进入股票详情</p>} />
+          <Route path="/workbench/:tsCode" element={<p>已进入股票详情</p>} />
         </Routes>
       </MemoryRouter>,
     )

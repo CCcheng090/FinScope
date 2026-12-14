@@ -107,7 +107,7 @@ def test_hard_risk_is_avoid_without_a_second_penalty_for_same_evidence() -> None
         ),
     )
 
-    assert card.rating is AttentionRating.AVOID
+    assert card.rating is AttentionRating.STRONG_BEAR
     assert card.hard_risk_triggered is True
     assert card.risk_penalty == 0
     assert card.risk_penalty_source_ids == ()

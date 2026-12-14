@@ -28,6 +28,6 @@ def test_verified_hard_risk_reaches_scan_and_keeps_traceable_source(tmp_path) ->
     card = scan_watchlist_from_cache(repo, [WatchlistEntry(ts_code=security.ts_code, name=security.name)], as_of=now).scorecards[0]
 
     assert card.hard_risk_triggered is True
-    assert card.rating is AttentionRating.AVOID
+    assert card.rating is AttentionRating.STRONG_BEAR
     assert risk_source.source_id in card.source_ids
     assert repo.get_sources([risk_source.source_id])[0].title == "重大负面公告"

@@ -7,12 +7,22 @@ policy defines reproducible severity thresholds.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 from finscope.models import SourceReference
 from finscope.research import FactAvailability, FactDomain, SourceStatus
+
+
+def _run_bounded(fn: Any, timeout_seconds: float = 10.0) -> Any:
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="finscope-soft-risk")
+    future = pool.submit(fn)
+    try:
+        return future.result(timeout=timeout_seconds)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,15 +36,18 @@ class SoftRiskFacts:
 class SoftRiskFactsProvider:
     """Fetch the three currently usable soft-risk coverage sources."""
 
-    def __init__(self, *, tushare_client: Any | None, akshare_module: Any) -> None:
+    def __init__(
+        self, *, tushare_client: Any | None, akshare_module: Any, timeout_seconds: float = 10.0,
+    ) -> None:
         self._tushare_client = tushare_client
         self._akshare = akshare_module
+        self._timeout_seconds = timeout_seconds
 
     def fetch(self, ts_code: str, *, checked_at: datetime | None = None) -> SoftRiskFacts:
         now = checked_at or datetime.now()
         symbol = ts_code.split(".", maxsplit=1)[0]
-        results = (
-            self._fetch_akshare(
+        tasks = (
+            lambda: self._fetch_akshare(
                 ts_code=ts_code,
                 now=now,
                 endpoint="individual_pledge",
@@ -43,15 +56,27 @@ class SoftRiskFactsProvider:
                     symbol=symbol
                 ),
             ),
-            self._fetch_akshare(
+            lambda: self._fetch_akshare(
                 ts_code=ts_code,
                 now=now,
                 endpoint="shareholder_change",
                 name="股东变动",
                 loader=lambda: self._akshare.stock_shareholder_change_ths(symbol=symbol),
             ),
-            self._fetch_share_float(ts_code=ts_code, now=now),
+            lambda: self._fetch_share_float(ts_code=ts_code, now=now),
         )
+        pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="finscope-soft-risk")
+        futures = [pool.submit(task) for task in tasks]
+        results = []
+        endpoints = (("AKShare", "individual_pledge"), ("AKShare", "shareholder_change"), ("AKShare", "share_float"))
+        try:
+            for (provider_name, ep), future in zip(endpoints, futures):
+                try:
+                    results.append(future.result(timeout=self._timeout_seconds))
+                except Exception:
+                    results.append((None, self._unavailable_status(ts_code, now, provider_name, ep)))
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         return SoftRiskFacts(
             sources=tuple(item[0] for item in results if item[0] is not None),
             statuses=tuple(item[1] for item in results),

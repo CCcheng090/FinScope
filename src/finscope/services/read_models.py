@@ -147,13 +147,24 @@ def overview(repository: SQLiteRepository) -> dict[str, object]:
     directory_complete = len(members) == 300 and universe.member_count == 300
     fresh_codes: set[str] = set()
     now = datetime.now()
-    for member in members:
-        try:
-            bars = repository.get_daily_bars(member.ts_code)
-        except KeyError:
-            continue
-        if bars and 0 <= (now.date() - max(item.traded_at for item in bars).date()).days <= 10:
-            fresh_codes.add(member.ts_code)
+    latest_dates = (
+        repository.latest_daily_bar_dates()
+        if hasattr(repository, "latest_daily_bar_dates")
+        else {}
+    )
+    if latest_dates:
+        for member in members:
+            latest_at = latest_dates.get(member.ts_code)
+            if latest_at is not None and 0 <= (now.date() - latest_at.date()).days <= 10:
+                fresh_codes.add(member.ts_code)
+    else:
+        for member in members:
+            try:
+                bars = repository.get_daily_bars(member.ts_code)
+            except KeyError:
+                continue
+            if bars and 0 <= (now.date() - max(item.traded_at for item in bars).date()).days <= 10:
+                fresh_codes.add(member.ts_code)
     csi300_candidates = [
         candidate_item(member.ts_code, member.name, scorecards[member.ts_code])
         for member in members
@@ -226,9 +237,17 @@ _DAILY_BAR_RANGE_DAYS = {"1m": 31, "3m": 92, "6m": 183, "1y": 366}
 def daily_bar_series(repository: SQLiteRepository, ts_code: str, requested_range: str) -> dict[str, object]:
     """Return an OHLCV range from SQLite only, with averages over full cache history."""
 
-    if ts_code not in {item.ts_code for item in repository.list_securities()}:
+    security = (
+        repository.get_security(ts_code)
+        if hasattr(repository, "get_security")
+        else next((item for item in repository.list_securities() if item.ts_code == ts_code), None)
+    )
+    if security is None:
         raise KeyError(ts_code)
-    bars = repository.get_daily_bars(ts_code)
+    try:
+        bars = repository.get_daily_bars(ts_code)
+    except KeyError:
+        bars = []
     if not bars:
         return {
             "ts_code": ts_code, "requested_range": requested_range, "state": "数据缺失",
@@ -254,6 +273,19 @@ def daily_bar_series(repository: SQLiteRepository, ts_code: str, requested_range
     }
 
 
+def _public_factor_details(card: ResearchScorecard) -> dict[str, dict[str, object]]:
+    """Expose sanitized factor details (including compact TV vote counts) without bulky source_ids lists."""
+
+    return {
+        name: {
+            key: value
+            for key, value in details.items()
+            if key != "source_ids"
+        }
+        for name, details in (card.factor_details or {}).items()
+    }
+
+
 def _workbench_scorecard(card: ResearchScorecard | None) -> dict[str, object] | None:
     if card is None:
         return None
@@ -266,6 +298,7 @@ def _workbench_scorecard(card: ResearchScorecard | None) -> dict[str, object] | 
         "factor_scores": card.factor_scores, "factor_statuses": {
             name: status.value for name, status in card.factor_statuses.items()
         },
+        "factor_details": _public_factor_details(card),
     }
 
 
@@ -458,7 +491,13 @@ def _workbench_source_ids(
 
 
 def _resolve_sources(repository: SQLiteRepository, source_ids: list[str]) -> tuple[list, list[str]]:
-    """Resolve source rows independently so one pruned record cannot hide others."""
+    """Resolve source rows in one batch query while preserving order and missing IDs."""
+
+    if hasattr(repository, "get_sources_map"):
+        resolved_map = repository.get_sources_map(source_ids)
+        resolved = [resolved_map[sid] for sid in source_ids if sid in resolved_map]
+        missing = [sid for sid in source_ids if sid not in resolved_map]
+        return resolved, missing
 
     resolved = []
     missing: list[str] = []
@@ -471,14 +510,24 @@ def _resolve_sources(repository: SQLiteRepository, source_ids: list[str]) -> tup
 
 
 def workbench(repository: SQLiteRepository, ts_code: str) -> dict[str, object]:
-    """Assemble a workbench entirely from persisted cache rows."""
+    """Assemble a workbench entirely from persisted cache rows using O(1) lookups."""
 
-    securities = {item.ts_code: item for item in repository.list_securities()}
-    security = securities.get(ts_code)
+    if hasattr(repository, "get_security"):
+        security = repository.get_security(ts_code)
+    else:
+        securities = {item.ts_code: item for item in repository.list_securities()}
+        security = securities.get(ts_code)
     if security is None:
         raise KeyError(ts_code)
-    watchlist = {entry.ts_code: entry for entry in repository.list_watchlist_entries()}
-    bars = repository.get_daily_bars(ts_code)
+    try:
+        wl_entry = repository.get_watchlist_entry(ts_code)
+        is_enabled = bool(wl_entry.enabled)
+    except KeyError:
+        is_enabled = False
+    try:
+        bars = repository.get_daily_bars(ts_code)
+    except KeyError:
+        bars = []
     closes = [item.close for item in bars]
     market_bars = [{
         "traded_at": _timestamp(item.traded_at), "open": item.open, "high": item.high,
@@ -486,7 +535,11 @@ def workbench(repository: SQLiteRepository, ts_code: str) -> dict[str, object]:
         "ma5": _moving_average(closes, 5, index), "ma20": _moving_average(closes, 20, index),
         "ma60": _moving_average(closes, 60, index), "source_id": item.source_id,
     } for index, item in enumerate(bars)]
-    card = _latest_scorecards_by_code(repository).get(ts_code)
+    card = (
+        repository.get_latest_scorecard(ts_code)
+        if hasattr(repository, "get_latest_scorecard")
+        else _latest_scorecards_by_code(repository).get(ts_code)
+    )
     risk_snapshot = repository.get_risk_snapshot(ts_code)
     penalties = repository.list_verified_risk_penalties(ts_code)
     financial = repository.get_financial_snapshot(ts_code)
@@ -515,7 +568,7 @@ def workbench(repository: SQLiteRepository, ts_code: str) -> dict[str, object]:
         "items": [point.as_dict() for point in radar_points],
     }
     return {
-        "identity": {"ts_code": ts_code, "name": security.name, "enabled": bool(watchlist.get(ts_code, None) and watchlist[ts_code].enabled)},
+        "identity": {"ts_code": ts_code, "name": security.name, "enabled": is_enabled},
         "market": {"bars": market_bars, "latest_data_at": _timestamp(bars[-1].traded_at) if bars else None,
                    "state": "available" if bars else "数据缺失"},
         "scorecard": _scorecard_availability(card),
@@ -582,4 +635,282 @@ def archived_run_detail(run: ArchivedResearchRun) -> dict[str, object]:
             "risk_level": brief.risk_level.value, "evidence_completeness": brief.evidence_completeness,
             "action": brief.action, "generated_at": _timestamp(brief.generated_at), "disclaimer": brief.disclaimer,
         }, "snapshot": snapshot_dto,
+    }
+
+
+def _screener_item_dto(row) -> dict[str, object]:
+    return {
+        "ts_code": row.ts_code,
+        "name": row.name,
+        "industry_name": row.industry_name,
+        "latest_price": row.latest_price,
+        "change_percent": row.change_percent,
+        "turnover_rate": row.turnover_rate,
+        "volume": row.volume,
+        "amount": row.amount,
+        "pe_ttm": row.pe_ttm,
+        "pb": row.pb,
+        "hot_rank": row.hot_rank,
+        "is_csi300": row.is_csi300,
+        "in_watchlist": row.in_watchlist,
+        "score": row.score,
+        "rating": row.rating,
+        "coverage_rate": row.coverage_rate,
+        "hard_risk_triggered": row.hard_risk_triggered,
+        "risk_penalty": row.risk_penalty,
+        "risk_status": {
+            "label": row.risk_label,
+            "tone": row.risk_tone,
+            "qualified_wording": row.risk_qualified_wording,
+        },
+        "reason": row.reason,
+        "data_gaps": list(row.data_gaps),
+        "as_of": _timestamp(row.as_of),
+        "technical_score": row.technical_score,
+        "fundamental_score": row.fundamental_score,
+        "valuation_score": row.valuation_score,
+        "technical_rating": row.technical_rating,
+    }
+
+
+def _fallback_screener_rows(repository: SQLiteRepository) -> list[dict[str, object]]:
+    """Pure read-only projection when stock_screener_snapshot has not been populated yet."""
+
+    securities: dict[str, object] = {
+        item.ts_code: item for item in repository.list_security_directory()
+    }
+    for item in repository.list_securities():
+        securities[item.ts_code] = item
+    if not securities:
+        return []
+    watchlist_codes = {
+        entry.ts_code for entry in repository.list_watchlist_entries(enabled_only=True)
+    }
+    csi300_codes = {member.ts_code for member in repository.list_csi300_constituents()}
+    scorecards = _latest_scorecards_by_code(repository)
+    industries = repository.list_all_industry_profiles()
+    valuations = repository.list_all_valuation_snapshots()
+    latest_dates = repository.latest_daily_bar_dates()
+
+    items: list[dict[str, object]] = []
+    for code, sec in securities.items():
+        card = scorecards.get(code)
+        ind = industries.get(code)
+        val = valuations.get(code)
+        if card is not None:
+            risk_status = _candidate_risk_status(repository, card)
+            reason = _candidate_reason(card)
+            score = card.score
+            rating = RATING_LABELS[card.rating]
+            coverage = card.coverage_rate
+            hard_risk = card.hard_risk_triggered
+            penalty = card.risk_penalty
+            gaps = list(card.data_gaps)
+            as_of = _timestamp(card.as_of)
+        else:
+            risk_status = {
+                "label": "硬风险核查未覆盖",
+                "tone": CandidateRiskTone.UNCOVERED,
+                "qualified_wording": "尚无已保存的硬风险核查快照；数据缺失不代表无风险。",
+            }
+            reason = "尚无持久化评分卡"
+            score = None
+            rating = None
+            coverage = None
+            hard_risk = False
+            penalty = 0.0
+            gaps = []
+            as_of = _timestamp(latest_dates.get(code))
+        items.append({
+            "ts_code": code,
+            "name": sec.name,
+            "industry_name": ind.industry_name if ind else (val.industry_name if val else None),
+            "latest_price": None,
+            "change_percent": None,
+            "turnover_rate": None,
+            "volume": None,
+            "amount": None,
+            "pe_ttm": val.pe_ttm if val else None,
+            "pb": val.pb if val else None,
+            "hot_rank": None,
+            "is_csi300": code in csi300_codes,
+            "in_watchlist": code in watchlist_codes,
+            "score": score,
+            "rating": rating,
+            "coverage_rate": coverage,
+            "hard_risk_triggered": hard_risk,
+            "risk_penalty": penalty,
+            "risk_status": {
+                "label": risk_status["label"],
+                "tone": risk_status["tone"].value if hasattr(risk_status["tone"], "value") else str(risk_status["tone"]),
+                "qualified_wording": risk_status["qualified_wording"],
+            },
+            "reason": reason,
+            "data_gaps": gaps,
+            "as_of": as_of,
+            "technical_score": card.factor_scores.get("technical") if card is not None else None,
+            "fundamental_score": card.factor_scores.get("fundamental") if card is not None else None,
+            "valuation_score": card.factor_scores.get("valuation") if card is not None else None,
+            "technical_rating": (
+                str(card.factor_details.get("technical", {}).get("tv_rating"))
+                if card is not None and card.factor_details.get("technical", {}).get("tv_rating") is not None
+                else None
+            ),
+        })
+    return items
+
+
+def screener_page(
+    repository: SQLiteRepository,
+    *,
+    scope: str = "all",
+    query: str = "",
+    industry: str | None = None,
+    rating: str | None = None,
+    min_score: float | None = None,
+    exclude_hard_risk: bool = False,
+    sort: str = "score_desc",
+    style: str = "balanced",
+    page: int = 1,
+    page_size: int = 50,
+) -> dict[str, object]:
+    """Read paginated full-market screener rows from SQLite without side effects."""
+
+    style_key = style if style in {"balanced", "momentum", "value"} else "balanced"
+    result = repository.query_screener(
+        scope=scope,
+        query=query,
+        industry=industry,
+        rating=rating,
+        min_score=min_score,
+        exclude_hard_risk=exclude_hard_risk,
+        sort=sort,
+        style=style_key,
+        page=page,
+        page_size=page_size,
+    )
+    if result.summary["total_count"] > 0:
+        return {
+            "items": [_screener_item_dto(row) for row in result.items],
+            "total": result.total,
+            "page": result.page,
+            "page_size": result.page_size,
+            "style": style_key,
+            "industries": list(result.industries),
+            "summary": dict(result.summary),
+        }
+
+    # Read-only fallback for legacy/seeded databases before first warmup
+    all_rows = _fallback_screener_rows(repository)
+    industries_set = sorted({str(r["industry_name"]) for r in all_rows if r["industry_name"]})
+    bullish_labels = {"强烈看多", "看多", "强烈关注", "适度关注"}
+    strong_labels = {"强烈看多", "强烈关注"}
+    summary = {
+        "total_count": len(all_rows),
+        "scored_count": sum(1 for r in all_rows if r["score"] is not None),
+        "eligible_count": sum(
+            1 for r in all_rows
+            if not r["hard_risk_triggered"] and (r["score"] or 0) >= 55 and r["rating"] in bullish_labels
+        ),
+        "strong_count": sum(1 for r in all_rows if r["rating"] in strong_labels),
+        "hard_risk_count": sum(1 for r in all_rows if r["hard_risk_triggered"]),
+        "watchlist_count": sum(1 for r in all_rows if r["in_watchlist"]),
+        "csi300_count": sum(1 for r in all_rows if r["is_csi300"]),
+        "latest_as_of": max((str(r["as_of"]) for r in all_rows if r["as_of"]), default=None),
+    }
+    filtered = all_rows
+    if scope == "watchlist":
+        filtered = [r for r in filtered if r["in_watchlist"]]
+    elif scope == "csi300":
+        filtered = [r for r in filtered if r["is_csi300"]]
+    elif scope == "high_score":
+        filtered = [
+            r for r in filtered
+            if not r["hard_risk_triggered"] and (r["score"] or 0) >= 55 and r["rating"] in bullish_labels
+        ]
+    elif scope == "risk":
+        filtered = [r for r in filtered if r["hard_risk_triggered"]]
+    elif scope == "hot":
+        filtered = [r for r in filtered if r["hot_rank"] is not None]
+
+    needle = query.strip().lower()
+    if needle:
+        filtered = [
+            r for r in filtered
+            if needle in str(r["ts_code"]).lower()
+            or needle in str(r["name"]).lower()
+            or needle in str(r["industry_name"] or "").lower()
+        ]
+    if industry:
+        filtered = [r for r in filtered if r["industry_name"] == industry.strip()]
+    if rating:
+        filtered = [r for r in filtered if r["rating"] == rating.strip()]
+    if min_score is not None:
+        filtered = [r for r in filtered if r["score"] is not None and float(r["score"]) >= min_score]
+    if exclude_hard_risk:
+        filtered = [r for r in filtered if not r["hard_risk_triggered"]]
+
+    filtered.sort(
+        key=lambda r: (
+            0 if r["score"] is not None else 1,
+            -(float(r["score"]) if r["score"] is not None else -1.0),
+            str(r["ts_code"]),
+        )
+    )
+    safe_page = max(1, int(page))
+    safe_size = min(200, max(1, int(page_size)))
+    start = (safe_page - 1) * safe_size
+    return {
+        "items": filtered[start:start + safe_size],
+        "total": len(filtered),
+        "page": safe_page,
+        "page_size": safe_size,
+        "style": style_key,
+        "industries": industries_set,
+        "summary": summary,
+    }
+
+
+def hot_stocks_view(repository: SQLiteRepository, *, limit: int = 20) -> dict[str, object]:
+    """Read cached popular/active stocks strictly from SQLite."""
+
+    raw = repository.list_hot_stocks(limit=limit)
+    items: dict[str, list[dict[str, object]]] = {}
+    for category in ("popularity", "amount", "gainers", "high_score"):
+        items[category] = [
+            {
+                "category": item.category,
+                "rank": item.rank,
+                "ts_code": item.ts_code,
+                "name": item.name,
+                "industry_name": item.industry_name,
+                "latest_price": item.latest_price,
+                "change_percent": item.change_percent,
+                "amount": item.amount,
+                "score": item.score,
+                "rating": item.rating,
+                "hard_risk_triggered": item.hard_risk_triggered,
+                "risk_label": item.risk_label,
+                "risk_tone": item.risk_tone,
+                "as_of": _timestamp(item.as_of),
+            }
+            for item in raw.get(category, [])
+        ]
+    return {"items": items}
+
+
+def research_job_dto(job) -> dict[str, object]:
+    return {
+        "job_id": job.job_id,
+        "ts_code": job.ts_code,
+        "name": job.name,
+        "status": job.status,
+        "stage": job.stage,
+        "run_id": job.run_id,
+        "notification_id": job.notification_id,
+        "error_code": job.error_code,
+        "created_at": _timestamp(job.created_at),
+        "started_at": _timestamp(job.started_at),
+        "completed_at": _timestamp(job.completed_at),
+        "updated_at": _timestamp(job.updated_at),
     }

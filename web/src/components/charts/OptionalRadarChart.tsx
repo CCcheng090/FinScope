@@ -49,9 +49,29 @@ export function OptionalRadarChart({ data }: OptionalRadarChartProps) {
       if (!element.current) return
       chart = echarts.init(element.current)
       chart.setOption({
-        tooltip: { trigger: 'item', valueFormatter: (value: number | string) => `${value} 风险值` },
-        radar: { indicator: points.map((point) => ({ name: point.name, max: 100 })), splitArea: { areaStyle: { color: ['#fbfcff', '#f6f8fc'] } } },
-        series: [{ type: 'radar', data: [{ value: points.map((point) => point.value!), areaStyle: { color: 'rgba(79,99,246,.18)' }, lineStyle: { color: '#4f63f6' } }] }],
+        tooltip: {
+          trigger: 'item',
+          backgroundColor: 'rgba(14, 18, 26, 0.94)',
+          borderColor: 'rgba(255, 255, 255, 0.14)',
+          textStyle: { color: '#f4f7fa' },
+          valueFormatter: (value: number | string) => `${value} 风险值`,
+        },
+        radar: {
+          indicator: points.map((point) => ({ name: point.name, max: 100 })),
+          axisName: { color: 'rgba(244, 247, 250, 0.72)', fontSize: 12 },
+          splitArea: { areaStyle: { color: ['rgba(255, 255, 255, 0.03)', 'rgba(255, 255, 255, 0.015)'] } },
+          splitLine: { lineStyle: { color: 'rgba(255, 255, 255, 0.08)' } },
+          axisLine: { lineStyle: { color: 'rgba(255, 255, 255, 0.10)' } },
+        },
+        series: [{
+          type: 'radar',
+          data: [{
+            value: points.map((point) => point.value!),
+            areaStyle: { color: 'rgba(140, 248, 176, 0.16)' },
+            lineStyle: { color: '#8cf8b0', width: 2 },
+            itemStyle: { color: '#8cf8b0' },
+          }],
+        }],
       })
     })
     return () => chart?.dispose()

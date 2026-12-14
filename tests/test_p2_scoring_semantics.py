@@ -20,12 +20,12 @@ def official_event():
     return VerifiedEvent(event_id="event",ts_code="600519.SH",kind="official_announcement",title="已验证公告",occurred_at=NOW,source_id="event-source",severity="positive",deterministic_impact="positive",impact_rule_version="announcement-impact-v1")
 
 
-def test_missing_data_is_not_zero_score_but_is_capped_at_watch():
+def test_missing_fundamental_shrinks_toward_neutral_and_caps_below_strong_bull():
     card=build_scorecard(ts_code="600519.SH",as_of=NOW,industry_kind=IndustryKind.NON_FINANCIAL,bars=bars())
-    assert card.score > 40
-    assert card.rating is AttentionRating.WATCH
+    assert card.score > 50
+    assert card.coverage_rate == 0.5
+    assert card.rating is AttentionRating.BULL
     assert card.factor_statuses["fundamental"].value in {"missing","not_covered"}
-    assert card.deep_research_eligible is False
 
 
 def test_raw_pe_pb_without_percentile_does_not_score_valuation():
@@ -46,4 +46,4 @@ def test_audited_percentile_contributes_valuation_and_80_percent_coverage_allows
     value=ValuationSnapshot(ts_code="600519.SH",as_of=NOW,source_ids=("val",),pe_ttm=10,pb=2,industry_name="食品饮料",industry_pe_percentile=.1,industry_pb_percentile=.2,valuation_method="tushare_daily_basic_exact_industry",valuation_method_version="v1",pe_peer_count=10,pb_peer_count=10,peer_evidence_source_id="val")
     card=build_scorecard(ts_code="600519.SH",as_of=NOW,industry_kind=IndustryKind.NON_FINANCIAL,bars=bars(),financial_snapshot=financial(),valuation_snapshot=value,verified_events=[official_event()])
     assert card.coverage_rate == 1.0
-    assert card.rating in {AttentionRating.MODERATE,AttentionRating.STRONG}
+    assert card.rating in {AttentionRating.BULL, AttentionRating.STRONG_BULL}

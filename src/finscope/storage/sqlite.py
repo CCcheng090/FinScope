@@ -6,9 +6,9 @@ import json
 import re
 import sqlite3
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -17,7 +17,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from finscope.data.models import Csi300Constituent, DailyBar, IntradayBar, Security
 from finscope.models import ResearchBrief, SourceReference, StockEvent
-from finscope.research.scoring import FinancialSnapshot, IndustryProfile, ResearchScorecard
+from finscope.research.scoring import (
+    FinancialSnapshot,
+    IndustryProfile,
+    RATING_LABELS,
+    ResearchScorecard,
+    ResearchStyle,
+    compute_strategy_score,
+)
 from finscope.research.facts import (
     RiskSnapshot,
     SourceStatus,
@@ -246,6 +253,94 @@ class ArchivedResearchRun:
     snapshot_state: Literal["valid", "legacy_missing", "invalid"]
 
 
+@dataclass(frozen=True, slots=True)
+class ScreenerSnapshotRow:
+    """Materialized single-row projection for fast full-market screening."""
+
+    ts_code: str
+    name: str
+    industry_name: str | None
+    latest_price: float | None
+    change_percent: float | None
+    turnover_rate: float | None
+    volume: float | None
+    amount: float | None
+    pe_ttm: float | None
+    pb: float | None
+    hot_rank: int | None
+    is_csi300: bool
+    in_watchlist: bool
+    score: float | None
+    rating: str | None
+    coverage_rate: float | None
+    hard_risk_triggered: bool
+    risk_penalty: float
+    risk_label: str
+    risk_tone: str
+    risk_qualified_wording: str
+    reason: str
+    data_gaps: tuple[str, ...]
+    as_of: datetime | None
+    updated_at: datetime
+    technical_score: float | None = None
+    fundamental_score: float | None = None
+    valuation_score: float | None = None
+    event_delta: float = 0.0
+    technical_rating: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenerPage:
+    """Paginated screener result with aggregate counts and available industries."""
+
+    items: tuple[ScreenerSnapshotRow, ...]
+    total: int
+    page: int
+    page_size: int
+    industries: tuple[str, ...]
+    summary: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class HotStockItem:
+    """One ranked popular/active stock card for the homepage strip."""
+
+    category: Literal["popularity", "amount", "gainers", "high_score"]
+    rank: int
+    ts_code: str
+    name: str
+    industry_name: str | None
+    latest_price: float | None
+    change_percent: float | None
+    amount: float | None
+    score: float | None
+    rating: str | None
+    hard_risk_triggered: bool
+    risk_label: str | None
+    risk_tone: str | None
+    source_id: str | None
+    as_of: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchJob:
+    """Durable background job record for async LLM research brief generation."""
+
+    job_id: str
+    ts_code: str
+    name: str
+    status: Literal["queued", "running", "succeeded", "failed"]
+    stage: str
+    run_id: str | None
+    notification_id: str | None
+    error_code: str | None
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+    updated_at: datetime
+
+
 class SQLiteRepository:
     """Store validated market records locally with idempotent writes.
 
@@ -283,6 +378,8 @@ class SQLiteRepository:
         # timeout lets SQLite serialize their writes instead of turning normal
         # short-lived lock contention into a failed refresh item.
         connection.execute("PRAGMA busy_timeout = 30000")
+        if not self.read_only:
+            connection.execute("PRAGMA synchronous = NORMAL")
         return connection
 
     @contextmanager
@@ -677,6 +774,101 @@ class SQLiteRepository:
                     ON csi300_cache_refresh_runs(created_at DESC, run_id DESC);
                 CREATE INDEX IF NOT EXISTS idx_csi300_cache_refresh_items_claim
                     ON csi300_cache_refresh_items(run_id, status, ts_code);
+
+                CREATE TABLE IF NOT EXISTS stock_screener_snapshot (
+                    ts_code TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    industry_name TEXT,
+                    latest_price REAL,
+                    change_percent REAL,
+                    turnover_rate REAL,
+                    volume REAL,
+                    amount REAL,
+                    pe_ttm REAL,
+                    pb REAL,
+                    hot_rank INTEGER,
+                    is_csi300 INTEGER NOT NULL DEFAULT 0 CHECK (is_csi300 IN (0, 1)),
+                    in_watchlist INTEGER NOT NULL DEFAULT 0 CHECK (in_watchlist IN (0, 1)),
+                    score REAL,
+                    rating TEXT,
+                    coverage_rate REAL,
+                    hard_risk_triggered INTEGER NOT NULL DEFAULT 0 CHECK (hard_risk_triggered IN (0, 1)),
+                    risk_penalty REAL NOT NULL DEFAULT 0,
+                    risk_label TEXT NOT NULL DEFAULT '硬风险核查未覆盖',
+                    risk_tone TEXT NOT NULL DEFAULT 'uncovered',
+                    risk_qualified_wording TEXT NOT NULL DEFAULT '尚无已保存的硬风险核查快照；数据缺失不代表无风险。',
+                    reason TEXT NOT NULL DEFAULT '等待评分计算',
+                    data_gaps_json TEXT NOT NULL DEFAULT '[]',
+                    as_of TEXT,
+                    updated_at TEXT NOT NULL,
+                    technical_score REAL,
+                    fundamental_score REAL,
+                    valuation_score REAL,
+                    event_delta REAL NOT NULL DEFAULT 0,
+                    technical_rating TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS hot_stocks (
+                    category TEXT NOT NULL CHECK (category IN ('popularity', 'amount', 'gainers', 'high_score')),
+                    rank INTEGER NOT NULL CHECK (rank >= 1),
+                    ts_code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    industry_name TEXT,
+                    latest_price REAL,
+                    change_percent REAL,
+                    amount REAL,
+                    score REAL,
+                    rating TEXT,
+                    hard_risk_triggered INTEGER NOT NULL DEFAULT 0 CHECK (hard_risk_triggered IN (0, 1)),
+                    risk_label TEXT,
+                    risk_tone TEXT,
+                    source_id TEXT,
+                    as_of TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (category, rank)
+                );
+
+                CREATE TABLE IF NOT EXISTS research_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    ts_code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+                    stage TEXT NOT NULL DEFAULT 'queued',
+                    run_id TEXT,
+                    notification_id TEXT,
+                    error_code TEXT,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS runtime_settings (
+                    setting_key TEXT PRIMARY KEY,
+                    setting_value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_screener_score
+                    ON stock_screener_snapshot(score DESC, ts_code ASC);
+                CREATE INDEX IF NOT EXISTS idx_screener_hot
+                    ON stock_screener_snapshot(hot_rank ASC, amount DESC);
+                CREATE INDEX IF NOT EXISTS idx_screener_amount
+                    ON stock_screener_snapshot(amount DESC, ts_code ASC);
+                CREATE INDEX IF NOT EXISTS idx_screener_change
+                    ON stock_screener_snapshot(change_percent DESC, ts_code ASC);
+                CREATE INDEX IF NOT EXISTS idx_screener_industry
+                    ON stock_screener_snapshot(industry_name, score DESC);
+                CREATE INDEX IF NOT EXISTS idx_screener_watchlist
+                    ON stock_screener_snapshot(in_watchlist, score DESC);
+                CREATE INDEX IF NOT EXISTS idx_screener_csi300
+                    ON stock_screener_snapshot(is_csi300, score DESC);
+                CREATE INDEX IF NOT EXISTS idx_hot_stocks_cat_rank
+                    ON hot_stocks(category, rank ASC);
+                CREATE INDEX IF NOT EXISTS idx_research_jobs_ts_created
+                    ON research_jobs(ts_code, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_research_jobs_created
+                    ON research_jobs(created_at DESC);
                 """
             )
             columns = {
@@ -718,6 +910,21 @@ class SQLiteRepository:
                     ADD COLUMN total_count INTEGER NOT NULL DEFAULT 300
                     CHECK (total_count = 300)"""
                 )
+            screener_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(stock_screener_snapshot)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("technical_score", "REAL"),
+                ("fundamental_score", "REAL"),
+                ("valuation_score", "REAL"),
+                ("event_delta", "REAL NOT NULL DEFAULT 0"),
+                ("technical_rating", "TEXT"),
+            ):
+                if col_name not in screener_columns:
+                    connection.execute(
+                        f"ALTER TABLE stock_screener_snapshot ADD COLUMN {col_name} {col_ddl}"
+                    )
             connection.execute(
                 """CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe_key
                 ON notifications(dedupe_key) WHERE dedupe_key IS NOT NULL"""
@@ -2235,6 +2442,46 @@ class SQLiteRepository:
             rows = connection.execute(query, parameters).fetchall()
         return [ResearchScorecard.model_validate_json(row["scorecard_json"]) for row in rows]
 
+    def get_latest_scorecard(self, ts_code: str) -> ResearchScorecard | None:
+        """Fast single-stock indexed lookup for the latest persisted scorecard."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT scorecard_json FROM research_scorecards
+                WHERE ts_code = ?
+                ORDER BY created_at DESC, as_of DESC
+                LIMIT 1""",
+                (ts_code,),
+            ).fetchone()
+        return ResearchScorecard.model_validate_json(row["scorecard_json"]) if row else None
+
+    def get_sources_map(self, source_ids: Sequence[str]) -> dict[str, SourceReference]:
+        """Resolve all existing source rows for the given IDs in chunked IN queries."""
+
+        unique = list(dict.fromkeys(item for item in source_ids if item))
+        if not unique:
+            return {}
+        found: dict[str, SourceReference] = {}
+        with self._connection() as connection:
+            for offset in range(0, len(unique), 500):
+                chunk = unique[offset:offset + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = connection.execute(
+                    f"""SELECT source_id, source_type, title, published_at, url, excerpt
+                    FROM sources WHERE source_id IN ({placeholders})""",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    found[row["source_id"]] = SourceReference(
+                        source_id=row["source_id"],
+                        source_type=row["source_type"],
+                        title=row["title"],
+                        published_at=self._parse_timestamp(row["published_at"]),
+                        url=row["url"],
+                        excerpt=row["excerpt"] or "",
+                    )
+        return found
+
     def save_research_run(
         self,
         brief: ResearchBrief,
@@ -3049,3 +3296,959 @@ class SQLiteRepository:
             provider_name=row["provider_name"],
             error_code=row["error_code"],
         )
+
+    def get_security(self, ts_code: str) -> Security | None:
+        """Look up a security in cached securities or the full directory."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT ts_code, name FROM securities WHERE ts_code = ?",
+                (ts_code,),
+            ).fetchone()
+            if row is None:
+                try:
+                    row = connection.execute(
+                        "SELECT ts_code, name FROM security_directory WHERE ts_code = ?",
+                        (ts_code,),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    row = None
+        if row is None:
+            return None
+        return Security(ts_code=row["ts_code"], name=row["name"])
+
+    def upsert_securities_and_directory(self, securities: Sequence[Security]) -> int:
+        """Batch upsert securities into both securities and security_directory."""
+
+        records = list(securities)
+        if not records:
+            return 0
+        now = datetime.now().isoformat()
+        sec_rows = [(item.ts_code, item.name, now) for item in records]
+        dir_rows = [
+            (item.ts_code, item.name, item.ts_code.split(".", 1)[-1], now)
+            for item in records
+        ]
+        with self._connection() as connection:
+            connection.executemany(
+                """INSERT INTO securities (ts_code, name, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at""",
+                sec_rows,
+            )
+            connection.executemany(
+                """INSERT INTO security_directory (ts_code, name, exchange, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET name = excluded.name, exchange = excluded.exchange,
+                    updated_at = excluded.updated_at""",
+                dir_rows,
+            )
+            connection.commit()
+        return len(records)
+
+    def latest_daily_bar_dates(self) -> dict[str, datetime]:
+        """Return max traded_at per security using one GROUP BY query."""
+
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT ts_code, MAX(traded_at) AS max_traded_at FROM daily_bars GROUP BY ts_code"
+            ).fetchall()
+        return {
+            row["ts_code"]: self._parse_timestamp(row["max_traded_at"])
+            for row in rows
+            if row["max_traded_at"]
+        }
+
+    def get_recent_daily_bars_bulk(self, since: datetime) -> dict[str, list[DailyBar]]:
+        """Read recent daily bars for all securities in one indexed scan."""
+
+        cutoff = self._timestamp(since)
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT ts_code, traded_at, open, high, low, close, volume, source_id
+                FROM daily_bars
+                WHERE traded_at >= ?
+                ORDER BY ts_code ASC, traded_at ASC""",
+                (cutoff,),
+            ).fetchall()
+        grouped: dict[str, list[DailyBar]] = {}
+        for row in rows:
+            bar = DailyBar(
+                ts_code=row["ts_code"],
+                traded_at=self._parse_timestamp(row["traded_at"]),
+                open=row["open"],
+                high=row["high"],
+                low=row["low"],
+                close=row["close"],
+                volume=row["volume"],
+                source_id=row["source_id"],
+            )
+            grouped.setdefault(row["ts_code"], []).append(bar)
+        return grouped
+
+    def count_fresh_financial_snapshots(self, since: datetime) -> int:
+        with self._connection() as connection:
+            try:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS count FROM financial_snapshots WHERE updated_at >= ?",
+                    (since.isoformat(),),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return 0
+        return int(row["count"]) if row else 0
+
+    def list_all_financial_snapshots(self) -> dict[str, FinancialSnapshot]:
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    "SELECT ts_code, snapshot_json FROM financial_snapshots"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}
+        return {
+            row["ts_code"]: FinancialSnapshot.model_validate_json(row["snapshot_json"])
+            for row in rows
+        }
+
+    def list_all_industry_profiles(self) -> dict[str, IndustryProfile]:
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    "SELECT ts_code, profile_json FROM industry_profiles"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}
+        return {
+            row["ts_code"]: IndustryProfile.model_validate_json(row["profile_json"])
+            for row in rows
+        }
+
+    def list_all_valuation_snapshots(self) -> dict[str, ValuationSnapshot]:
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    "SELECT ts_code, snapshot_json FROM valuation_snapshots"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}
+        return {
+            row["ts_code"]: ValuationSnapshot.model_validate_json(row["snapshot_json"])
+            for row in rows
+        }
+
+    def list_all_risk_snapshots(self) -> dict[str, RiskSnapshot]:
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    "SELECT ts_code, snapshot_json FROM risk_snapshots"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}
+        return {
+            row["ts_code"]: RiskSnapshot.model_validate_json(row["snapshot_json"])
+            for row in rows
+        }
+
+    def list_all_verified_events_recent(self, since: datetime) -> dict[str, list[VerifiedEvent]]:
+        cutoff = self._timestamp(since)
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    """SELECT ts_code, event_json FROM verified_events
+                    WHERE occurred_at >= ?
+                    ORDER BY ts_code ASC, occurred_at DESC""",
+                    (cutoff,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}
+        grouped: dict[str, list[VerifiedEvent]] = {}
+        for row in rows:
+            grouped.setdefault(row["ts_code"], []).append(
+                VerifiedEvent.model_validate_json(row["event_json"])
+            )
+        return grouped
+
+    def list_all_verified_risk_penalties(self) -> dict[str, list[VerifiedRiskPenalty]]:
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    "SELECT ts_code, penalty_json FROM verified_risk_penalties ORDER BY ts_code, code"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}
+        grouped: dict[str, list[VerifiedRiskPenalty]] = {}
+        for row in rows:
+            grouped.setdefault(row["ts_code"], []).append(
+                VerifiedRiskPenalty.model_validate_json(row["penalty_json"])
+            )
+        return grouped
+
+    def _assert_sources_exist_chunked(self, source_ids: Iterable[str]) -> None:
+        unique = list(dict.fromkeys(item for item in source_ids if item))
+        for offset in range(0, len(unique), 500):
+            self._assert_sources_exist(unique[offset:offset + 500])
+
+    def save_financial_snapshots_batch(self, snapshots: Mapping[str, FinancialSnapshot]) -> int:
+        if not snapshots:
+            return 0
+        self._assert_sources_exist_chunked(item.source_id for item in snapshots.values())
+        now = datetime.now().isoformat()
+        payload = [
+            (ts_code, snapshot.model_dump_json(), now)
+            for ts_code, snapshot in snapshots.items()
+        ]
+        with self._connection() as connection:
+            connection.executemany(
+                """INSERT INTO financial_snapshots (ts_code, snapshot_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET snapshot_json = excluded.snapshot_json,
+                    updated_at = excluded.updated_at""",
+                payload,
+            )
+            connection.commit()
+        return len(payload)
+
+    def save_industry_profiles_batch(self, profiles: Sequence[IndustryProfile]) -> int:
+        records = list(profiles)
+        if not records:
+            return 0
+        self._assert_sources_exist_chunked(item.source_id for item in records)
+        now = datetime.now().isoformat()
+        payload = [(item.ts_code, item.model_dump_json(), now) for item in records]
+        with self._connection() as connection:
+            connection.executemany(
+                """INSERT INTO industry_profiles (ts_code, profile_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET profile_json = excluded.profile_json,
+                    updated_at = excluded.updated_at""",
+                payload,
+            )
+            connection.executemany(
+                """INSERT INTO peer_industry_profiles (ts_code, profile_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET profile_json = excluded.profile_json,
+                    updated_at = excluded.updated_at""",
+                payload,
+            )
+            connection.commit()
+        return len(payload)
+
+    def save_valuation_snapshots_batch(self, snapshots: Sequence[ValuationSnapshot]) -> int:
+        records = list(snapshots)
+        if not records:
+            return 0
+        self._assert_sources_exist_chunked(
+            source_id for item in records for source_id in item.source_ids
+        )
+        now = datetime.now().isoformat()
+        payload = [(item.ts_code, item.model_dump_json(), now) for item in records]
+        with self._connection() as connection:
+            connection.executemany(
+                """INSERT INTO valuation_snapshots (ts_code, snapshot_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET snapshot_json = excluded.snapshot_json,
+                    updated_at = excluded.updated_at""",
+                payload,
+            )
+            connection.commit()
+        return len(payload)
+
+    def save_risk_snapshots_batch(self, snapshots: Sequence[RiskSnapshot]) -> int:
+        records = list(snapshots)
+        if not records:
+            return 0
+        self._assert_sources_exist_chunked(
+            source_id for item in records for source_id in item.source_ids
+        )
+        now = datetime.now().isoformat()
+        payload = [(item.ts_code, item.model_dump_json(), now) for item in records]
+        with self._connection() as connection:
+            connection.executemany(
+                """INSERT INTO risk_snapshots (ts_code, snapshot_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET snapshot_json = excluded.snapshot_json,
+                    updated_at = excluded.updated_at""",
+                payload,
+            )
+            connection.commit()
+        return len(payload)
+
+    def save_source_statuses_batch(self, statuses: Sequence[SourceStatus]) -> int:
+        records = list(statuses)
+        if not records:
+            return 0
+        self._assert_sources_exist_chunked(
+            source_id for item in records for source_id in item.source_ids
+        )
+        now = datetime.now().isoformat()
+        payload = [
+            (
+                item.ts_code, item.domain.value, item.provider, item.endpoint,
+                item.model_dump_json(), now,
+            )
+            for item in records
+        ]
+        with self._connection() as connection:
+            connection.executemany(
+                """INSERT INTO source_statuses (
+                    ts_code, domain, provider, endpoint, status_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ts_code, domain, provider, endpoint) DO UPDATE SET
+                    status_json = excluded.status_json, updated_at = excluded.updated_at""",
+                payload,
+            )
+            connection.commit()
+        return len(payload)
+
+    def bulk_upsert_screener_snapshots(self, rows: Sequence[ScreenerSnapshotRow]) -> int:
+        records = list(rows)
+        if not records:
+            return 0
+        payload = [
+            (
+                item.ts_code,
+                item.name,
+                item.industry_name,
+                item.latest_price,
+                item.change_percent,
+                item.turnover_rate,
+                item.volume,
+                item.amount,
+                item.pe_ttm,
+                item.pb,
+                item.hot_rank,
+                1 if item.is_csi300 else 0,
+                1 if item.in_watchlist else 0,
+                item.score,
+                item.rating,
+                item.coverage_rate,
+                1 if item.hard_risk_triggered else 0,
+                item.risk_penalty,
+                item.risk_label,
+                item.risk_tone,
+                item.risk_qualified_wording,
+                item.reason,
+                json.dumps(list(item.data_gaps), ensure_ascii=False),
+                self._timestamp(item.as_of) if item.as_of is not None else None,
+                self._timestamp(item.updated_at),
+                item.technical_score,
+                item.fundamental_score,
+                item.valuation_score,
+                float(item.event_delta or 0.0),
+                item.technical_rating,
+            )
+            for item in records
+        ]
+        with self._connection() as connection:
+            connection.executemany(
+                """INSERT INTO stock_screener_snapshot (
+                    ts_code, name, industry_name, latest_price, change_percent, turnover_rate,
+                    volume, amount, pe_ttm, pb, hot_rank, is_csi300, in_watchlist, score,
+                    rating, coverage_rate, hard_risk_triggered, risk_penalty, risk_label,
+                    risk_tone, risk_qualified_wording, reason, data_gaps_json, as_of, updated_at,
+                    technical_score, fundamental_score, valuation_score, event_delta, technical_rating
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ts_code) DO UPDATE SET
+                    name = excluded.name,
+                    industry_name = COALESCE(excluded.industry_name, stock_screener_snapshot.industry_name),
+                    latest_price = COALESCE(excluded.latest_price, stock_screener_snapshot.latest_price),
+                    change_percent = COALESCE(excluded.change_percent, stock_screener_snapshot.change_percent),
+                    turnover_rate = COALESCE(excluded.turnover_rate, stock_screener_snapshot.turnover_rate),
+                    volume = COALESCE(excluded.volume, stock_screener_snapshot.volume),
+                    amount = COALESCE(excluded.amount, stock_screener_snapshot.amount),
+                    pe_ttm = COALESCE(excluded.pe_ttm, stock_screener_snapshot.pe_ttm),
+                    pb = COALESCE(excluded.pb, stock_screener_snapshot.pb),
+                    hot_rank = excluded.hot_rank,
+                    is_csi300 = excluded.is_csi300,
+                    in_watchlist = excluded.in_watchlist,
+                    score = COALESCE(excluded.score, stock_screener_snapshot.score),
+                    rating = COALESCE(excluded.rating, stock_screener_snapshot.rating),
+                    coverage_rate = COALESCE(excluded.coverage_rate, stock_screener_snapshot.coverage_rate),
+                    hard_risk_triggered = excluded.hard_risk_triggered,
+                    risk_penalty = excluded.risk_penalty,
+                    risk_label = excluded.risk_label,
+                    risk_tone = excluded.risk_tone,
+                    risk_qualified_wording = excluded.risk_qualified_wording,
+                    reason = excluded.reason,
+                    data_gaps_json = excluded.data_gaps_json,
+                    as_of = COALESCE(excluded.as_of, stock_screener_snapshot.as_of),
+                    updated_at = excluded.updated_at,
+                    technical_score = CASE WHEN excluded.score IS NOT NULL THEN excluded.technical_score ELSE stock_screener_snapshot.technical_score END,
+                    fundamental_score = CASE WHEN excluded.score IS NOT NULL THEN excluded.fundamental_score ELSE stock_screener_snapshot.fundamental_score END,
+                    valuation_score = CASE WHEN excluded.score IS NOT NULL THEN excluded.valuation_score ELSE stock_screener_snapshot.valuation_score END,
+                    event_delta = CASE WHEN excluded.score IS NOT NULL THEN excluded.event_delta ELSE stock_screener_snapshot.event_delta END,
+                    technical_rating = CASE WHEN excluded.score IS NOT NULL THEN excluded.technical_rating ELSE stock_screener_snapshot.technical_rating END""",
+                payload,
+            )
+            connection.commit()
+        return len(payload)
+
+    def sync_screener_watchlist_flag(self, ts_code: str, in_watchlist: bool) -> None:
+        with self._connection() as connection:
+            try:
+                connection.execute(
+                    "UPDATE stock_screener_snapshot SET in_watchlist = ? WHERE ts_code = ?",
+                    (1 if in_watchlist else 0, ts_code),
+                )
+                connection.commit()
+            except sqlite3.OperationalError:
+                return
+
+    def query_screener(
+        self,
+        *,
+        scope: str = "all",
+        query: str = "",
+        industry: str | None = None,
+        rating: str | None = None,
+        min_score: float | None = None,
+        exclude_hard_risk: bool = False,
+        sort: str = "score_desc",
+        style: str = "balanced",
+        page: int = 1,
+        page_size: int = 50,
+    ) -> ScreenerPage:
+        safe_page = max(1, int(page))
+        safe_page_size = min(200, max(1, int(page_size)))
+        style_key = style if style in {"balanced", "momentum", "value"} else "balanced"
+        empty_summary: dict[str, object] = {
+            "total_count": 0, "scored_count": 0, "eligible_count": 0,
+            "strong_count": 0, "hard_risk_count": 0, "watchlist_count": 0,
+            "csi300_count": 0, "latest_as_of": None,
+        }
+
+        if style_key != "balanced":
+            return self._query_screener_dynamic_style(
+                style=ResearchStyle(style_key),
+                scope=scope,
+                query=query,
+                industry=industry,
+                rating=rating,
+                min_score=min_score,
+                exclude_hard_risk=exclude_hard_risk,
+                sort=sort,
+                page=safe_page,
+                page_size=safe_page_size,
+                empty_summary=empty_summary,
+            )
+
+        clauses: list[str] = []
+        params: list[object] = []
+
+        if scope == "watchlist":
+            clauses.append("in_watchlist = 1")
+        elif scope == "csi300":
+            clauses.append("is_csi300 = 1")
+        elif scope == "high_score":
+            clauses.append("hard_risk_triggered = 0 AND score >= 55 AND rating IN ('强烈看多', '看多', '强烈关注', '适度关注')")
+        elif scope == "risk":
+            clauses.append("hard_risk_triggered = 1")
+        elif scope == "hot":
+            clauses.append("hot_rank IS NOT NULL")
+
+        needle = query.strip()
+        if needle:
+            like = f"%{needle}%"
+            clauses.append("(ts_code LIKE ? COLLATE NOCASE OR name LIKE ? COLLATE NOCASE OR COALESCE(industry_name, '') LIKE ? COLLATE NOCASE)")
+            params.extend((like, like, like))
+        if industry:
+            clauses.append("industry_name = ?")
+            params.append(industry.strip())
+        if rating:
+            clauses.append("rating = ?")
+            params.append(rating.strip())
+        if min_score is not None:
+            clauses.append("score >= ?")
+            params.append(float(min_score))
+        if exclude_hard_risk:
+            clauses.append("hard_risk_triggered = 0")
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order_map = {
+            "score_desc": "CASE WHEN score IS NULL THEN 1 ELSE 0 END ASC, score DESC, COALESCE(amount, 0) DESC, ts_code ASC",
+            "change_desc": "CASE WHEN change_percent IS NULL THEN 1 ELSE 0 END ASC, change_percent DESC, ts_code ASC",
+            "amount_desc": "CASE WHEN amount IS NULL THEN 1 ELSE 0 END ASC, amount DESC, ts_code ASC",
+            "hot_asc": "CASE WHEN hot_rank IS NULL THEN 1 ELSE 0 END ASC, hot_rank ASC, COALESCE(amount, 0) DESC, ts_code ASC",
+            "coverage_desc": "CASE WHEN coverage_rate IS NULL THEN 1 ELSE 0 END ASC, coverage_rate DESC, COALESCE(score, -1) DESC, ts_code ASC",
+        }
+        order_sql = order_map.get(sort, order_map["score_desc"])
+        offset = (safe_page - 1) * safe_page_size
+
+        with self._connection() as connection:
+            try:
+                total = int(connection.execute(
+                    f"SELECT COUNT(*) AS count FROM stock_screener_snapshot {where_sql}",
+                    params,
+                ).fetchone()["count"])
+                rows = connection.execute(
+                    f"""SELECT * FROM stock_screener_snapshot
+                    {where_sql}
+                    ORDER BY {order_sql}
+                    LIMIT ? OFFSET ?""",
+                    [*params, safe_page_size, offset],
+                ).fetchall()
+                summary_row = connection.execute(
+                    """SELECT
+                        COUNT(*) AS total_count,
+                        SUM(CASE WHEN score IS NOT NULL THEN 1 ELSE 0 END) AS scored_count,
+                        SUM(CASE WHEN hard_risk_triggered = 0 AND score >= 55 AND rating IN ('强烈看多', '看多', '强烈关注', '适度关注') THEN 1 ELSE 0 END) AS eligible_count,
+                        SUM(CASE WHEN rating IN ('强烈看多', '强烈关注') THEN 1 ELSE 0 END) AS strong_count,
+                        SUM(CASE WHEN hard_risk_triggered = 1 THEN 1 ELSE 0 END) AS hard_risk_count,
+                        SUM(CASE WHEN in_watchlist = 1 THEN 1 ELSE 0 END) AS watchlist_count,
+                        SUM(CASE WHEN is_csi300 = 1 THEN 1 ELSE 0 END) AS csi300_count,
+                        MAX(as_of) AS latest_as_of
+                    FROM stock_screener_snapshot"""
+                ).fetchone()
+                industry_rows = connection.execute(
+                    """SELECT DISTINCT industry_name FROM stock_screener_snapshot
+                    WHERE industry_name IS NOT NULL AND trim(industry_name) != ''
+                    ORDER BY industry_name ASC"""
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return ScreenerPage((), 0, safe_page, safe_page_size, (), empty_summary)
+
+        summary: dict[str, object] = {
+            "total_count": int(summary_row["total_count"] or 0),
+            "scored_count": int(summary_row["scored_count"] or 0),
+            "eligible_count": int(summary_row["eligible_count"] or 0),
+            "strong_count": int(summary_row["strong_count"] or 0),
+            "hard_risk_count": int(summary_row["hard_risk_count"] or 0),
+            "watchlist_count": int(summary_row["watchlist_count"] or 0),
+            "csi300_count": int(summary_row["csi300_count"] or 0),
+            "latest_as_of": summary_row["latest_as_of"],
+        }
+        items = tuple(self._screener_row_from_db(row) for row in rows)
+        industries = tuple(str(row["industry_name"]) for row in industry_rows)
+        return ScreenerPage(items, total, safe_page, safe_page_size, industries, summary)
+
+    def _query_screener_dynamic_style(
+        self,
+        *,
+        style: ResearchStyle,
+        scope: str,
+        query: str,
+        industry: str | None,
+        rating: str | None,
+        min_score: float | None,
+        exclude_hard_risk: bool,
+        sort: str,
+        page: int,
+        page_size: int,
+        empty_summary: dict[str, object],
+    ) -> ScreenerPage:
+        """Read-only in-memory re-weighting for momentum/value using the single compute_strategy_score truth."""
+
+        with self._connection() as connection:
+            try:
+                raw_rows = connection.execute("SELECT * FROM stock_screener_snapshot").fetchall()
+            except sqlite3.OperationalError:
+                return ScreenerPage((), 0, page, page_size, (), empty_summary)
+
+        if not raw_rows:
+            return ScreenerPage((), 0, page, page_size, (), empty_summary)
+
+        bullish_labels = {"强烈看多", "看多", "强烈关注", "适度关注"}
+        strong_labels = {"强烈看多", "强烈关注"}
+        projected: list[ScreenerSnapshotRow] = []
+        industries_set: set[str] = set()
+        latest_as_of_str: str | None = None
+        scored_count = 0
+        eligible_count = 0
+        strong_count = 0
+        hard_risk_count = 0
+        watchlist_count = 0
+        csi300_count = 0
+
+        for raw in raw_rows:
+            item = self._screener_row_from_db(raw)
+            has_sub = (
+                item.technical_score is not None
+                or item.fundamental_score is not None
+                or item.valuation_score is not None
+            )
+            if has_sub:
+                _, new_score, new_cov, new_rating_enum, _ = compute_strategy_score(
+                    style=style,
+                    technical_score=item.technical_score,
+                    fundamental_score=item.fundamental_score,
+                    valuation_score=item.valuation_score,
+                    event_delta=item.event_delta,
+                    risk_penalty=item.risk_penalty,
+                    hard_risk_triggered=item.hard_risk_triggered,
+                )
+                item = replace(
+                    item,
+                    score=new_score,
+                    rating=RATING_LABELS[new_rating_enum],
+                    coverage_rate=new_cov,
+                )
+            projected.append(item)
+            if item.industry_name and item.industry_name.strip():
+                industries_set.add(item.industry_name)
+            if item.as_of is not None:
+                iso = self._timestamp(item.as_of)
+                if latest_as_of_str is None or iso > latest_as_of_str:
+                    latest_as_of_str = iso
+            if item.score is not None:
+                scored_count += 1
+            if not item.hard_risk_triggered and (item.score or 0.0) >= 55.0 and item.rating in bullish_labels:
+                eligible_count += 1
+            if item.rating in strong_labels:
+                strong_count += 1
+            if item.hard_risk_triggered:
+                hard_risk_count += 1
+            if item.in_watchlist:
+                watchlist_count += 1
+            if item.is_csi300:
+                csi300_count += 1
+
+        summary: dict[str, object] = {
+            "total_count": len(projected),
+            "scored_count": scored_count,
+            "eligible_count": eligible_count,
+            "strong_count": strong_count,
+            "hard_risk_count": hard_risk_count,
+            "watchlist_count": watchlist_count,
+            "csi300_count": csi300_count,
+            "latest_as_of": latest_as_of_str,
+        }
+
+        filtered = projected
+        if scope == "watchlist":
+            filtered = [r for r in filtered if r.in_watchlist]
+        elif scope == "csi300":
+            filtered = [r for r in filtered if r.is_csi300]
+        elif scope == "high_score":
+            filtered = [
+                r for r in filtered
+                if not r.hard_risk_triggered and (r.score or 0.0) >= 55.0 and r.rating in bullish_labels
+            ]
+        elif scope == "risk":
+            filtered = [r for r in filtered if r.hard_risk_triggered]
+        elif scope == "hot":
+            filtered = [r for r in filtered if r.hot_rank is not None]
+
+        needle = query.strip().lower()
+        if needle:
+            filtered = [
+                r for r in filtered
+                if needle in r.ts_code.lower()
+                or needle in r.name.lower()
+                or needle in (r.industry_name or "").lower()
+            ]
+        if industry:
+            ind_target = industry.strip()
+            filtered = [r for r in filtered if r.industry_name == ind_target]
+        if rating:
+            rat_target = rating.strip()
+            filtered = [r for r in filtered if r.rating == rat_target]
+        if min_score is not None:
+            min_val = float(min_score)
+            filtered = [r for r in filtered if r.score is not None and r.score >= min_val]
+        if exclude_hard_risk:
+            filtered = [r for r in filtered if not r.hard_risk_triggered]
+
+        if sort == "change_desc":
+            filtered.sort(key=lambda r: (0 if r.change_percent is not None else 1, -(r.change_percent or 0.0), r.ts_code))
+        elif sort == "amount_desc":
+            filtered.sort(key=lambda r: (0 if r.amount is not None else 1, -(r.amount or 0.0), r.ts_code))
+        elif sort == "hot_asc":
+            filtered.sort(key=lambda r: (0 if r.hot_rank is not None else 1, r.hot_rank or 10**9, -(r.amount or 0.0), r.ts_code))
+        elif sort == "coverage_desc":
+            filtered.sort(key=lambda r: (0 if r.coverage_rate is not None else 1, -(r.coverage_rate or 0.0), -(r.score if r.score is not None else -1.0), r.ts_code))
+        else:
+            filtered.sort(key=lambda r: (0 if r.score is not None else 1, -(r.score or 0.0), -(r.amount or 0.0), r.ts_code))
+
+        total = len(filtered)
+        offset = (page - 1) * page_size
+        page_items = tuple(filtered[offset : offset + page_size])
+        return ScreenerPage(page_items, total, page, page_size, tuple(sorted(industries_set)), summary)
+
+    @classmethod
+    def _screener_row_from_db(cls, row: sqlite3.Row) -> ScreenerSnapshotRow:
+        raw_gaps = row["data_gaps_json"]
+        try:
+            parsed_gaps = tuple(str(item) for item in json.loads(raw_gaps)) if raw_gaps else ()
+        except Exception:
+            parsed_gaps = ()
+        keys = set(row.keys())
+        return ScreenerSnapshotRow(
+            ts_code=row["ts_code"],
+            name=row["name"],
+            industry_name=row["industry_name"],
+            latest_price=row["latest_price"],
+            change_percent=row["change_percent"],
+            turnover_rate=row["turnover_rate"],
+            volume=row["volume"],
+            amount=row["amount"],
+            pe_ttm=row["pe_ttm"],
+            pb=row["pb"],
+            hot_rank=row["hot_rank"],
+            is_csi300=bool(row["is_csi300"]),
+            in_watchlist=bool(row["in_watchlist"]),
+            score=row["score"],
+            rating=row["rating"],
+            coverage_rate=row["coverage_rate"],
+            hard_risk_triggered=bool(row["hard_risk_triggered"]),
+            risk_penalty=float(row["risk_penalty"] or 0.0),
+            risk_label=row["risk_label"],
+            risk_tone=row["risk_tone"],
+            risk_qualified_wording=row["risk_qualified_wording"],
+            reason=row["reason"],
+            data_gaps=parsed_gaps,
+            as_of=cls._parse_timestamp(row["as_of"]) if row["as_of"] else None,
+            updated_at=cls._parse_timestamp(row["updated_at"]),
+            technical_score=row["technical_score"] if "technical_score" in keys else None,
+            fundamental_score=row["fundamental_score"] if "fundamental_score" in keys else None,
+            valuation_score=row["valuation_score"] if "valuation_score" in keys else None,
+            event_delta=float(row["event_delta"] or 0.0) if "event_delta" in keys else 0.0,
+            technical_rating=row["technical_rating"] if "technical_rating" in keys else None,
+        )
+
+    def replace_hot_stocks(self, category: str, items: Sequence[HotStockItem]) -> int:
+        if category not in {"popularity", "amount", "gainers", "high_score"}:
+            raise ValueError(f"unsupported hot stock category: {category}")
+        records = list(items)
+        payload = [
+            (
+                category,
+                item.rank,
+                item.ts_code,
+                item.name,
+                item.industry_name,
+                item.latest_price,
+                item.change_percent,
+                item.amount,
+                item.score,
+                item.rating,
+                1 if item.hard_risk_triggered else 0,
+                item.risk_label,
+                item.risk_tone,
+                item.source_id,
+                self._timestamp(item.as_of),
+                self._timestamp(item.updated_at),
+            )
+            for item in records
+        ]
+        with self._connection() as connection:
+            connection.execute("DELETE FROM hot_stocks WHERE category = ?", (category,))
+            if payload:
+                connection.executemany(
+                    """INSERT INTO hot_stocks (
+                        category, rank, ts_code, name, industry_name, latest_price,
+                        change_percent, amount, score, rating, hard_risk_triggered,
+                        risk_label, risk_tone, source_id, as_of, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    payload,
+                )
+            connection.commit()
+        return len(payload)
+
+    def list_hot_stocks(
+        self, *, category: str | None = None, limit: int = 20,
+    ) -> dict[str, list[HotStockItem]]:
+        categories = (
+            (category,)
+            if category in {"popularity", "amount", "gainers", "high_score"}
+            else ("popularity", "amount", "gainers", "high_score")
+        )
+        result: dict[str, list[HotStockItem]] = {cat: [] for cat in categories}
+        with self._connection() as connection:
+            try:
+                for cat in categories:
+                    rows = connection.execute(
+                        "SELECT * FROM hot_stocks WHERE category = ? ORDER BY rank ASC LIMIT ?",
+                        (cat, max(1, int(limit))),
+                    ).fetchall()
+                    result[cat] = [
+                        HotStockItem(
+                            category=row["category"],
+                            rank=int(row["rank"]),
+                            ts_code=row["ts_code"],
+                            name=row["name"],
+                            industry_name=row["industry_name"],
+                            latest_price=row["latest_price"],
+                            change_percent=row["change_percent"],
+                            amount=row["amount"],
+                            score=row["score"],
+                            rating=row["rating"],
+                            hard_risk_triggered=bool(row["hard_risk_triggered"]),
+                            risk_label=row["risk_label"],
+                            risk_tone=row["risk_tone"],
+                            source_id=row["source_id"],
+                            as_of=self._parse_timestamp(row["as_of"]),
+                            updated_at=self._parse_timestamp(row["updated_at"]),
+                        )
+                        for row in rows
+                    ]
+            except sqlite3.OperationalError:
+                return result
+        return result
+
+    def create_research_job(
+        self, *, job_id: str, ts_code: str, name: str, created_at: datetime | None = None,
+    ) -> ResearchJob:
+        now = created_at or datetime.now()
+        ts = self._timestamp(now)
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO research_jobs (
+                    job_id, ts_code, name, status, stage, run_id, notification_id,
+                    error_code, created_at, started_at, completed_at, updated_at
+                ) VALUES (?, ?, ?, 'queued', 'queued', NULL, NULL, NULL, ?, NULL, NULL, ?)""",
+                (job_id, ts_code, name, ts, ts),
+            )
+            connection.commit()
+        return ResearchJob(
+            job_id=job_id, ts_code=ts_code, name=name, status="queued", stage="queued",
+            run_id=None, notification_id=None, error_code=None,
+            created_at=now, started_at=None, completed_at=None, updated_at=now,
+        )
+
+    def update_research_job(
+        self,
+        job_id: str,
+        *,
+        status: Literal["queued", "running", "succeeded", "failed"] | None = None,
+        stage: str | None = None,
+        run_id: str | None = None,
+        notification_id: str | None = None,
+        error_code: str | None = None,
+        started_at: datetime | None = None,
+        completed_at: datetime | None = None,
+        updated_at: datetime | None = None,
+    ) -> ResearchJob:
+        now = updated_at or datetime.now()
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM research_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown research job: {job_id}")
+            new_status = status or row["status"]
+            new_stage = stage or row["stage"]
+            new_run_id = run_id if run_id is not None else row["run_id"]
+            new_notice = notification_id if notification_id is not None else row["notification_id"]
+            new_err = error_code if error_code is not None else row["error_code"]
+            new_started = self._timestamp(started_at) if started_at is not None else row["started_at"]
+            new_completed = self._timestamp(completed_at) if completed_at is not None else row["completed_at"]
+            connection.execute(
+                """UPDATE research_jobs SET
+                    status = ?, stage = ?, run_id = ?, notification_id = ?, error_code = ?,
+                    started_at = ?, completed_at = ?, updated_at = ?
+                WHERE job_id = ?""",
+                (
+                    new_status, new_stage, new_run_id, new_notice, new_err,
+                    new_started, new_completed, self._timestamp(now), job_id,
+                ),
+            )
+            updated = connection.execute(
+                "SELECT * FROM research_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            connection.commit()
+        return self._research_job_from_row(updated)
+
+    def get_research_job(self, job_id: str) -> ResearchJob | None:
+        with self._connection() as connection:
+            try:
+                row = connection.execute(
+                    "SELECT * FROM research_jobs WHERE job_id = ?", (job_id,)
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return None
+        return self._research_job_from_row(row) if row is not None else None
+
+    def list_research_jobs(
+        self, *, ts_code: str | None = None, limit: int = 20,
+    ) -> list[ResearchJob]:
+        with self._connection() as connection:
+            try:
+                if ts_code:
+                    rows = connection.execute(
+                        "SELECT * FROM research_jobs WHERE ts_code = ? ORDER BY created_at DESC LIMIT ?",
+                        (ts_code, max(1, int(limit))),
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        "SELECT * FROM research_jobs ORDER BY created_at DESC LIMIT ?",
+                        (max(1, int(limit)),),
+                    ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [self._research_job_from_row(row) for row in rows]
+
+    @classmethod
+    def _research_job_from_row(cls, row: sqlite3.Row) -> ResearchJob:
+        return ResearchJob(
+            job_id=row["job_id"],
+            ts_code=row["ts_code"],
+            name=row["name"],
+            status=row["status"],
+            stage=row["stage"],
+            run_id=row["run_id"],
+            notification_id=row["notification_id"],
+            error_code=row["error_code"],
+            created_at=cls._parse_timestamp(row["created_at"]),
+            started_at=cls._parse_timestamp(row["started_at"]) if row["started_at"] else None,
+            completed_at=cls._parse_timestamp(row["completed_at"]) if row["completed_at"] else None,
+            updated_at=cls._parse_timestamp(row["updated_at"]),
+        )
+
+    def get_runtime_settings(self) -> tuple[dict[str, str], datetime | None]:
+        """Read persisted runtime setting overrides without mutating schema."""
+
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    "SELECT setting_key, setting_value, updated_at FROM runtime_settings"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}, None
+        overrides: dict[str, str] = {}
+        latest_updated: datetime | None = None
+        for row in rows:
+            overrides[str(row["setting_key"])] = str(row["setting_value"])
+            ts = self._parse_timestamp(row["updated_at"])
+            if latest_updated is None or ts > latest_updated:
+                latest_updated = ts
+        return overrides, latest_updated
+
+    def set_runtime_settings(
+        self,
+        updates: dict[str, str | None],
+        *,
+        updated_at: datetime | None = None,
+    ) -> tuple[dict[str, str], datetime | None]:
+        """Persist runtime setting overrides; None deletes the key override."""
+
+        now = updated_at or datetime.now()
+        stamp = self._timestamp(now)
+        with self._connection() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS runtime_settings (
+                    setting_key TEXT PRIMARY KEY,
+                    setting_value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            for key, value in updates.items():
+                if value is None:
+                    connection.execute(
+                        "DELETE FROM runtime_settings WHERE setting_key = ?",
+                        (key,),
+                    )
+                else:
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_settings(setting_key, setting_value, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(setting_key) DO UPDATE SET
+                            setting_value = excluded.setting_value,
+                            updated_at = excluded.updated_at
+                        """,
+                        (key, str(value), stamp),
+                    )
+            connection.commit()
+        return self.get_runtime_settings()

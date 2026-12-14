@@ -508,3 +508,155 @@ def test_bull_degrades_when_duplicate_claim_id_is_split_across_same_role_assessm
     assert len(client.calls) == 0
     assert assessment.claims == []
     assert any("structured_output_invalid" in item for item in assessment.uncertainties)
+
+
+def test_bear_receives_bull_upstream_claim_ids_and_repairs_non_ancestor_domain_citation() -> None:
+    assessments = [
+        _assessment("technical_analyst", "technical-1", "技术结论"),
+        _assessment("fundamental_analyst", "fundamental-1", "基本面结论"),
+        AgentAssessment(
+            agent_name="bull_researcher",
+            stance="support",
+            summary="支持结论。",
+            claims=["支持结论"],
+            claim_evidence=[
+                ClaimEvidence(
+                    claim_id="bull-1",
+                    claim="支持结论",
+                    evidence_ids=["source-1"],
+                    upstream_claim_ids=["technical-1"],
+                )
+            ],
+            evidence_ids=["source-1"],
+            confidence=0.7,
+        ),
+    ]
+
+    class _RepairBearClient(_Client):
+        def __init__(self) -> None:
+            super().__init__(payload={})
+            self.responses = [
+                # Attempt 0: cites bull-1 (C3) + technical-1 (C1) + non-ancestor fundamental-1 (C2)
+                _finding_payload(upstream_claim_ids=["C3", "C1", "C2"]),
+                # Attempt 1: repaired to only cite bull-1 (C3) + its ancestor technical-1 (C1)
+                _finding_payload(upstream_claim_ids=["C3", "C1"]),
+            ]
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(self.responses.pop(0), ensure_ascii=False)))]
+            )
+
+    client = _RepairBearClient()
+    assessment = request_llm_assessment(
+        client=client, model="fake", state=_state(assessments), agent_name="bear_researcher", stance="risk"
+    )
+
+    assert len(client.calls) == 2
+    first_payload = json.loads(client.calls[0]["messages"][1]["content"])
+    bull_entry = next(item for item in first_payload["upstream_claims"] if item["agent_name"] == "bull_researcher")
+    assert bull_entry["upstream_claim_ids"] == ["C1"]
+    assert assessment.claim_evidence[0].upstream_claim_ids == ["bull-1", "technical-1"]
+
+
+def test_bull_repairs_when_missing_upstream_domain_evidence_ids() -> None:
+    state = _state([
+        AgentAssessment(
+            agent_name="technical_analyst",
+            stance="neutral",
+            summary="技术结论。",
+            claims=["技术结论"],
+            claim_evidence=[
+                ClaimEvidence(
+                    claim_id="technical-1",
+                    claim="技术结论",
+                    evidence_ids=["source-1", "source-2"],
+                )
+            ],
+            evidence_ids=["source-1", "source-2"],
+            confidence=0.7,
+        )
+    ])
+    state["sources"]["source-2"] = SourceReference(
+        source_id="source-2",
+        source_type="market",
+        title="行情快照",
+        published_at=datetime(2026, 7, 22),
+        excerpt="均线多头。",
+    )
+
+    class _RepairBullClient(_Client):
+        def __init__(self) -> None:
+            super().__init__(payload={})
+            self.responses = [
+                # Attempt 0: omits S2 which belongs to technical-1 (C1)
+                {
+                    "summary": "支持结论。",
+                    "findings": [{"claim": "值得关注。", "evidence_ids": ["S1"], "upstream_claim_ids": ["C1"]}],
+                    "data_gaps": [],
+                    "uncertainties": [],
+                    "confidence": 0.7,
+                },
+                # Attempt 1: includes both S1 and S2
+                {
+                    "summary": "支持结论。",
+                    "findings": [{"claim": "值得关注。", "evidence_ids": ["S1", "S2"], "upstream_claim_ids": ["C1"]}],
+                    "data_gaps": [],
+                    "uncertainties": [],
+                    "confidence": 0.7,
+                },
+            ]
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(self.responses.pop(0), ensure_ascii=False)))]
+            )
+
+    client = _RepairBullClient()
+    assessment = request_llm_assessment(
+        client=client, model="fake", state=state, agent_name="bull_researcher", stance="support"
+    )
+
+    assert len(client.calls) == 2
+    assert set(assessment.claim_evidence[0].evidence_ids) == {"source-1", "source-2"}
+
+
+def test_synthesis_repairs_when_key_fact_omits_upstream_claim_ids() -> None:
+    assessments = [_assessment("technical_analyst", "technical-1", "技术结论")]
+
+    class _RepairManagerClient(_Client):
+        def __init__(self) -> None:
+            super().__init__(payload={})
+            self.responses = [
+                {
+                    "final_summary": "关键事实存在分歧。",
+                    "key_facts": [{"claim": "技术结论已核验。", "evidence_ids": ["S1"], "upstream_claim_ids": []}],
+                    "disagreement": "存在分歧。",
+                    "data_gaps": [],
+                    "confidence": 0.6,
+                },
+                {
+                    "final_summary": "关键事实存在分歧。",
+                    "key_facts": [{"claim": "技术结论已核验。", "evidence_ids": ["S1"], "upstream_claim_ids": ["C1"]}],
+                    "disagreement": "存在分歧。",
+                    "data_gaps": [],
+                    "confidence": 0.6,
+                },
+            ]
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(self.responses.pop(0), ensure_ascii=False)))]
+            )
+
+    client = _RepairManagerClient()
+    _summary, assessment = request_llm_synthesis(
+        client=client, model="fake", max_tokens=200, state=_state(assessments)
+    )
+
+    assert len(client.calls) == 2
+    assert assessment.claim_evidence[0].upstream_claim_ids == ["technical-1"]
+

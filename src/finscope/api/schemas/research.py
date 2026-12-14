@@ -45,3 +45,26 @@ class ResearchRunDeleteDTO(BaseModel):
 
     run_id: str
     deleted: bool
+
+
+class ResearchJobDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    job_id: str
+    ts_code: str
+    name: str
+    status: str
+    stage: str
+    run_id: str | None = None
+    notification_id: str | None = None
+    error_code: str | None = None
+    created_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    updated_at: datetime
+
+
+class ResearchJobListDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    items: list[ResearchJobDTO]

@@ -19,7 +19,7 @@ const workbenchPayload = {
       { traded_at: '2026-07-24T15:00:00', open: 1400, high: 1420, low: 1390, close: 1410, volume: 125000, ma5: 1401, ma20: 1388, ma60: 1320, source_id: 'market-1' },
       { traded_at: '2026-07-25T15:00:00', open: 1410, high: 1430, low: 1402, close: 1425, volume: 132000, ma5: 1409, ma20: 1391, ma60: 1324, source_id: 'market-1' },
     ] },
-    scorecard: { state: 'available', data: { score: 61, rating: '适度关注', coverage_rate: 0.7, style: 'balanced', policy_version: 'attention-v2', base_score: 66, risk_penalty: 5, hard_risk_triggered: false, data_gaps: ['估值来源不可用'], risk_not_covered: ['质押'], factor_scores: { technical: 80, fundamental: 60 } }, gaps: ['industry/AKShare/stock_individual_info_em：unavailable', '估值来源不可用'] },
+    scorecard: { state: 'available', data: { score: 66, rating: '看多', coverage_rate: 0.7, style: 'balanced', policy_version: 'attention-v3', base_score: 71, risk_penalty: 5, hard_risk_triggered: false, data_gaps: ['估值来源不可用'], risk_not_covered: ['质押'], factor_scores: { technical: 80, fundamental: 60 }, factor_details: { technical: { osc_bull: 4, osc_neutral: 6, osc_bear: 1, osc_total: 11, osc_rating: '看多', ma_bull: 13, ma_neutral: 1, ma_bear: 1, ma_total: 15, ma_rating: '强烈看多', tv_bull: 17, tv_neutral: 7, tv_bear: 2, tv_total: 26, tv_rating: '强烈看多' } } }, gaps: ['industry/AKShare/stock_individual_info_em：unavailable', '估值来源不可用'] },
     risk: { state: '已核查', qualified_status: '未发现已验证硬风险熔断，不代表全部风险已核查。', snapshot: { state: 'available', data: {} }, verified_penalties: { state: '未覆盖', items: [] }, gaps: ['质押未覆盖'] },
     financial: { state: 'available', data: { revenue_yoy: 0.1, roe: 0.2 } },
     industry: { state: 'available', data: { industry_name: '白酒', industry_kind: 'non_financial' } },
@@ -80,13 +80,14 @@ beforeEach(() => { requests.length = 0; server.listen({ onUnhandledRequest: 'err
 afterEach(() => { cleanup(); server.resetHandlers(); server.close() })
 
 describe('WorkbenchPage', () => {
-  it('keeps refresh and research generation as explicit user actions in the workbench toolbar', async () => {
+  it('keeps two clean primary actions in the workbench toolbar and demotes single-stock refresh to a subtle icon', async () => {
     renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
 
     await screen.findByText('贵州茅台')
 
     expect(screen.queryByText('自选股 / 600519.SH')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '强制刷新数据' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: '强制刷新数据' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '刷新单股缓存' })).toBeVisible()
     expect(screen.getByRole('button', { name: '生成深度研究简报' })).toBeVisible()
     expect(requests).toEqual([
       { method: 'GET', path: '/api/v1/stocks/600519.SH/workbench' },
@@ -103,14 +104,19 @@ describe('WorkbenchPage', () => {
     expect(screen.getByText('来源快照不完整：notice-1；请在“查看证据”中核对。')).toBeVisible()
   })
 
-  it('renders the score card as a backend-rating gauge without a /100 suffix', async () => {
+  it('renders the 5-tier A-share rating gauge and compact technical vote summary without a 26-row table', async () => {
     renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
 
     await screen.findByText('贵州茅台')
 
     expect(screen.getByLabelText('关注等级仪表盘')).toBeVisible()
-    expect(screen.getByLabelText('谨慎规避，0–39 分')).toBeVisible()
-    expect(screen.getByLabelText('适度关注，60–79 分')).toBeVisible()
+    expect(screen.getByLabelText('强烈看空，0–24 分')).toBeVisible()
+    expect(screen.getByLabelText('看多，55–74 分')).toBeVisible()
+    expect(screen.getByLabelText('强烈看多，75–100 分')).toBeVisible()
+    expect(screen.getByLabelText('技术指标投票汇总')).toBeVisible()
+    expect(screen.getByText('震荡指标')).toBeVisible()
+    expect(screen.getByText('移动平均线')).toBeVisible()
+    expect(screen.getByText('技术汇总')).toBeVisible()
     expect(screen.queryByText('/ 100')).not.toBeInTheDocument()
   })
 
@@ -207,22 +213,23 @@ describe('WorkbenchPage', () => {
     expect(screen.queryByText(/source_id:/)).not.toBeInTheDocument()
   })
 
-  it('uses only one-minute cached intraday data after the user switches to the simplified intraday view', async () => {
-    server.use(http.get(/\/api\/v1\/stocks\/600519\.SH\/intraday-bars$/, ({ request }) => {
-      const url = new URL(request.url)
-      requests.push({ method: request.method, path: `${url.pathname}?${url.searchParams.toString()}` })
-      return HttpResponse.json({ data: { ts_code: '600519.SH', period: '1', session_date: '2026-07-25', state: '可用', checked_at: '2026-07-25T15:01:00', as_of: '2026-07-25T15:00:00', error_code: null, bars: [{ traded_at: '2026-07-25T09:31:00', open: 1410, high: 1412, low: 1408, close: 1411, volume: 3000, source_id: 'minute-1' }] }, error: null })
+  it('focuses the chart on daily K-line without an intraday tab and triggers refresh only when the subtle icon is clicked', async () => {
+    server.use(http.post(/\/api\/v1\/stocks\/600519\.SH\/refresh$/, ({ request }) => {
+      requests.push({ method: request.method, path: new URL(request.url).pathname })
+      return HttpResponse.json({ data: { operation: 'refresh', status: 'succeeded', error_code: null, details: {} }, error: null })
     }))
     renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
     await screen.findByText('贵州茅台')
     await screen.findByTestId('stock-kline-chart')
 
-    fireEvent.click(screen.getByRole('radio', { name: '分时' }))
+    expect(screen.queryByRole('radio', { name: '分时' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '刷新分时数据' })).not.toBeInTheDocument()
+    expect(requests.every((item) => item.method === 'GET')).toBe(true)
 
-    expect(await screen.findByRole('button', { name: '刷新分时数据' })).toBeVisible()
-    expect(screen.queryByRole('radiogroup', { name: '分时周期' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: '指标设置' })).not.toBeInTheDocument()
-    expect(requests.at(-1)).toEqual({ method: 'GET', path: '/api/v1/stocks/600519.SH/intraday-bars?period=1' })
+    fireEvent.click(screen.getByRole('button', { name: '刷新单股缓存' }))
+
+    expect(await screen.findByText('单股缓存已刷新，正在读取最新本地数据。')).toBeVisible()
+    expect(requests.some((item) => item.method === 'POST' && item.path === '/api/v1/stocks/600519.SH/refresh')).toBe(true)
   })
 
   it('rejects malformed nested workbench data instead of rendering it', async () => {

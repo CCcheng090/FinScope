@@ -1,9 +1,9 @@
-"""Acceptance tests for P2 deterministic scoring boundaries.
+"""Acceptance tests for P2 deterministic scoring boundaries (attention-v3).
 
-The score policy uses whole-factor weights (balanced: 35/20/20/25), so 59%
-and 79% are not representable coverages in the public ``build_scorecard``
-API.  These tests exercise the exact 60% and 80% boundaries plus the nearest
-representable values immediately below them (55% and 75%).
+Balanced core weights are technical=50 / fundamental=30 / valuation=20 (events act
+as a bounded [-15, +15] impulse modifier rather than diluting coverage).
+Coverage guardrails cap bullish ratings at NEUTRAL below 50% (or when technical
+is missing), cap at BULL below 75%, and unlock STRONG_BULL at >= 75%.
 """
 
 from __future__ import annotations
@@ -88,28 +88,41 @@ def verified_official_positive_event() -> VerifiedEvent:
     )
 
 
-def test_exact_sixty_percent_coverage_allows_moderate_but_not_strong() -> None:
-    """35% complete fundamentals + 25% event evidence is exactly 60%."""
+def test_exact_fifty_percent_coverage_with_technical_allows_bull_but_not_strong_bull() -> None:
+    """50% technical coverage (even with score >= 75 via event impulse) caps at BULL."""
 
     card = build_scorecard(
         ts_code=TS_CODE,
         as_of=AS_OF,
         industry_kind=IndustryKind.NON_FINANCIAL,
-        bars=[],
-        financial_snapshot=complete_financials(),
-        verified_events=[verified_official_positive_event()],
+        bars=strong_bars(),
+        verified_events=[
+            verified_official_positive_event(),
+            VerifiedEvent(
+                event_id="official-positive-event-2",
+                ts_code=TS_CODE,
+                kind="official_announcement",
+                title="已验证利好公告2",
+                occurred_at=AS_OF,
+                source_id="official-positive-source-2",
+                verified=True,
+                severity="positive",
+                deterministic_impact="positive",
+                impact_rule_version="announcement-impact-v1",
+            ),
+        ],
     )
 
-    assert card.coverage_rate == 0.60
-    assert card.score >= 80
-    assert card.factor_statuses["fundamental"].value == "available"
+    assert card.coverage_rate == 0.50
+    assert card.score >= 75
+    assert card.factor_statuses["technical"].value == "available"
     assert card.factor_statuses["event"].value == "available"
-    assert card.rating is AttentionRating.MODERATE
+    assert card.rating is AttentionRating.BULL
     assert card.deep_research_eligible is True
 
 
-def test_coverage_below_sixty_percent_is_capped_at_watch() -> None:
-    """55% is the closest representable balanced-policy coverage below 60%."""
+def test_missing_technical_with_fundamental_and_valuation_is_capped_at_neutral() -> None:
+    """50% fundamental+valuation without technical bars stays capped at NEUTRAL."""
 
     card = build_scorecard(
         ts_code=TS_CODE,
@@ -120,35 +133,14 @@ def test_coverage_below_sixty_percent_is_capped_at_watch() -> None:
         valuation_snapshot=high_percentile_valuation(),
     )
 
-    assert card.coverage_rate == 0.55
-    assert card.score >= 80
-    assert card.rating is AttentionRating.WATCH
+    assert card.coverage_rate == 0.50
+    assert card.factor_scores["technical"] is None
+    assert card.rating is AttentionRating.NEUTRAL
     assert card.deep_research_eligible is False
 
 
-def test_exact_eighty_percent_coverage_allows_strong_attention() -> None:
-    """35% fundamentals + 20% valuation + 25% event is exactly 80%."""
-
-    card = build_scorecard(
-        ts_code=TS_CODE,
-        as_of=AS_OF,
-        industry_kind=IndustryKind.NON_FINANCIAL,
-        bars=[],
-        financial_snapshot=complete_financials(),
-        valuation_snapshot=high_percentile_valuation(),
-        verified_events=[verified_official_positive_event()],
-    )
-
-    assert card.coverage_rate == 0.80
-    assert card.score >= 80
-    assert card.rating is AttentionRating.STRONG
-    assert card.deep_research_eligible is True
-    assert "valuation-source" in card.source_ids
-    assert "official-positive-source" in card.source_ids
-
-
-def test_coverage_below_eighty_percent_is_capped_at_moderate() -> None:
-    """75% is the closest representable balanced-policy coverage below 80%."""
+def test_exact_eighty_percent_coverage_allows_strong_bull() -> None:
+    """50% technical + 30% fundamental is 80% (>= 75%), unlocking STRONG_BULL."""
 
     card = build_scorecard(
         ts_code=TS_CODE,
@@ -156,12 +148,31 @@ def test_coverage_below_eighty_percent_is_capped_at_moderate() -> None:
         industry_kind=IndustryKind.NON_FINANCIAL,
         bars=strong_bars(),
         financial_snapshot=complete_financials(),
-        valuation_snapshot=high_percentile_valuation(),
+        verified_events=[verified_official_positive_event()],
     )
 
-    assert card.coverage_rate == 0.75
-    assert card.score >= 80
-    assert card.rating is AttentionRating.MODERATE
+    assert card.coverage_rate == 0.80
+    assert card.score >= 75
+    assert card.rating is AttentionRating.STRONG_BULL
+    assert card.deep_research_eligible is True
+    assert "official-positive-source" in card.source_ids
+
+
+def test_coverage_below_seventy_five_percent_is_capped_at_bull() -> None:
+    """70% (50% technical + 20% valuation) is below 75% and caps at BULL even when score >= 75."""
+
+    card = build_scorecard(
+        ts_code=TS_CODE,
+        as_of=AS_OF,
+        industry_kind=IndustryKind.NON_FINANCIAL,
+        bars=strong_bars(),
+        valuation_snapshot=high_percentile_valuation(),
+        verified_events=[verified_official_positive_event()],
+    )
+
+    assert card.coverage_rate == 0.70
+    assert card.score >= 75
+    assert card.rating is AttentionRating.BULL
     assert card.deep_research_eligible is True
 
 
@@ -176,7 +187,8 @@ def test_verified_positive_official_event_becomes_a_scored_event_with_source() -
     )
 
     assert card.factor_statuses["event"].value == "available"
-    assert card.factor_scores["event"] == 65
+    assert card.factor_scores["event"] == 58.0
+    assert card.factor_details["event"]["delta"] == 8.0
     assert "official-positive-source" in card.source_ids
 
 
@@ -320,6 +332,6 @@ def test_verified_severe_hard_risk_unconditionally_forces_avoid_with_source() ->
     )
 
     assert card.hard_risk_triggered is True
-    assert card.rating is AttentionRating.AVOID
+    assert card.rating is AttentionRating.STRONG_BEAR
     assert card.deep_research_eligible is False
     assert "hard-risk-source" in card.source_ids

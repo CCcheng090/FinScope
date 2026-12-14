@@ -1,22 +1,61 @@
 :root {
-  color-scheme: light;
-  --bg: #f3f6fb;
-  --panel: #ffffff;
-  --panel-raised: #f8faff;
-  --text: #11233f;
-  --muted: #60708b;
-  --border: #e0e7f0;
-  --info: #4f63f6;
-  --positive: #149968;
-  --watch: #d99016;
-  --risk: #df4b62;
-  --uncovered: #71809a;
-  --radius: 8px;
+  color-scheme: dark;
+
+  /* Obsidian Stage & Frosted Glass Surface Tokens */
+  --bg: #06080b;
+  --panel: rgba(24, 29, 39, 0.66);
+  --panel-table: rgba(16, 20, 28, 0.80);
+  --panel-overlay: rgba(18, 22, 31, 0.90);
+  --panel-raised: rgba(255, 255, 255, 0.055);
+  --panel-hover: rgba(255, 255, 255, 0.09);
+
+  /* Typography & Ink Hierarchy */
+  --text: #f4f7fa;
+  --text-secondary: rgba(244, 247, 250, 0.68);
+  --muted: rgba(244, 247, 250, 0.46);
+  --text-faint: rgba(244, 247, 250, 0.32);
+
+  /* Hairlines & Glass Specular Edges */
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-subtle: rgba(255, 255, 255, 0.06);
+
+  /* Signature Mint-Jade & Semantic Accents */
+  --accent-mint: #8cf8b0;
+  --accent-mint-ink: #08150d;
+  --accent-indigo: #7c8cff;
+  --info: #7c8cff;
+  --positive: #4ee0a3;
+  --watch: #f5b74f;
+  --risk: #f26368;
+  --uncovered: #8592a6;
+
+  /* A-Share Directional Semantics (Red Up / Green Down) */
+  --ashare-up: #ff7880;
+  --ashare-up-strong: #cf2a34;
+  --ashare-down: #4ee0a3;
+  --ashare-down-strong: #0f7b4b;
+  --ashare-neutral: #94a3b8;
+
+  /* Geometry & Layout Rhythm */
+  --stage-min-width: 1220px;
+  --stage-max-width: 1380px;
+  --radius: 22px;
+  --radius-md: 14px;
+  --radius-sm: 10px;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
   --space-5: 24px;
-  --rail-width: 224px;
-  font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+
+  /* Font Stacks */
+  --font-sans: "PingFang SC", "HarmonyOS Sans SC", "SF Pro Display", "Segoe UI Variable", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-brand: "SF Pro Display", "Segoe UI Variable Display", "PingFang SC", system-ui, sans-serif;
+  --font-num: "Bahnschrift", "DIN Alternate", "SF Pro Display", "Segoe UI Variable Display", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SF Mono", ui-monospace, monospace;
+
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }

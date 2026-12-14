@@ -4,7 +4,7 @@ import { MemoryRouter, useParams } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 
 vi.mock('../features/research/WorkbenchPage', () => ({
-  WorkbenchPage: () => <div data-testid="workbench-ts-code">{useParams().tsCode}</div>,
+  WorkbenchPage: () => <div data-testid="workbench-ts-code">{useParams().tsCode ?? 'ROOT'}</div>,
 }))
 
 import App, { finscopeRoutes } from '../App'
@@ -21,16 +21,18 @@ function renderRoute(initialEntry: string) {
 }
 
 describe('FinScope application routes', () => {
-  it('declares the five product routes and keeps legacy URLs as redirects', () => {
+  it('declares the product routes with /workbench as primary and /watchlist as legacy redirects', () => {
     expect(finscopeRoutes).toMatchObject({
       candidates: '/candidates',
-      workbench: '/watchlist/:tsCode',
+      workbenchRoot: '/workbench',
+      workbench: '/workbench/:tsCode',
       brief: '/briefs/:briefId',
       notifications: '/notifications',
       settings: '/settings',
       legacy: {
         overview: '/',
-        workbench: '/workbench/:tsCode',
+        watchlist: '/watchlist',
+        watchlistStock: '/watchlist/:tsCode',
         briefs: '/research-runs',
       },
     })
@@ -41,8 +43,13 @@ describe('FinScope application routes', () => {
     expect(await screen.findByRole('heading', { name: '今日候选' })).toBeInTheDocument()
   })
 
-  it('preserves the stock code when redirecting a former workbench URL', async () => {
-    renderRoute('/workbench/000001.SZ')
+  it('renders WorkbenchPage directly on /workbench and redirects /watchlist to /workbench', async () => {
+    renderRoute('/workbench')
+    expect(await screen.findByTestId('workbench-ts-code')).toHaveTextContent('ROOT')
+  })
+
+  it('preserves the stock code when redirecting a legacy /watchlist/:tsCode URL to /workbench/:tsCode', async () => {
+    renderRoute('/watchlist/000001.SZ')
     expect(await screen.findByTestId('workbench-ts-code')).toHaveTextContent('000001.SZ')
   })
 })

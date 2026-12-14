@@ -206,7 +206,7 @@ export function PriorityCandidateCarousel({ candidates, scope = 'watchlist' }: P
         aria-label="优先研究候选列表"
       >
         {displayedCandidates.map((candidate, index) => (
-          <Link className="priority-candidate-card" key={candidate.ts_code} to={`/watchlist/${encodeURIComponent(candidate.ts_code)}`}>
+          <Link className="priority-candidate-card" key={candidate.ts_code} to={`/workbench/${encodeURIComponent(candidate.ts_code)}`}>
             <div className="priority-candidate-card__identity">
               <span className="priority-candidate-card__rank">#{index + 1}</span>
               <span className="priority-candidate-card__score">{candidate.score} 分</span>

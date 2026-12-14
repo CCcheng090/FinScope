@@ -159,3 +159,92 @@ class WorkbenchDTO(BaseModel):
     source_statuses: SourceStatusCollectionDTO
     sources: SourceCollectionDTO
     provenance: dict[str, object]
+
+
+class ScreenerRiskStatusDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    label: str
+    tone: str
+    qualified_wording: str
+
+
+class ScreenerItemDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    ts_code: str
+    name: str
+    industry_name: str | None = None
+    latest_price: float | None = None
+    change_percent: float | None = None
+    turnover_rate: float | None = None
+    volume: float | None = None
+    amount: float | None = None
+    pe_ttm: float | None = None
+    pb: float | None = None
+    hot_rank: int | None = None
+    is_csi300: bool
+    in_watchlist: bool
+    score: float | None = None
+    rating: str | None = None
+    coverage_rate: float | None = None
+    hard_risk_triggered: bool
+    risk_penalty: float = 0.0
+    risk_status: ScreenerRiskStatusDTO
+    reason: str
+    data_gaps: list[str]
+    as_of: datetime | None = None
+    technical_score: float | None = None
+    fundamental_score: float | None = None
+    valuation_score: float | None = None
+    technical_rating: str | None = None
+
+
+class ScreenerSummaryDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    total_count: int
+    scored_count: int
+    eligible_count: int
+    strong_count: int
+    hard_risk_count: int
+    watchlist_count: int
+    csi300_count: int
+    latest_as_of: str | None = None
+
+
+class ScreenerPageDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    items: list[ScreenerItemDTO]
+    total: int
+    page: int
+    page_size: int
+    style: Literal["balanced", "momentum", "value"] = "balanced"
+    industries: list[str]
+    summary: ScreenerSummaryDTO
+
+
+class HotStockDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    category: Literal["popularity", "amount", "gainers", "high_score"]
+    rank: int
+    ts_code: str
+    name: str
+    industry_name: str | None = None
+    latest_price: float | None = None
+    change_percent: float | None = None
+    amount: float | None = None
+    score: float | None = None
+    rating: str | None = None
+    hard_risk_triggered: bool = False
+    risk_label: str | None = None
+    risk_tone: str | None = None
+    as_of: datetime
+
+
+class HotStocksDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    items: dict[str, list[HotStockDTO]]

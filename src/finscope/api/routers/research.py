@@ -4,10 +4,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from finscope.api.deps import get_repository
 from finscope.api.schemas.common import ApiEnvelope
-from finscope.api.schemas.research import ResearchRunDeleteDTO, ResearchRunDetailDTO, ResearchRunListDTO
+from finscope.api.schemas.research import (
+    ResearchJobDTO,
+    ResearchJobListDTO,
+    ResearchRunDeleteDTO,
+    ResearchRunDetailDTO,
+    ResearchRunListDTO,
+)
 from finscope.api.schemas.actions import NotificationReadDTO
 from finscope.api.routers.stocks import _canonical_ts_code
-from finscope.services.read_models import archived_run_detail, archived_run_summary
+from finscope.services.read_models import archived_run_detail, archived_run_summary, research_job_dto
 from finscope.storage import SQLiteRepository
 
 router = APIRouter(prefix="/research-runs", tags=["research"])
@@ -40,6 +46,29 @@ def list_research_runs(
         archived_run_summary(item)
         for item in repository.list_scorecard_research_runs(ts_code=normalized_code, limit=limit)
     ]})
+
+
+@router.get("/jobs", response_model=ApiEnvelope[ResearchJobListDTO])
+def list_research_jobs(
+    ts_code: str | None = Query(default=None, max_length=16),
+    limit: int = Query(default=20, ge=1, le=50),
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[ResearchJobListDTO]:
+    normalized = _canonical_ts_code(ts_code) if ts_code is not None else None
+    return ApiEnvelope[ResearchJobListDTO](
+        data={"items": [research_job_dto(job) for job in repository.list_research_jobs(ts_code=normalized, limit=limit)]}
+    )
+
+
+@router.get("/jobs/{job_id}", response_model=ApiEnvelope[ResearchJobDTO])
+def get_research_job(
+    job_id: str,
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[ResearchJobDTO]:
+    job = repository.get_research_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404)
+    return ApiEnvelope[ResearchJobDTO](data=research_job_dto(job))
 
 
 @router.get("/{run_id}", response_model=ApiEnvelope[ResearchRunDetailDTO])

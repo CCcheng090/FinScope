@@ -43,5 +43,6 @@ def test_scan_persists_unknown_industry_scorecard_when_cache_exists(tmp_path) ->
 
     assert len(result.scorecards) == 1
     assert result.scorecards[0].industry_kind is IndustryKind.UNKNOWN
-    assert result.scorecards[0].deep_research_eligible is False
+    assert "行业分类未覆盖，无法应用基本面模板" in result.scorecards[0].data_gaps
+    assert result.scorecards[0].coverage_rate == 0.5
     assert repository.list_latest_scorecards() == list(result.scorecards)

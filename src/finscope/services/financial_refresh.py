@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
@@ -35,14 +36,22 @@ class FinancialRefreshResult:
 
 
 class FinancialRefreshService:
-    def __init__(self, repository: SQLiteRepository, primary: FinancialFactProvider, fallback: FinancialFactProvider) -> None:
+    def __init__(
+        self,
+        repository: SQLiteRepository,
+        primary: FinancialFactProvider,
+        fallback: FinancialFactProvider,
+        *,
+        extra_fallbacks: Sequence[FinancialFactProvider] = (),
+    ) -> None:
         self.repository, self.primary, self.fallback = repository, primary, fallback
+        self.providers: tuple[FinancialFactProvider, ...] = (primary, fallback, *extra_fallbacks)
 
     def refresh(self, ts_code: str, *, checked_at: datetime | None = None) -> FinancialRefreshResult:
         now = checked_at or datetime.now()
         old = self.repository.get_financial_snapshot(ts_code)
         attempts: list[SourceStatus] = []
-        for provider in (self.primary, self.fallback):
+        for provider in self.providers:
             try:
                 result = provider.fetch_financial(ts_code, checked_at=now)
             except Exception:

@@ -15,11 +15,30 @@ from statistics import fmean
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from finscope.data.models import DailyBar
+from finscope.research.technical_ratings import (
+    MIN_TECHNICAL_BARS,
+    TechnicalRatingResult,
+    evaluate_technical_ratings,
+)
 
 
 class ResearchStyle(StrEnum):
     BALANCED = "balanced"
+    MOMENTUM = "momentum"
     VALUE = "value"
+
+
+NEUTRAL_ANCHOR = 50.0
+EVENT_DELTA_LIMIT = 15.0
+
+# Modular, pluggable core factor weights per research style (sum to 100).
+# Sparse official announcements act as a bounded impulse modifier (event_delta in [-15, +15])
+# rather than diluting coverage or dominating the denominator when no news occurs.
+STRATEGY_WEIGHTS: dict[ResearchStyle, dict[str, int]] = {
+    ResearchStyle.BALANCED: {"technical": 50, "fundamental": 30, "valuation": 20},
+    ResearchStyle.MOMENTUM: {"technical": 75, "fundamental": 15, "valuation": 10},
+    ResearchStyle.VALUE: {"technical": 25, "fundamental": 45, "valuation": 30},
+}
 
 
 class IndustryKind(StrEnum):
@@ -29,6 +48,13 @@ class IndustryKind(StrEnum):
 
 
 class AttentionRating(StrEnum):
+    # v3 5-tier directional ratings (aligned with TradingView -0.5/-0.1/+0.1/+0.5 -> 25/45/55/75)
+    STRONG_BULL = "strong_bull"
+    BULL = "bull"
+    NEUTRAL = "neutral"
+    BEAR = "bear"
+    STRONG_BEAR = "strong_bear"
+    # Legacy v2 values retained so frozen historical archives remain deserializable with identical hashes
     STRONG = "strong_attention"
     MODERATE = "moderate_attention"
     WATCH = "watch"
@@ -44,6 +70,11 @@ class FactorStatus(StrEnum):
 
 
 RATING_LABELS = {
+    AttentionRating.STRONG_BULL: "强烈看多",
+    AttentionRating.BULL: "看多",
+    AttentionRating.NEUTRAL: "中立",
+    AttentionRating.BEAR: "看空",
+    AttentionRating.STRONG_BEAR: "强烈看空",
     AttentionRating.STRONG: "强烈关注",
     AttentionRating.MODERATE: "适度关注",
     AttentionRating.WATCH: "观望",
@@ -56,10 +87,10 @@ class ScorePolicy(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    version: str = "attention-v2"
+    version: str = "attention-v3"
     financial_max_age_days: int = Field(default=180, ge=30, le=366)
     market_max_age_days: int = Field(default=10, ge=1, le=30)
-    deep_research_threshold: float = Field(default=60, ge=0, le=100)
+    deep_research_threshold: float = Field(default=55, ge=0, le=100)
     valuation_max_age_days: int = Field(default=10, ge=1, le=60)
     event_max_age_days: int = Field(default=30, ge=1, le=180)
     risk_penalty_max: float = Field(default=25, ge=0, le=25)
@@ -145,7 +176,7 @@ class ResearchScorecard(BaseModel):
     coverage_rate: float = Field(ge=0, le=1)
     factor_scores: dict[str, float | None]
     factor_statuses: dict[str, FactorStatus] = Field(default_factory=dict)
-    factor_details: dict[str, dict[str, float | str | tuple[str, ...] | None]] = Field(default_factory=dict)
+    factor_details: dict[str, dict[str, float | int | str | tuple[str, ...] | None]] = Field(default_factory=dict)
     base_score: float = Field(default=0, ge=0, le=100)
     risk_penalty: float = Field(default=0, ge=0, le=25)
     risk_penalty_source_ids: tuple[str, ...] = ()
@@ -159,8 +190,8 @@ class ResearchScorecard(BaseModel):
 
     @model_validator(mode="after")
     def hard_risk_must_avoid(self) -> "ResearchScorecard":
-        if self.hard_risk_triggered and self.rating is not AttentionRating.AVOID:
-            raise ValueError("a hard risk must result in cautious_avoid")
+        if self.hard_risk_triggered and self.rating not in {AttentionRating.STRONG_BEAR, AttentionRating.AVOID}:
+            raise ValueError("a hard risk must result in strong_bear or cautious_avoid")
         return self
 
 
@@ -193,8 +224,13 @@ def _fundamental_score(snapshot: FinancialSnapshot) -> float:
     return _clamp(fmean(values))
 
 
-def _technical_score(bars: list[DailyBar], *, as_of: datetime, policy: ScorePolicy) -> tuple[float | None, list[str], list[str]]:
-    """Calculate a transparent trend/volume score from a 60-day price window."""
+def _technical_score(
+    bars: list[DailyBar],
+    *,
+    as_of: datetime,
+    policy: ScorePolicy,
+) -> tuple[TechnicalRatingResult | None, list[str], list[str]]:
+    """Calculate deterministic TradingView 26-indicator technical ratings."""
 
     if not bars:
         return None, ["缺少日线行情"], []
@@ -202,40 +238,103 @@ def _technical_score(bars: list[DailyBar], *, as_of: datetime, policy: ScorePoli
     age_days = (as_of.date() - ordered[-1].traded_at.date()).days
     if age_days > policy.market_max_age_days:
         return None, [f"日线数据已超过{policy.market_max_age_days}天时效"], [ordered[-1].source_id]
-    if len(ordered) < 60:
-        return None, ["日线不足60个交易日，无法计算趋势评分"], [item.source_id for item in ordered]
-    closes = [item.close for item in ordered]
-    volumes = [item.volume for item in ordered]
-    latest = ordered[-1]
-    ma20 = fmean(closes[-20:])
-    ma60 = fmean(closes[-60:])
-    return20 = (latest.close / closes[-20] - 1) * 100 if closes[-20] else 0.0
-    avg_volume = fmean(volumes[-6:-1])
-    volume_ratio = latest.volume / avg_volume if avg_volume else 0.0
-    trend = 50 + (12 if latest.close >= ma20 else -12) + (12 if ma20 >= ma60 else -12)
-    momentum = _clamp(50 + min(20, max(-20, return20)))
-    volume = _clamp(45 + min(25, max(-15, (volume_ratio - 1) * 25)))
-    return _clamp(0.5 * trend + 0.3 * momentum + 0.2 * volume), [], [item.source_id for item in ordered]
+    if len(ordered) < MIN_TECHNICAL_BARS:
+        return None, [f"日线不足{MIN_TECHNICAL_BARS}个交易日，无法计算技术评级"], [item.source_id for item in ordered]
+    result = evaluate_technical_ratings(ordered)
+    if result is None:
+        return None, [f"日线不足{MIN_TECHNICAL_BARS}个交易日，无法计算技术评级"], [item.source_id for item in ordered]
+    return result, [], [item.source_id for item in ordered]
 
 
 def _rating_from_score(score: float) -> AttentionRating:
-    if score >= 80:
-        return AttentionRating.STRONG
-    if score >= 60:
-        return AttentionRating.MODERATE
-    if score >= 40:
-        return AttentionRating.WATCH
-    return AttentionRating.AVOID
+    if score >= 75.0:
+        return AttentionRating.STRONG_BULL
+    if score >= 55.0:
+        return AttentionRating.BULL
+    if score >= 45.0:
+        return AttentionRating.NEUTRAL
+    if score >= 25.0:
+        return AttentionRating.BEAR
+    return AttentionRating.STRONG_BEAR
 
 
 def _cap_rating(rating: AttentionRating, maximum: AttentionRating) -> AttentionRating:
     order = {
+        AttentionRating.STRONG_BEAR: 0,
+        AttentionRating.BEAR: 1,
+        AttentionRating.NEUTRAL: 2,
+        AttentionRating.BULL: 3,
+        AttentionRating.STRONG_BULL: 4,
+        # Legacy ordering fallback
         AttentionRating.AVOID: 0,
-        AttentionRating.WATCH: 1,
-        AttentionRating.MODERATE: 2,
-        AttentionRating.STRONG: 3,
+        AttentionRating.WATCH: 2,
+        AttentionRating.MODERATE: 3,
+        AttentionRating.STRONG: 4,
     }
     return rating if order[rating] <= order[maximum] else maximum
+
+
+def compute_strategy_score(
+    *,
+    style: ResearchStyle,
+    technical_score: float | None,
+    fundamental_score: float | None,
+    valuation_score: float | None,
+    event_delta: float = 0.0,
+    risk_penalty: float = 0.0,
+    hard_risk_triggered: bool = False,
+    deep_research_threshold: float = 55.0,
+) -> tuple[float, float, float, AttentionRating, bool]:
+    """Single source of truth for combining sub-scores under any ResearchStyle.
+
+    Returns ``(base_score, score, coverage_rate, rating, deep_research_eligible)``.
+    Missing core factors shrink toward ``NEUTRAL_ANCHOR`` (50.0) instead of dropping
+    out of the denominator, preventing low-coverage sub-new stocks from topping rankings.
+    """
+
+    weights = STRATEGY_WEIGHTS[style]
+    core = {
+        "technical": technical_score,
+        "fundamental": fundamental_score,
+        "valuation": valuation_score,
+    }
+    available_weight = sum(weights[name] for name, value in core.items() if value is not None)
+    coverage_rate = round(available_weight / 100.0, 4)
+
+    clamped_delta = max(-EVENT_DELTA_LIMIT, min(EVENT_DELTA_LIMIT, float(event_delta)))
+    if available_weight == 0:
+        base_score = 0.0
+    else:
+        weighted = (
+            sum(
+                weights[name] * (float(value) if value is not None else NEUTRAL_ANCHOR)
+                for name, value in core.items()
+            )
+            / 100.0
+        )
+        base_score = _clamp(weighted + clamped_delta)
+
+    score = _clamp(base_score - max(0.0, float(risk_penalty)))
+
+    if hard_risk_triggered:
+        rating = AttentionRating.STRONG_BEAR
+    elif available_weight == 0:
+        rating = AttentionRating.NEUTRAL
+    else:
+        rating = _rating_from_score(score)
+        if technical_score is None:
+            rating = _cap_rating(rating, AttentionRating.NEUTRAL)
+        if coverage_rate < 0.50:
+            rating = _cap_rating(rating, AttentionRating.NEUTRAL)
+        elif coverage_rate < 0.75:
+            rating = _cap_rating(rating, AttentionRating.BULL)
+
+    deep_research_eligible = (
+        not hard_risk_triggered
+        and score >= deep_research_threshold
+        and rating in {AttentionRating.STRONG_BULL, AttentionRating.BULL}
+    )
+    return base_score, score, coverage_rate, rating, deep_research_eligible
 
 
 def build_scorecard(
@@ -268,7 +367,8 @@ def build_scorecard(
     policy = policy or ScorePolicy()
     gaps: list[str] = []
     risk_not_covered = list(uncovered_risks) if uncovered_risks is not None else ["质押", "减持", "立案调查", "解禁"]
-    technical_score, technical_gaps, market_sources = _technical_score(bars, as_of=as_of, policy=policy)
+    tech_result, technical_gaps, market_sources = _technical_score(bars, as_of=as_of, policy=policy)
+    technical_score: float | None = tech_result.score if tech_result is not None else None
     gaps.extend(technical_gaps)
     gaps.extend(additional_data_gaps)
     fundamental_score: float | None = None
@@ -293,11 +393,7 @@ def build_scorecard(
         gaps.append("行业分类未覆盖，无法应用基本面模板")
         fundamental_status = FactorStatus.NOT_COVERED
 
-    weights = (
-        {"fundamental": 35, "valuation": 20, "technical": 20, "event": 25}
-        if style is ResearchStyle.BALANCED
-        else {"fundamental": 45, "valuation": 30, "technical": 10, "event": 15}
-    )
+    weights = STRATEGY_WEIGHTS[style]
     valuation_value: float | None = None
     valuation_status = FactorStatus.NOT_COVERED
     valuation_sources: tuple[str, ...] = ()
@@ -319,6 +415,7 @@ def build_scorecard(
                 ("tushare_daily_basic_exact_industry", "v1"),
                 ("eastmoney_clist_exact_industry", "v1"),
                 ("sina_hq_node_exact_industry", "v1"),
+                ("tencent_qt_exact_industry", "v1"),
             }
             and peer_evidence_source_id in sources
         )
@@ -335,6 +432,7 @@ def build_scorecard(
                 else "估值缺少可验证的同行分位证据"
             )
     event_value: float | None = None
+    event_delta: float = 0.0
     event_status = FactorStatus.NOT_COVERED
     if event_score is not None:
         gaps.append("已忽略未审计的事件裸分数")
@@ -369,7 +467,9 @@ def build_scorecard(
     impacts = [str(getattr(item, "deterministic_impact", "")).lower() for item in eligible_events]
     event_sources = tuple(dict.fromkeys(str(getattr(item, "source_id")) for item in eligible_events))
     if impacts:
-        event_value = _clamp(50 + 15 * impacts.count("positive") - 15 * impacts.count("negative"))
+        raw_delta = 8.0 * impacts.count("positive") - 8.0 * impacts.count("negative")
+        event_delta = round(max(-EVENT_DELTA_LIMIT, min(EVENT_DELTA_LIMIT, raw_delta)), 2)
+        event_value = _clamp(NEUTRAL_ANCHOR + event_delta)
         event_status = FactorStatus.AVAILABLE
     elif event_candidates_without_contract:
         gaps.append("事件缺少确定性影响及规则版本，不计入事件评分")
@@ -383,11 +483,17 @@ def build_scorecard(
         "technical": technical_score,
         "event": _clamp(event_value) if event_value is not None else None,
     }
-    technical_status = FactorStatus.AVAILABLE if technical_score is not None else (FactorStatus.STALE if any("时效" in item for item in technical_gaps) else FactorStatus.MISSING)
-    factor_statuses = {"fundamental": fundamental_status, "valuation": valuation_status, "technical": technical_status, "event": event_status}
-    coverage_rate = sum(weights[name] for name, value in factor_scores.items() if value is not None) / 100
-    available_weight = sum(weights[name] for name, value in factor_scores.items() if value is not None)
-    base_score = sum(weights[name] * value for name, value in factor_scores.items() if value is not None) / available_weight if available_weight else 0
+    technical_status = (
+        FactorStatus.AVAILABLE
+        if technical_score is not None
+        else (FactorStatus.STALE if any("时效" in item for item in technical_gaps) else FactorStatus.MISSING)
+    )
+    factor_statuses = {
+        "fundamental": fundamental_status,
+        "valuation": valuation_status,
+        "technical": technical_status,
+        "event": event_status,
+    }
     risks = tuple(item for item in (hard_risks or []) if item.verified and item.severe)
     # Import lazily to avoid the facts -> scoring import used by HardRiskFlag.
     # Auditless legacy numeric penalties are intentionally ignored: callers
@@ -412,17 +518,17 @@ def build_scorecard(
         sum(item.points for item in accepted_penalties), policy.risk_penalty_max
     )
     penalty_sources = tuple(dict.fromkeys(item.source_id for item in accepted_penalties))
-    score = _clamp(base_score - applied_penalty)
-    if risks:
-        rating = AttentionRating.AVOID
-    else:
-        rating = _rating_from_score(score)
-        if fundamental_score is None:
-            rating = _cap_rating(rating, AttentionRating.WATCH)
-        if coverage_rate < 0.60:
-            rating = _cap_rating(rating, AttentionRating.WATCH)
-        elif coverage_rate < 0.80:
-            rating = _cap_rating(rating, AttentionRating.MODERATE)
+
+    base_score, score, coverage_rate, rating, deep_research_eligible = compute_strategy_score(
+        style=style,
+        technical_score=factor_scores["technical"],
+        fundamental_score=factor_scores["fundamental"],
+        valuation_score=factor_scores["valuation"],
+        event_delta=event_delta,
+        risk_penalty=applied_penalty,
+        hard_risk_triggered=bool(risks),
+        deep_research_threshold=policy.deep_research_threshold,
+    )
     sources = tuple(
         dict.fromkeys(
             [
@@ -442,17 +548,26 @@ def build_scorecard(
         "technical": tuple(market_sources) if technical_score is not None else (),
         "event": event_sources if factor_scores["event"] is not None else (),
     }
-    factor_details = {
-        name: {
-            "score": factor_scores[name],
+    factor_details: dict[str, dict[str, float | int | str | tuple[str, ...] | None]] = {}
+    for name in ("fundamental", "valuation", "technical"):
+        val = factor_scores[name]
+        entry: dict[str, float | int | str | tuple[str, ...] | None] = {
+            "score": val,
             "weight": float(weights[name]),
             "status": factor_statuses[name].value,
-            "contribution": round(weights[name] * factor_scores[name] / available_weight, 2)
-            if factor_scores[name] is not None and available_weight
-            else None,
+            "contribution": round(weights[name] * val / 100.0, 2) if val is not None else None,
             "source_ids": factor_source_ids[name],
         }
-        for name in weights
+        if name == "technical" and tech_result is not None:
+            entry.update(tech_result.as_compact_dict())
+        factor_details[name] = entry
+    factor_details["event"] = {
+        "score": factor_scores["event"],
+        "weight": 0.0,
+        "delta": event_delta if factor_scores["event"] is not None else None,
+        "status": factor_statuses["event"].value,
+        "contribution": event_delta if factor_scores["event"] is not None else None,
+        "source_ids": factor_source_ids["event"],
     }
     return ResearchScorecard(
         ts_code=ts_code, as_of=as_of, style=style, industry_kind=industry_kind,
@@ -466,5 +581,5 @@ def build_scorecard(
         hard_risk_flags=risks, data_gaps=tuple(dict.fromkeys(gaps)),
         risk_not_covered=tuple(risk_not_covered), source_ids=sources,
         policy_version=policy.version,
-        deep_research_eligible=(not risks and score >= policy.deep_research_threshold and rating in {AttentionRating.STRONG, AttentionRating.MODERATE}),
+        deep_research_eligible=deep_research_eligible,
     )

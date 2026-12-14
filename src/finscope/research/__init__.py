@@ -3,7 +3,6 @@
 from .scoring import (
     AttentionRating,
     FactorStatus,
-    FactorStatus,
     FinancialSnapshot,
     HardRiskFlag,
     IndustryProfile,
@@ -11,8 +10,15 @@ from .scoring import (
     IndustryKind,
     ResearchScorecard,
     ResearchStyle,
+    STRATEGY_WEIGHTS,
     ScorePolicy,
     build_scorecard,
+    compute_strategy_score,
+)
+from .technical_ratings import (
+    TechnicalRatingResult,
+    VoteGroupSummary,
+    evaluate_technical_ratings,
 )
 from .facts import (
     FactAvailability,
@@ -38,8 +44,13 @@ __all__ = [
     "IndustryKind",
     "ResearchScorecard",
     "ResearchStyle",
+    "STRATEGY_WEIGHTS",
     "ScorePolicy",
     "build_scorecard",
+    "compute_strategy_score",
+    "TechnicalRatingResult",
+    "VoteGroupSummary",
+    "evaluate_technical_ratings",
     "FactAvailability",
     "FactDomain",
     "HardRiskCheck",

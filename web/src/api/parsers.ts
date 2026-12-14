@@ -1,4 +1,4 @@
-import type { ActionOutcome, Csi300RefreshRun, DailyBarRange, DailyBarSeries, Health, IntradayBarSeries, IntradayPeriod, LatestCsi300RefreshResult, LatestScanResult, MarketRankingItem, MarketRankings, NotificationList, NotificationRead, Overview, ResearchRunDeletion, ResearchRunDetail, ResearchRunListItem, Source, StockList, Workbench } from '../types/api'
+import type { ActionOutcome, ConnectionTestResult, Csi300RefreshRun, DailyBarRange, DailyBarSeries, Health, HotStockItem, HotStocksResult, IntradayBarSeries, IntradayPeriod, LLMProviderPreset, LatestCsi300RefreshResult, LatestScanResult, MarketRankingItem, MarketRankings, NotificationList, NotificationRead, Overview, ResearchJob, ResearchJobList, ResearchRunDeletion, ResearchRunDetail, ResearchRunListItem, RuntimeConfig, ScreenerItem, ScreenerPage, Source, StockList, WarmupStatus, Workbench } from '../types/api'
 
 type JsonRecord = Record<string, unknown>
 
@@ -9,6 +9,7 @@ function isBoolean(value: unknown): value is boolean { return typeof value === '
 function isStringArray(value: unknown): value is string[] { return Array.isArray(value) && value.every(isString) }
 function has(record: JsonRecord, key: string, predicate: (value: unknown) => boolean): boolean { return predicate(record[key]) }
 function isNullableString(value: unknown): boolean { return value === null || isString(value) }
+function isNullableNumber(value: unknown): boolean { return value === null || isNumber(value) }
 function isJsonRecordOrNull(value: unknown): boolean { return value === null || isRecord(value) }
 const statusTones = new Set(['positive', 'watch', 'risk', 'info', 'uncovered', 'neutral'])
 
@@ -116,4 +117,146 @@ export function isResearchRunDetail(value: unknown): value is ResearchRunDetail 
   if (!assessmentsValid) return false
   if (value.snapshot === null) return true
   return isRecord(value.snapshot) && has(value.snapshot, 'version', isString) && has(value.snapshot, 'scorecard_id', isString) && isRecord(value.snapshot.scorecard) && isRecord(value.snapshot.sources) && Object.values(value.snapshot.sources).every(isSource) && has(value.snapshot, 'resolved_source_ids', isStringArray) && has(value.snapshot, 'unresolved_source_ids', isStringArray) && has(value.snapshot, 'data_gaps', isStringArray)
+}
+
+function isScreenerItem(value: unknown): value is ScreenerItem {
+  return isRecord(value)
+    && has(value, 'ts_code', isString)
+    && has(value, 'name', isString)
+    && optional(value, 'industry_name', isNullableString)
+    && optional(value, 'latest_price', isNullableNumber)
+    && optional(value, 'change_percent', isNullableNumber)
+    && optional(value, 'turnover_rate', isNullableNumber)
+    && optional(value, 'volume', isNullableNumber)
+    && optional(value, 'amount', isNullableNumber)
+    && optional(value, 'pe_ttm', isNullableNumber)
+    && optional(value, 'pb', isNullableNumber)
+    && optional(value, 'hot_rank', isNullableNumber)
+    && has(value, 'is_csi300', isBoolean)
+    && has(value, 'in_watchlist', isBoolean)
+    && optional(value, 'score', isNullableNumber)
+    && optional(value, 'rating', isNullableString)
+    && optional(value, 'coverage_rate', isNullableNumber)
+    && has(value, 'hard_risk_triggered', isBoolean)
+    && has(value, 'risk_penalty', isNumber)
+    && has(value, 'reason', isString)
+    && has(value, 'data_gaps', isStringArray)
+    && optional(value, 'as_of', isNullableString)
+    && optional(value, 'technical_score', isNullableNumber)
+    && optional(value, 'fundamental_score', isNullableNumber)
+    && optional(value, 'valuation_score', isNullableNumber)
+    && optional(value, 'technical_rating', isNullableString)
+    && isRecord(value.risk_status)
+    && has(value.risk_status, 'label', isString)
+    && has(value.risk_status, 'tone', (tone) => isString(tone) && statusTones.has(tone))
+    && has(value.risk_status, 'qualified_wording', isString)
+}
+
+const screenerStyles = new Set(['balanced', 'momentum', 'value'])
+
+export function isScreenerPage(value: unknown): value is ScreenerPage {
+  if (!isRecord(value) || !Array.isArray(value.items) || !has(value, 'total', isNumber) || !has(value, 'page', isNumber) || !has(value, 'page_size', isNumber) || !has(value, 'industries', isStringArray) || !isRecord(value.summary)) return false
+  if (value.style !== undefined && (!isString(value.style) || !screenerStyles.has(value.style))) return false
+  const s = value.summary
+  const summaryOk = has(s, 'total_count', isNumber) && has(s, 'scored_count', isNumber) && has(s, 'eligible_count', isNumber) && has(s, 'strong_count', isNumber) && has(s, 'hard_risk_count', isNumber) && has(s, 'watchlist_count', isNumber) && has(s, 'csi300_count', isNumber) && optional(s, 'latest_as_of', isNullableString)
+  return summaryOk && value.items.every(isScreenerItem)
+}
+
+function isHotStockItem(value: unknown): value is HotStockItem {
+  return isRecord(value)
+    && has(value, 'category', isString)
+    && has(value, 'rank', isNumber)
+    && has(value, 'ts_code', isString)
+    && has(value, 'name', isString)
+    && optional(value, 'industry_name', isNullableString)
+    && optional(value, 'latest_price', isNullableNumber)
+    && optional(value, 'change_percent', isNullableNumber)
+    && optional(value, 'amount', isNullableNumber)
+    && optional(value, 'score', isNullableNumber)
+    && optional(value, 'rating', isNullableString)
+    && has(value, 'hard_risk_triggered', isBoolean)
+    && optional(value, 'risk_label', isNullableString)
+    && optional(value, 'risk_tone', isNullableString)
+    && has(value, 'as_of', isString)
+}
+
+export function isHotStocksResult(value: unknown): value is HotStocksResult {
+  if (!isRecord(value) || !isRecord(value.items)) return false
+  const items = value.items
+  return ['popularity', 'amount', 'gainers', 'high_score'].every(
+    (key) => Array.isArray(items[key]) && items[key].every(isHotStockItem),
+  )
+}
+
+const warmupStates = new Set(['idle', 'syncing', 'ready', 'offline_cached', 'failed'])
+
+export function isWarmupStatus(value: unknown): value is WarmupStatus {
+  return isRecord(value)
+    && has(value, 'state', (s) => isString(s) && warmupStates.has(s))
+    && has(value, 'stage', isString)
+    && has(value, 'stage_label', isString)
+    && has(value, 'progress_percent', isNumber)
+    && optional(value, 'data_as_of', isNullableString)
+    && has(value, 'covered_count', isNumber)
+    && has(value, 'total_count', isNumber)
+    && has(value, 'scored_count', isNumber)
+}
+
+export function isResearchJob(value: unknown): value is ResearchJob {
+  return isRecord(value)
+    && has(value, 'job_id', isString)
+    && has(value, 'ts_code', isString)
+    && has(value, 'name', isString)
+    && has(value, 'status', isString)
+    && has(value, 'stage', isString)
+    && optional(value, 'run_id', isNullableString)
+    && optional(value, 'notification_id', isNullableString)
+    && optional(value, 'error_code', isNullableString)
+    && has(value, 'created_at', isString)
+    && has(value, 'updated_at', isString)
+}
+
+export function isResearchJobList(value: unknown): value is ResearchJobList {
+  return isRecord(value) && Array.isArray(value.items) && value.items.every(isResearchJob)
+}
+
+const credentialSources = new Set(['saved', 'env', 'unset'])
+
+function isLLMProviderPreset(value: unknown): value is LLMProviderPreset {
+  return isRecord(value)
+    && has(value, 'id', isString)
+    && has(value, 'label', isString)
+    && has(value, 'base_url', isString)
+    && has(value, 'default_model', isString)
+    && Array.isArray(value.models)
+    && value.models.every(isString)
+}
+
+export function isRuntimeConfig(value: unknown): value is RuntimeConfig {
+  return isRecord(value)
+    && has(value, 'llm_enabled', isBoolean)
+    && has(value, 'llm_base_url', isString)
+    && has(value, 'llm_model', isString)
+    && has(value, 'has_llm_api_key', isBoolean)
+    && optional(value, 'llm_api_key_masked', isNullableString)
+    && has(value, 'llm_api_key_source', (s) => isString(s) && credentialSources.has(s))
+    && has(value, 'llm_timeout_seconds', isNumber)
+    && has(value, 'llm_max_tokens', isNumber)
+    && has(value, 'has_tushare_token', isBoolean)
+    && optional(value, 'tushare_token_masked', isNullableString)
+    && has(value, 'tushare_token_source', (s) => isString(s) && credentialSources.has(s))
+    && optional(value, 'updated_at', isNullableString)
+    && Array.isArray(value.presets)
+    && value.presets.every(isLLMProviderPreset)
+}
+
+export function isConnectionTestResult(value: unknown): value is ConnectionTestResult {
+  return isRecord(value)
+    && has(value, 'ok', isBoolean)
+    && has(value, 'target', (t) => t === 'llm' || t === 'tushare')
+    && has(value, 'provider_url', isString)
+    && optional(value, 'model', isNullableString)
+    && has(value, 'latency_ms', isNumber)
+    && has(value, 'message', isString)
+    && optional(value, 'error_code', isNullableString)
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 
@@ -125,7 +126,42 @@ def create_app(
     """
 
     resolved_settings = settings or Settings.from_env()
-    app = _CorsProtectedFastAPI(title="FinScope API", version=resolved_settings.app_version)
+
+    @asynccontextmanager
+    async def lifespan(fastapi_app: FastAPI):
+        if repository is None and resolved_settings.database_path.is_file():
+            try:
+                from finscope.services.runtime_settings import resolve_effective_settings
+
+                boot_repo = SQLiteRepository(resolved_settings.database_path, read_only=True)
+                effective, _, _ = resolve_effective_settings(resolved_settings, boot_repo)
+                fastapi_app.state.settings = effective
+            except Exception:
+                pass
+        if resolved_settings.auto_warmup and repository is None:
+            from finscope.services.fast_market_sync import WarmupCoordinator
+
+            def _writable_repo() -> SQLiteRepository:
+                existing = getattr(fastapi_app.state, "repository", None)
+                if existing is None:
+                    existing = SQLiteRepository(resolved_settings.database_path)
+                    fastapi_app.state.repository = existing
+                return existing
+
+            coordinator = WarmupCoordinator(
+                repository_factory=_writable_repo,
+                settings=fastapi_app.state.settings,
+            )
+            fastapi_app.state.warmup_coordinator = coordinator
+            coordinator.trigger_if_needed()
+        yield
+
+    app = _CorsProtectedFastAPI(
+        title="FinScope API",
+        version=resolved_settings.app_version,
+        lifespan=lifespan,
+    )
+    app.state.base_env_settings = resolved_settings
     app.state.settings = resolved_settings
     app.state.repository = repository
 

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 from math import isfinite
+from threading import Lock
 from typing import Any, Literal
 
 from finscope.models import SourceReference
@@ -31,6 +32,9 @@ ANNOUNCEMENT_ENDPOINT = "stock_notice_report"
 CNINFO_ANNOUNCEMENT_ENDPOINT = "stock_zh_a_disclosure_report_cninfo"
 NEWS_ENDPOINT = "stock_news_em"
 PERFORMANCE_FORECAST_ENDPOINT = "stock_yjyg_em"
+_FORECAST_CACHE_LOCK = Lock()
+_FORECAST_CACHE: dict[str, tuple[datetime, list[dict[str, Any]]]] = {}
+_FORECAST_CACHE_TTL = timedelta(minutes=30)
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,14 +284,53 @@ class AKShareMarketFactsProvider:
         )
         return MarketProfileFacts(industry, valuation, (source,), statuses)
 
+    def _fetch_cninfo_announcements(
+        self, client: Any, ts_code: str, now: datetime,
+    ) -> EventFacts | None:
+        loader = getattr(client, "stock_zh_a_disclosure_report_cninfo", None)
+        if not callable(loader):
+            return None
+        start_date = (now - timedelta(days=90)).strftime("%Y%m%d")
+        end_date = now.strftime("%Y%m%d")
+        try:
+            try:
+                frame = loader(
+                    symbol=ts_code[:6],
+                    market="沪深京",
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+            except TypeError:
+                frame = loader(
+                    symbol=ts_code[:6],
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+            rows = _records(frame)
+        except Exception:
+            return None
+        return self._convert_event_rows(
+            ts_code=ts_code,
+            checked_at=now,
+            endpoint=CNINFO_ANNOUNCEMENT_ENDPOINT,
+            source_type="announcement",
+            kind="company_announcement",
+            rows=rows,
+            title_keys=("公告标题", "标题"),
+            date_keys=("公告时间", "公告日期", "发布时间", "日期"),
+            content_keys=("公告类型", "内容"),
+            url_keys=("公告链接", "网址", "链接"),
+        )
+
     def fetch_announcements(
         self, ts_code: str, *, checked_at: datetime | None = None
     ) -> EventFacts:
         """Fetch a stock-specific recent official-announcement ledger."""
 
         now = checked_at or datetime.now()
+        client = self._client_or_import()
         try:
-            frame = self._client_or_import().stock_individual_notice_report(
+            frame = client.stock_individual_notice_report(
                 security=ts_code[:6],
                 symbol="全部",
                 begin_date=(now - timedelta(days=180)).strftime("%Y%m%d"),
@@ -307,37 +350,20 @@ class AKShareMarketFactsProvider:
                 url_keys=("网址", "公告链接", "链接"),
             )
         except Exception:
+            cninfo = self._fetch_cninfo_announcements(client, ts_code, now)
+            if cninfo is not None:
+                return cninfo
             try:
-                frame = self._client_or_import().stock_notice_report(
+                frame = client.stock_notice_report(
                     symbol="全部", date=now.strftime("%Y%m%d")
                 )
                 rows = _records(frame)
             except Exception:
-                try:
-                    frame = self._client_or_import().stock_zh_a_disclosure_report_cninfo(
-                        symbol=ts_code[:6],
-                        start_date=(now - timedelta(days=30)).strftime("%Y%m%d"),
-                        end_date=now.strftime("%Y%m%d"),
+                return EventFacts(
+                    (), (), self._status(
+                        ts_code, FactDomain.EVENT, CNINFO_ANNOUNCEMENT_ENDPOINT,
+                        FactAvailability.UNAVAILABLE, now, error_code="request_failed",
                     )
-                    rows = _records(frame)
-                except Exception:
-                    return EventFacts(
-                        (), (), self._status(
-                            ts_code, FactDomain.EVENT, CNINFO_ANNOUNCEMENT_ENDPOINT,
-                            FactAvailability.UNAVAILABLE, now, error_code="request_failed",
-                        )
-                    )
-                return self._convert_event_rows(
-                    ts_code=ts_code,
-                    checked_at=now,
-                    endpoint=CNINFO_ANNOUNCEMENT_ENDPOINT,
-                    source_type="announcement",
-                    kind="company_announcement",
-                    rows=rows,
-                    title_keys=("公告标题", "标题"),
-                    date_keys=("公告时间", "公告日期", "发布时间", "日期"),
-                    content_keys=("公告类型", "内容"),
-                    url_keys=("公告链接", "网址", "链接"),
                 )
         try:
             rows = _records(frame)
@@ -351,6 +377,10 @@ class AKShareMarketFactsProvider:
 
         symbol = ts_code[:6]
         target_rows = [row for row in rows if _stock_symbol(row.get("代码")) == symbol]
+        if not target_rows:
+            cninfo = self._fetch_cninfo_announcements(client, ts_code, now)
+            if cninfo is not None and cninfo.status.availability is FactAvailability.AVAILABLE:
+                return cninfo
         return self._convert_event_rows(
             ts_code=ts_code,
             checked_at=now,
@@ -403,6 +433,8 @@ class AKShareMarketFactsProvider:
 
     @staticmethod
     def _latest_forecast_period(checked_at: datetime) -> str:
+        if checked_at.month >= 10:
+            return f"{checked_at.year}1231"
         if checked_at.month >= 7:
             return f"{checked_at.year}0630"
         if checked_at.month >= 4:
@@ -416,15 +448,26 @@ class AKShareMarketFactsProvider:
 
         now = checked_at or datetime.now()
         period = self._latest_forecast_period(now)
-        try:
-            rows = _records(self._client_or_import().stock_yjyg_em(date=period))
-        except Exception:
-            return EventFacts(
-                (), (), self._status(
-                    ts_code, FactDomain.EVENT, PERFORMANCE_FORECAST_ENDPOINT,
-                    FactAvailability.UNAVAILABLE, now, error_code="request_failed",
+        use_cache = self._client is None
+        rows: list[dict[str, Any]] | None = None
+        if use_cache:
+            with _FORECAST_CACHE_LOCK:
+                cached = _FORECAST_CACHE.get(period)
+                if cached is not None and (datetime.now() - cached[0]) <= _FORECAST_CACHE_TTL:
+                    rows = cached[1]
+        if rows is None:
+            try:
+                rows = _records(self._client_or_import().stock_yjyg_em(date=period))
+            except Exception:
+                return EventFacts(
+                    (), (), self._status(
+                        ts_code, FactDomain.EVENT, PERFORMANCE_FORECAST_ENDPOINT,
+                        FactAvailability.UNAVAILABLE, now, error_code="request_failed",
+                    )
                 )
-            )
+            if use_cache:
+                with _FORECAST_CACHE_LOCK:
+                    _FORECAST_CACHE[period] = (datetime.now(), rows)
         symbol = ts_code[:6]
         target_rows = [row for row in rows if _stock_symbol(row.get("股票代码")) == symbol]
         return self._convert_event_rows(

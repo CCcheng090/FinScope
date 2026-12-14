@@ -219,10 +219,16 @@ class AKShareMoneyFlowAdapter:
 
     def fetch(self, ts_code: str, *, checked_at: datetime) -> MoneyFlowCollection:
         code, exchange = ts_code.split(".", 1)
+        endpoint = "stock_individual_fund_flow"
         try:
-            rows = _to_records(self.client.stock_individual_fund_flow(
-                stock=code, market=exchange.lower(),
-            ))
+            hist_em = getattr(self.client, "stock_fund_flow_individual_hist_em", None)
+            if callable(hist_em):
+                endpoint = "stock_fund_flow_individual_hist_em"
+                rows = _to_records(hist_em(symbol=code, market=exchange.lower()))
+            else:
+                rows = _to_records(self.client.stock_individual_fund_flow(
+                    stock=code, market=exchange.lower(),
+                ))
         except Exception:
             return MoneyFlowCollection.uncovered(ts_code, checked_at, "AKShare 资金流来源不可用")
         candidates = [row for row in rows if _date(row.get("日期")) and _date(row.get("日期")) <= checked_at]
@@ -237,7 +243,7 @@ class AKShareMoneyFlowAdapter:
         five_day_values = [_number(item.get("主力净流入-净额")) for item in candidates[-5:]]
         five_day_sum = sum(five_day_values) if len(five_day_values) == 5 and all(value is not None for value in five_day_values) else None
         return MoneyFlowCollection.available(
-            ts_code=ts_code, provider="AKShare", endpoint="stock_individual_fund_flow",
+            ts_code=ts_code, provider="AKShare", endpoint=endpoint,
             as_of=as_of, unit="元", main_net_inflow=main, main_net_inflow_5d=five_day_sum,
             large_order_net_inflow=_number(row.get("大单净流入-净额")),
             extra_large_order_net_inflow=_number(row.get("超大单净流入-净额")),
@@ -246,14 +252,110 @@ class AKShareMoneyFlowAdapter:
         )
 
 
+class SinaMoneyFlowAdapter:
+    """Public Sina Finance daily money-flow fallback (unit: 元).
+
+    Uses ``MoneyFlow.ssl_qsfx_zjlrqs`` (daily net main flow + extra-large order
+    net flow, 5-10 trading days) and optionally enriches the latest session's
+    large-order breakdown from ``MoneyFlow.ssi_ssfx_flzjtj``.
+    """
+
+    def __init__(self, *, json_get: Any | None = None) -> None:
+        self._json_get = json_get
+
+    @staticmethod
+    def _sina_symbol(ts_code: str) -> str | None:
+        if "." not in ts_code:
+            return None
+        code, exchange = ts_code.split(".", 1)
+        ex = exchange.lower()
+        if ex not in {"sh", "sz", "bj"} or len(code) != 6 or not code.isdigit():
+            return None
+        return f"{ex}{code}"
+
+    def _fetch_json(self, url: str) -> Any:
+        if self._json_get is not None:
+            return self._json_get(url)
+        from finscope.services.http_resilience import fetch_json_resilient
+
+        return fetch_json_resilient(
+            url,
+            referer="https://finance.sina.com.cn/",
+            timeout=6.0,
+            retries=1,
+        )
+
+    def fetch(self, ts_code: str, *, checked_at: datetime) -> MoneyFlowCollection:
+        sym = self._sina_symbol(ts_code)
+        if not sym:
+            return MoneyFlowCollection.uncovered(ts_code, checked_at, "新浪资金流代码格式不支持")
+        base = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+        try:
+            raw = self._fetch_json(
+                f"{base}MoneyFlow.ssl_qsfx_zjlrqs?page=1&num=10&sort=opendate&asc=0&daima={sym}"
+            )
+            rows = _to_records(raw)
+        except Exception:
+            return MoneyFlowCollection.uncovered(ts_code, checked_at, "新浪资金流来源不可用")
+
+        candidates = [
+            row for row in rows
+            if (dt := _date(row.get("opendate"))) is not None and dt <= checked_at
+        ]
+        if not candidates:
+            return MoneyFlowCollection.uncovered(ts_code, checked_at, "新浪资金流数据未返回")
+        candidates.sort(key=lambda item: _date(item.get("opendate")) or datetime.min)
+        row = candidates[-1]
+        as_of = _date(row.get("opendate"))
+        main = _number(row.get("netamount"))
+        if as_of is None or main is None:
+            return MoneyFlowCollection.uncovered(ts_code, checked_at, "新浪主力净流入字段不完整")
+
+        five_day_values = [_number(item.get("netamount")) for item in candidates[-5:]]
+        five_day_sum = (
+            sum(five_day_values)
+            if len(five_day_values) == 5 and all(v is not None for v in five_day_values)
+            else None
+        )
+        extra_large = _number(row.get("r0_net"))
+        large: float | None = None
+        try:
+            tier = self._fetch_json(f"{base}MoneyFlow.ssi_ssfx_flzjtj?daima={sym}")
+            if isinstance(tier, dict):
+                r1_in, r1_out = _number(tier.get("r1_in")), _number(tier.get("r1_out"))
+                if r1_in is not None and r1_out is not None:
+                    large = r1_in - r1_out
+                r0_in, r0_out = _number(tier.get("r0_in")), _number(tier.get("r0_out"))
+                if extra_large is None and r0_in is not None and r0_out is not None:
+                    extra_large = r0_in - r0_out
+        except Exception:
+            pass
+
+        return MoneyFlowCollection.available(
+            ts_code=ts_code,
+            provider="Sina",
+            endpoint="MoneyFlow.ssl_qsfx_zjlrqs",
+            as_of=as_of,
+            unit="元",
+            main_net_inflow=main,
+            main_net_inflow_5d=five_day_sum,
+            large_order_net_inflow=large,
+            extra_large_order_net_inflow=extra_large,
+            field_semantics="netamount（新浪主力净流入，元）",
+            checked_at=checked_at,
+            data_gap="新浪近5交易日资金流数据不足" if five_day_sum is None else None,
+        )
+
+
 def collect_money_flow(
     ts_code: str, *, tushare: MoneyFlowProvider | None, akshare: MoneyFlowProvider | None,
     checked_at: datetime, reference_as_of: datetime | None = None, max_age_days: int = 5,
+    extra_providers: Sequence[MoneyFlowProvider] = (),
 ) -> MoneyFlowCollection:
-    """Try the explicit Tushare→AKShare chain without inventing neutral data."""
+    """Try the explicit Tushare→AKShare→extra fallback chain without inventing neutral data."""
 
     failures: list[str] = []
-    for provider in (tushare, akshare):
+    for provider in (tushare, akshare, *extra_providers):
         if provider is None:
             continue
         try:

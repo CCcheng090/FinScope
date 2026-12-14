@@ -50,8 +50,8 @@ class LiveResearchWorkflow:
         # expensive, while adding no usable evidence.  The configured maximum
         # remains an upper bound, not a target.
         self.max_tokens = max_tokens
-        self.agent_max_tokens = min(max_tokens, 900)
-        self.manager_max_tokens = min(max_tokens, 1200)
+        self.agent_max_tokens = min(max_tokens, 1400)
+        self.manager_max_tokens = min(max_tokens, 2400)
         self.request_extra_body = request_extra_body
         self.graph = self._build_graph()
 
