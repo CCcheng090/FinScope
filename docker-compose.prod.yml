@@ -1,0 +1,166 @@
+# Production multi-tenant deployment stack:
+#   Nginx (SPA + reverse proxy + SSE) -> FastAPI API -> PostgreSQL 16 + Redis 7 + Celery Workers/Beat
+# Usage:
+#   cp .env.prod.example .env.prod   # fill strong secrets
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+# Validation (safe, never interpolates secrets):
+#   docker compose -f docker-compose.prod.yml config --no-interpolate --quiet
+
+x-backend-env: &backend-env
+  FINSCOPE_ENV: ${FINSCOPE_ENV:-production}
+  FINSCOPE_DATABASE_URL: postgresql://finscope:${POSTGRES_PASSWORD}@postgres:5432/finscope
+  FINSCOPE_REDIS_URL: redis://redis:6379/0
+  FINSCOPE_CELERY_BROKER_URL: ${FINSCOPE_CELERY_BROKER_URL:-redis://redis:6379/1}
+  FINSCOPE_TASK_BACKEND: celery
+  FINSCOPE_AUTH_REQUIRED: "true"
+  FINSCOPE_COOKIE_SECURE: ${FINSCOPE_COOKIE_SECURE:-true}
+  FINSCOPE_ALLOWED_ORIGINS: ${FINSCOPE_ALLOWED_ORIGINS:-https://finscope.example.com}
+  FINSCOPE_JWT_SECRET: ${FINSCOPE_JWT_SECRET}
+  FINSCOPE_MASTER_ENCRYPTION_KEY: ${FINSCOPE_MASTER_ENCRYPTION_KEY}
+  FINSCOPE_JWT_ACCESS_TTL_MINUTES: ${FINSCOPE_JWT_ACCESS_TTL_MINUTES:-15}
+  FINSCOPE_REFRESH_TOKEN_TTL_DAYS: ${FINSCOPE_REFRESH_TOKEN_TTL_DAYS:-14}
+  FINSCOPE_MAX_CONCURRENT_JOBS_PER_USER: ${FINSCOPE_MAX_CONCURRENT_JOBS_PER_USER:-2}
+  FINSCOPE_AUTO_WARMUP: "false"
+  FINSCOPE_LLM_ENABLED: "false"
+  TUSHARE_TOKEN: ${TUSHARE_TOKEN:-}
+
+services:
+  nginx:
+    build:
+      context: .
+      target: web-nginx
+    ports:
+      - "${FINSCOPE_HTTP_PORT:-80}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      target: app
+    command:
+      - "sh"
+      - "-c"
+      - "alembic upgrade head && python -m uvicorn finscope.api.main:create_app --factory --host 0.0.0.0 --port 8000 --workers 2"
+    environment:
+      <<: *backend-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/operations/health', timeout=3).read()"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    restart: unless-stopped
+
+  worker-llm:
+    build:
+      context: .
+      target: app
+    command:
+      - "python"
+      - "-m"
+      - "celery"
+      - "-A"
+      - "finscope.workers.celery_app"
+      - "worker"
+      - "-Q"
+      - "llm.research"
+      - "--concurrency=4"
+      - "--loglevel=info"
+    environment:
+      <<: *backend-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker-market:
+    build:
+      context: .
+      target: app
+    command:
+      - "python"
+      - "-m"
+      - "celery"
+      - "-A"
+      - "finscope.workers.celery_app"
+      - "worker"
+      - "-Q"
+      - "market.enrich,market.scheduled"
+      - "--concurrency=2"
+      - "--loglevel=info"
+    environment:
+      <<: *backend-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  beat:
+    build:
+      context: .
+      target: app
+    command:
+      - "python"
+      - "-m"
+      - "celery"
+      - "-A"
+      - "finscope.workers.celery_app"
+      - "beat"
+      - "--loglevel=info"
+      - "--schedule=/tmp/celerybeat-schedule"
+    environment:
+      <<: *backend-env
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: finscope
+      POSTGRES_DB: finscope
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U finscope -d finscope"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--maxmemory"
+      - "256mb"
+      - "--maxmemory-policy"
+      - "allkeys-lru"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  pg-data:
+  redis-data:

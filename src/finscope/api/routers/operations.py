@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from finscope.api.deps import get_repository, get_settings
+from finscope.api.deps import get_current_user, get_repository, get_settings, require_admin
 from finscope.api.schemas.common import ApiEnvelope
 from finscope.api.schemas.operations import (
     AgentStrategiesDTO,
@@ -25,18 +25,19 @@ from finscope.api.schemas.operations import (
     TushareConnectionTestRequest,
     WarmupStatusDTO,
 )
+from finscope.config import Settings
 from finscope.services.agent_strategies import AgentStrategyService
-from finscope.services.strategy_shadow_diff import ScoringStrategyService
+from finscope.services.auth import AuthError, CurrentUser
 from finscope.services.read_models import latest_scan
 from finscope.services.runtime_settings import (
     build_runtime_config_projection,
-    merge_settings_with_overrides,
+    encrypt_user_api_key,
     resolve_effective_settings,
     test_llm_connection,
     test_tushare_connection,
 )
-from finscope.config import Settings
-from finscope.storage import SQLiteRepository
+from finscope.services.strategy_shadow_diff import ScoringStrategyService
+from finscope.storage import DEFAULT_LOCAL_USER_ID, SQLiteRepository
 
 
 router = APIRouter(prefix="/operations", tags=["operations"])
@@ -88,7 +89,10 @@ def get_health(
 
 
 @router.get("/scans/latest", response_model=ApiEnvelope[LatestScanDTO])
-def get_latest_scan(repository: SQLiteRepository = Depends(get_repository)) -> ApiEnvelope[LatestScanDTO]:
+def get_latest_scan(
+    _: CurrentUser = Depends(get_current_user),
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[LatestScanDTO]:
     """Return the persisted ledger row only; this endpoint never runs a scan."""
 
     return ApiEnvelope[LatestScanDTO](data={"latest_scheduled_scan": latest_scan(repository)})
@@ -96,6 +100,7 @@ def get_latest_scan(repository: SQLiteRepository = Depends(get_repository)) -> A
 
 @router.get("/csi300-refresh/latest", response_model=ApiEnvelope[LatestCsi300RefreshDTO])
 def get_latest_csi300_refresh(
+    _: CurrentUser = Depends(get_current_user),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[LatestCsi300RefreshDTO]:
     """Return only the retained CSI 300 refresh ledger; no action/provider/LLM."""
@@ -124,6 +129,7 @@ def get_latest_csi300_refresh(
 @router.get("/warmup-status", response_model=ApiEnvelope[WarmupStatusDTO])
 def get_warmup_status(
     request: Request,
+    _: CurrentUser = Depends(get_current_user),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[WarmupStatusDTO]:
     """Read-only status of startup/background full-market warmup; never triggers work."""
@@ -167,19 +173,24 @@ def get_warmup_status(
 @router.get("/runtime-config", response_model=ApiEnvelope[RuntimeConfigDTO])
 def get_runtime_config(
     request: Request,
+    user: CurrentUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[RuntimeConfigDTO]:
     """Return masked LLM & Tushare settings; strictly read-only, never leaks secrets."""
 
     base_settings = getattr(request.app.state, "base_env_settings", settings)
-    effective, overrides, updated_at = resolve_effective_settings(base_settings, repository)
+    effective, overrides, updated_at = resolve_effective_settings(
+        base_settings, repository, user_id=user.user_id,
+    )
     return ApiEnvelope[RuntimeConfigDTO](
         data=build_runtime_config_projection(
             base=base_settings,
             effective=effective,
             overrides=overrides,
             updated_at=updated_at,
+            include_tushare=user.is_admin,
+            user_is_multi_tenant=(user.user_id != DEFAULT_LOCAL_USER_ID),
         )
     )
 
@@ -188,55 +199,83 @@ def get_runtime_config(
 def update_runtime_config(
     payload: RuntimeConfigUpdateRequest,
     request: Request,
+    user: CurrentUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[RuntimeConfigDTO]:
-    """Persist LLM & Tushare overrides to local SQLite and hot-reload app settings."""
+    """Persist per-user BYOK LLM overrides (encrypted) and admin-only Tushare token."""
 
-    updates: dict[str, str | None] = {}
-    if payload.llm_enabled is not None:
-        updates["llm_enabled"] = "true" if payload.llm_enabled else "false"
-    if payload.llm_base_url is not None:
-        updates["llm_base_url"] = payload.llm_base_url
-    if payload.llm_model is not None:
-        updates["llm_model"] = payload.llm_model
-    if payload.llm_timeout_seconds is not None:
-        updates["llm_timeout_seconds"] = str(payload.llm_timeout_seconds)
-    # Token limits are auto-matched to (model, thinking_mode, debate_rounds); clear any legacy cap.
-    updates["llm_max_tokens"] = None
-    if payload.llm_thinking_mode is not None:
-        updates["llm_thinking_mode"] = payload.llm_thinking_mode
-    if payload.llm_debate_rounds is not None:
-        updates["llm_debate_rounds"] = str(payload.llm_debate_rounds)
-
-    if payload.clear_llm_api_key:
-        updates["llm_api_key"] = ""
-    elif payload.llm_api_key is not None and payload.llm_api_key.strip():
-        updates["llm_api_key"] = payload.llm_api_key.strip()
-
-    if payload.clear_tushare_token:
-        updates["tushare_token"] = ""
-    elif payload.tushare_token is not None and payload.tushare_token.strip():
-        updates["tushare_token"] = payload.tushare_token.strip()
-
-    if updates:
-        overrides, updated_at = repository.set_runtime_settings(updates)
-    else:
-        overrides, updated_at = repository.get_runtime_settings()
+    touches_tushare = bool(
+        payload.clear_tushare_token
+        or (payload.tushare_token is not None and payload.tushare_token.strip())
+    )
+    if touches_tushare and not user.is_admin:
+        raise AuthError("admin_required", "仅管理员可修改全局 Tushare Token。", status_code=403)
 
     base_settings = getattr(request.app.state, "base_env_settings", settings)
-    effective = merge_settings_with_overrides(base_settings, overrides)
-    request.app.state.settings = effective
-    coordinator = getattr(request.app.state, "warmup_coordinator", None)
-    if coordinator is not None and hasattr(coordinator, "_settings"):
-        coordinator._settings = effective
+    user_updates: dict[str, str | None] = {}
+    if payload.llm_enabled is not None:
+        user_updates["llm_enabled"] = "true" if payload.llm_enabled else "false"
+    if payload.llm_base_url is not None:
+        user_updates["llm_base_url"] = payload.llm_base_url
+    if payload.llm_model is not None:
+        user_updates["llm_model"] = payload.llm_model
+    if payload.llm_timeout_seconds is not None:
+        user_updates["llm_timeout_seconds"] = str(payload.llm_timeout_seconds)
+    # Token limits are auto-matched to (model, thinking_mode, debate_rounds); clear any legacy cap.
+    user_updates["llm_max_tokens"] = None
+    if payload.llm_thinking_mode is not None:
+        user_updates["llm_thinking_mode"] = payload.llm_thinking_mode
+    if payload.llm_debate_rounds is not None:
+        user_updates["llm_debate_rounds"] = str(payload.llm_debate_rounds)
 
+    if payload.clear_llm_api_key:
+        user_updates["llm_api_key"] = ""
+    elif payload.llm_api_key is not None and payload.llm_api_key.strip():
+        user_updates["llm_api_key"] = encrypt_user_api_key(
+            payload.llm_api_key.strip(),
+            settings=base_settings,
+            user_id=user.user_id,
+        )
+
+    global_updates: dict[str, str | None] = {}
+    if payload.clear_tushare_token:
+        global_updates["tushare_token"] = ""
+    elif payload.tushare_token is not None and payload.tushare_token.strip():
+        global_updates["tushare_token"] = payload.tushare_token.strip()
+
+    is_multi_tenant_user = user.user_id != DEFAULT_LOCAL_USER_ID
+    if is_multi_tenant_user:
+        if user_updates:
+            repository.set_user_settings(user.user_id, user_updates)
+        if global_updates:
+            repository.set_runtime_settings(global_updates)
+            global_effective, _, _ = resolve_effective_settings(base_settings, repository)
+            request.app.state.settings = global_effective
+            coordinator = getattr(request.app.state, "warmup_coordinator", None)
+            if coordinator is not None and hasattr(coordinator, "_settings"):
+                coordinator._settings = global_effective
+    else:
+        combined = {**user_updates, **global_updates}
+        if combined:
+            repository.set_runtime_settings(combined)
+        global_effective, _, _ = resolve_effective_settings(base_settings, repository)
+        request.app.state.settings = global_effective
+        coordinator = getattr(request.app.state, "warmup_coordinator", None)
+        if coordinator is not None and hasattr(coordinator, "_settings"):
+            coordinator._settings = global_effective
+
+    effective, overrides, updated_at = resolve_effective_settings(
+        base_settings, repository, user_id=user.user_id,
+    )
     return ApiEnvelope[RuntimeConfigDTO](
         data=build_runtime_config_projection(
             base=base_settings,
             effective=effective,
             overrides=overrides,
             updated_at=updated_at,
+            include_tushare=user.is_admin,
+            user_is_multi_tenant=is_multi_tenant_user,
         )
     )
 
@@ -245,13 +284,16 @@ def update_runtime_config(
 def probe_llm_connection(
     request: Request,
     payload: LLMConnectionTestRequest | None = None,
+    user: CurrentUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[ConnectionTestResultDTO]:
     """Explicit user-triggered LLM connectivity probe; supports draft values before saving."""
 
     base_settings = getattr(request.app.state, "base_env_settings", settings)
-    effective, _, _ = resolve_effective_settings(base_settings, repository)
+    effective, _, _ = resolve_effective_settings(
+        base_settings, repository, user_id=user.user_id,
+    )
     draft = payload or LLMConnectionTestRequest()
     api_key = (
         draft.llm_api_key.strip()
@@ -276,10 +318,11 @@ def probe_llm_connection(
 def probe_tushare_connection(
     request: Request,
     payload: TushareConnectionTestRequest | None = None,
+    _: CurrentUser = Depends(require_admin),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[ConnectionTestResultDTO]:
-    """Explicit user-triggered Tushare token probe; supports draft token before saving."""
+    """Explicit admin-triggered Tushare token probe; supports draft token before saving."""
 
     base_settings = getattr(request.app.state, "base_env_settings", settings)
     effective, _, _ = resolve_effective_settings(base_settings, repository)
@@ -298,14 +341,17 @@ def probe_tushare_connection(
 @router.get("/agent-strategies", response_model=ApiEnvelope[AgentStrategiesDTO])
 def get_agent_strategies(
     request: Request,
+    user: CurrentUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[AgentStrategiesDTO]:
-    """Read-only projection of built-in and local Agent preset strategy packs."""
+    """Read-only projection of built-in and user Agent preset strategy packs."""
 
     base_settings = getattr(request.app.state, "base_env_settings", settings)
-    effective, _, _ = resolve_effective_settings(base_settings, repository)
-    service = AgentStrategyService(repository)
+    effective, _, _ = resolve_effective_settings(
+        base_settings, repository, user_id=user.user_id,
+    )
+    service = AgentStrategyService(repository, user_id=user.user_id)
     return ApiEnvelope[AgentStrategiesDTO](
         data=service.build_projection(fallback_pack_id=effective.agent_strategy_pack_id)
     )
@@ -315,12 +361,13 @@ def get_agent_strategies(
 def activate_agent_strategy(
     payload: AgentStrategyActivateRequest,
     request: Request,
+    user: CurrentUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[AgentStrategiesDTO]:
     """Switch active Agent strategy pack and/or persist per-role notes and model overrides."""
 
-    service = AgentStrategyService(repository)
+    service = AgentStrategyService(repository, user_id=user.user_id)
     try:
         data = service.save_active_selection(
             pack_id=payload.pack_id,
@@ -332,9 +379,10 @@ def activate_agent_strategy(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    base_settings = getattr(request.app.state, "base_env_settings", settings)
-    effective, _, _ = resolve_effective_settings(base_settings, repository)
-    request.app.state.settings = effective
+    if user.user_id == DEFAULT_LOCAL_USER_ID:
+        base_settings = getattr(request.app.state, "base_env_settings", settings)
+        effective, _, _ = resolve_effective_settings(base_settings, repository)
+        request.app.state.settings = effective
     return ApiEnvelope[AgentStrategiesDTO](data=data)
 
 
@@ -342,41 +390,46 @@ def activate_agent_strategy(
 def import_agent_strategy(
     payload: AgentStrategyImportRequest,
     request: Request,
+    user: CurrentUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[AgentStrategiesDTO]:
     """Validate and persist a portable credential-free JSON Agent strategy pack."""
 
-    service = AgentStrategyService(repository)
+    service = AgentStrategyService(repository, user_id=user.user_id)
     try:
         data = service.import_pack(payload.pack, activate=payload.activate)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    base_settings = getattr(request.app.state, "base_env_settings", settings)
-    effective, _, _ = resolve_effective_settings(base_settings, repository)
-    request.app.state.settings = effective
+    if user.user_id == DEFAULT_LOCAL_USER_ID:
+        base_settings = getattr(request.app.state, "base_env_settings", settings)
+        effective, _, _ = resolve_effective_settings(base_settings, repository)
+        request.app.state.settings = effective
     return ApiEnvelope[AgentStrategiesDTO](data=data)
 
 
 @router.post("/agent-strategies/reset", response_model=ApiEnvelope[AgentStrategiesDTO])
 def reset_agent_strategy(
     request: Request,
+    user: CurrentUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[AgentStrategiesDTO]:
-    """Restore repository default Agent strategy pack and clear local overrides."""
+    """Restore repository default Agent strategy pack and clear user overrides."""
 
-    service = AgentStrategyService(repository)
+    service = AgentStrategyService(repository, user_id=user.user_id)
     data = service.reset_to_default()
-    base_settings = getattr(request.app.state, "base_env_settings", settings)
-    effective, _, _ = resolve_effective_settings(base_settings, repository)
-    request.app.state.settings = effective
+    if user.user_id == DEFAULT_LOCAL_USER_ID:
+        base_settings = getattr(request.app.state, "base_env_settings", settings)
+        effective, _, _ = resolve_effective_settings(base_settings, repository)
+        request.app.state.settings = effective
     return ApiEnvelope[AgentStrategiesDTO](data=data)
 
 
 @router.get("/scoring-strategies", response_model=ApiEnvelope[ScoringStrategiesDTO])
 def get_scoring_strategies(
     request: Request,
+    _: CurrentUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[ScoringStrategiesDTO]:
@@ -393,9 +446,10 @@ def get_scoring_strategies(
 @router.post("/scoring-strategies/preview-diff", response_model=ApiEnvelope[ShadowDiffResultDTO])
 def preview_scoring_strategy_diff(
     payload: ScoringShadowDiffRequest,
+    _: CurrentUser = Depends(get_current_user),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[ShadowDiffResultDTO]:
-    """Read-only full-market shadow comparison on local SQLite cache; never mutates scores."""
+    """Read-only full-market shadow comparison on cache; never mutates scores."""
 
     service = ScoringStrategyService(repository)
     try:
@@ -413,10 +467,11 @@ def preview_scoring_strategy_diff(
 def activate_scoring_strategy(
     payload: ScoringStrategyActivateRequest,
     request: Request,
+    _: CurrentUser = Depends(require_admin),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[ScoringStrategiesDTO]:
-    """Activate one scoring strategy and locally recompute cached screener snapshots."""
+    """Admin-only: activate one global scoring strategy and recompute cached snapshots."""
 
     service = ScoringStrategyService(repository)
     try:
@@ -433,10 +488,11 @@ def activate_scoring_strategy(
 def import_scoring_strategy(
     payload: ScoringStrategyImportRequest,
     request: Request,
+    _: CurrentUser = Depends(require_admin),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[ScoringStrategiesDTO]:
-    """Validate and persist a custom JSON scoring strategy specification."""
+    """Admin-only: validate and persist a custom JSON scoring strategy specification."""
 
     service = ScoringStrategyService(repository)
     try:

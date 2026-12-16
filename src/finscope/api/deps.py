@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from typing import cast
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 
 from finscope.config import Settings
-from finscope.storage import SQLiteRepository
+from finscope.infra.redis_client import RedisService
+from finscope.services.auth import (
+    AuthError,
+    CurrentUser,
+    LOCAL_OWNER_USER,
+    decode_access_token,
+)
+from finscope.storage import SQLiteRepository, create_repository
 
 
 def get_settings(request: Request) -> Settings:
@@ -16,13 +23,24 @@ def get_settings(request: Request) -> Settings:
     return cast(Settings, request.app.state.settings)
 
 
+def get_redis(request: Request) -> RedisService:
+    """Return the RedisService bound to this app (or an in-process fallback)."""
+
+    service = getattr(request.app.state, "redis_service", None)
+    if service is None:
+        settings = get_settings(request)
+        service = RedisService(settings.redis_url)
+        request.app.state.redis_service = service
+    return cast(RedisService, service)
+
+
 def get_repository(request: Request) -> SQLiteRepository:
     """Return an injected repository or a cache-only default repository.
 
     Application import and factory creation intentionally avoid opening SQLite.
-    GET and HEAD requests may only open an existing cache in SQLite read-only
-    mode, so browser navigation cannot bootstrap a database or apply schema
-    changes. Explicit non-GET workflows retain the writable bootstrap path.
+    GET and HEAD requests may only open an existing cache in read-only mode,
+    so browser navigation cannot bootstrap a database or apply schema changes.
+    Explicit non-GET workflows retain the writable bootstrap path.
     This dependency never constructs a provider, scheduler, or LLM client.
     """
 
@@ -30,7 +48,19 @@ def get_repository(request: Request) -> SQLiteRepository:
     if repository is not None:
         return cast(SQLiteRepository, repository)
 
-    database_path = get_settings(request).database_path
+    settings = get_settings(request)
+    if settings.uses_postgres:
+        if request.method in {"GET", "HEAD"}:
+            repository = getattr(request.app.state, "read_repository", None)
+            if repository is None:
+                repository = create_repository(settings, read_only=True)
+                request.app.state.read_repository = repository
+            return cast(SQLiteRepository, repository)
+        repository = create_repository(settings, read_only=False)
+        request.app.state.repository = repository
+        return cast(SQLiteRepository, repository)
+
+    database_path = settings.database_path
     if request.method in {"GET", "HEAD"}:
         repository = getattr(request.app.state, "read_repository", None)
         if repository is None:
@@ -43,3 +73,32 @@ def get_repository(request: Request) -> SQLiteRepository:
     repository = SQLiteRepository(database_path)
     request.app.state.repository = repository
     return cast(SQLiteRepository, repository)
+
+
+def get_current_user(request: Request) -> CurrentUser:
+    """Resolve the current authenticated principal.
+
+    In local single-user mode (``auth_required=False``), returns the built-in
+    ``LOCAL_OWNER_USER`` admin principal without requiring any headers so local
+    development and desktop usage remain frictionless.
+    """
+
+    settings = get_settings(request)
+    if not settings.auth_required:
+        return LOCAL_OWNER_USER
+
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if not auth_header.lower().startswith("bearer "):
+        raise AuthError("auth_required", "请先登录后再访问。", status_code=401)
+    token = auth_header[7:].strip()
+    if not token:
+        raise AuthError("auth_required", "请先登录后再访问。", status_code=401)
+    return decode_access_token(token, settings=settings)
+
+
+def require_admin(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+    """Require an administrator principal for system-wide operations."""
+
+    if not user.is_admin:
+        raise AuthError("admin_required", "该操作仅限管理员执行。", status_code=403)
+    return user

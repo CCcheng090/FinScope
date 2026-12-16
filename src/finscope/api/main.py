@@ -14,15 +14,18 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from finscope.api.routers.operations import router as operations_router
 from finscope.api.routers.actions import router as actions_router
+from finscope.api.routers.auth import router as auth_router
 from finscope.api.routers.notifications import router as notifications_router
+from finscope.api.routers.operations import router as operations_router
 from finscope.api.routers.overview import router as overview_router
 from finscope.api.routers.research import router as research_router
 from finscope.api.routers.stocks import router as stocks_router
 from finscope.api.schemas.common import ApiEnvelope, ApiError
 from finscope.config import Settings
-from finscope.storage import SQLiteRepository
+from finscope.infra.redis_client import RedisService
+from finscope.services.auth import AuthError
+from finscope.storage import SQLiteRepository, create_repository
 
 
 API_PREFIX = "/api/v1"
@@ -57,15 +60,19 @@ class _NoStoreASGIMiddleware:
 class _CorsProtectedFastAPI(FastAPI):
     """Place CORS outside ServerErrorMiddleware for safe 500 responses too."""
 
+    def __init__(self, *args, allowed_origins: tuple[str, ...] = VITE_LOCAL_ORIGINS, **kwargs) -> None:
+        self._allowed_origins = list(allowed_origins)
+        super().__init__(*args, **kwargs)
+
     def build_middleware_stack(self) -> ASGIApp:
         inner_stack = super().build_middleware_stack()
         return _NoStoreASGIMiddleware(
             CORSMiddleware(
                 inner_stack,
-                allow_origins=list(VITE_LOCAL_ORIGINS),
-                allow_credentials=False,
-                allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-                allow_headers=["Content-Type"],
+                allow_origins=self._allowed_origins,
+                allow_credentials=True,
+                allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+                allow_headers=["Content-Type", "Authorization"],
             )
         )
 
@@ -129,22 +136,28 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI):
-        if repository is None and resolved_settings.database_path.is_file():
+        if repository is None and (
+            resolved_settings.uses_postgres or resolved_settings.database_path.is_file()
+        ):
             try:
                 from finscope.services.runtime_settings import resolve_effective_settings
 
-                boot_repo = SQLiteRepository(resolved_settings.database_path, read_only=True)
+                boot_repo = create_repository(resolved_settings, read_only=True)
                 effective, _, _ = resolve_effective_settings(resolved_settings, boot_repo)
                 fastapi_app.state.settings = effective
             except Exception:
                 pass
-        if resolved_settings.auto_warmup and repository is None:
+        if (
+            resolved_settings.auto_warmup
+            and repository is None
+            and resolved_settings.task_backend != "celery"
+        ):
             from finscope.services.fast_market_sync import WarmupCoordinator
 
             def _writable_repo() -> SQLiteRepository:
                 existing = getattr(fastapi_app.state, "repository", None)
                 if existing is None:
-                    existing = SQLiteRepository(resolved_settings.database_path)
+                    existing = create_repository(resolved_settings, read_only=False)
                     fastapi_app.state.repository = existing
                 return existing
 
@@ -160,10 +173,12 @@ def create_app(
         title="FinScope API",
         version=resolved_settings.app_version,
         lifespan=lifespan,
+        allowed_origins=resolved_settings.allowed_origins or VITE_LOCAL_ORIGINS,
     )
     app.state.base_env_settings = resolved_settings
     app.state.settings = resolved_settings
     app.state.repository = repository
+    app.state.redis_service = RedisService(resolved_settings.redis_url)
 
     @app.middleware("http")
     async def prevent_http_caching(
@@ -173,6 +188,10 @@ def create_app(
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    @app.exception_handler(AuthError)
+    async def auth_error(_: Request, exc: AuthError) -> JSONResponse:
+        return _error_response(exc.status_code, code=exc.code, message=exc.message)
 
     @app.exception_handler(RequestValidationError)
     async def request_validation_error(_: Request, __: RequestValidationError) -> JSONResponse:
@@ -190,6 +209,7 @@ def create_app(
     async def unexpected_error(_: Request, __: Exception) -> JSONResponse:
         return _error_response(500, code="internal_error", message="服务暂时不可用")
 
+    app.include_router(auth_router, prefix=API_PREFIX)
     app.include_router(operations_router, prefix=API_PREFIX)
     app.include_router(actions_router, prefix=API_PREFIX)
     app.include_router(overview_router, prefix=API_PREFIX)

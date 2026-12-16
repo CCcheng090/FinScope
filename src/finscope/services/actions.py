@@ -13,7 +13,13 @@ from typing import Any, Callable
 from math import isfinite
 
 from finscope.config import Settings
-from finscope.storage import MarketRankingItem, SQLiteRepository
+from finscope.storage import DEFAULT_LOCAL_USER_ID, MarketRankingItem, SQLiteRepository
+
+
+def _call_scoped(fn, *args, user_id: str = DEFAULT_LOCAL_USER_ID, **kwargs):
+    if user_id != DEFAULT_LOCAL_USER_ID:
+        return fn(*args, user_id=user_id, **kwargs)
+    return fn(*args, **kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +55,7 @@ class ActionService:
         repository: SQLiteRepository,
         settings: Settings,
         *,
+        user_id: str = DEFAULT_LOCAL_USER_ID,
         workflow_factory: WorkflowFactory | None = None,
         market_spot_fetcher: MarketSpotFetcher | None = None,
         market_spot_fetchers: MarketSpotFetchers | None = None,
@@ -57,6 +64,7 @@ class ActionService:
     ) -> None:
         self.repository = repository
         self.settings = settings
+        self.user_id = user_id or DEFAULT_LOCAL_USER_ID
         self._workflow_factory = workflow_factory
         self._market_spot_fetcher = market_spot_fetcher
         self._market_spot_fetchers = market_spot_fetchers
@@ -129,7 +137,9 @@ class ActionService:
         from finscope.watchlist import WatchlistEntry
 
         try:
-            return self.repository.get_watchlist_entry(ts_code)
+            return _call_scoped(
+                self.repository.get_watchlist_entry, ts_code, user_id=self.user_id,
+            )
         except KeyError:
             pass
         getter = getattr(self.repository, "get_security", None)
@@ -508,15 +518,22 @@ class ActionService:
             brief = workflow.invoke(context.event, context.sources, boundary=context.boundary())
             from finscope.services.agent_strategies import AgentStrategyService
 
-            effective_strategy = AgentStrategyService(self.repository).resolve_effective(
+            effective_strategy = AgentStrategyService(
+                self.repository, user_id=self.user_id,
+            ).resolve_effective(
                 fallback_pack_id=self.settings.agent_strategy_pack_id,
             )
             prompt_version = f"debate-v3-r{self.settings.llm_debate_rounds}@{effective_strategy.version_tag}"
-            run_id = self.repository.save_scorecard_research_run(
-                brief, context=context, model_name=self.settings.llm_model,
+            run_id = _call_scoped(
+                self.repository.save_scorecard_research_run,
+                brief,
+                context=context,
+                model_name=self.settings.llm_model,
                 prompt_version=prompt_version,
+                user_id=self.user_id,
             )
-            notification = self.repository.add_notification(
+            notification = _call_scoped(
+                self.repository.add_notification,
                 ts_code=entry.ts_code,
                 category="research",
                 title="深度研究简报已成功生成",
@@ -525,6 +542,7 @@ class ActionService:
                     "可在研究简报中查看。"
                 ),
                 dedupe_key=f"research-complete:{run_id}",
+                user_id=self.user_id,
             )
         except Exception as exc:
             return ActionOutcome("research", "failed", self._research_error_code(exc))
@@ -921,7 +939,9 @@ class ActionService:
             recommended_timeout_seconds,
         )
 
-        effective_strategy = AgentStrategyService(self.repository).resolve_effective(
+        effective_strategy = AgentStrategyService(
+            self.repository, user_id=self.user_id,
+        ).resolve_effective(
             fallback_pack_id=self.settings.agent_strategy_pack_id,
         )
         all_models = {self.settings.llm_model, *effective_strategy.role_model_overrides.values()}

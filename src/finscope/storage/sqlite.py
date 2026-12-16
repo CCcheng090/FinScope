@@ -33,7 +33,10 @@ from finscope.research.facts import (
     VerifiedRiskPenalty,
 )
 from finscope.signals.config import SignalRuleConfig
+from finscope.storage.db_adapter import DatabaseAdapter, SQLiteAdapter
 from finscope.watchlist.models import WatchlistEntry
+
+DEFAULT_LOCAL_USER_ID = "local-owner"
 
 
 class Csi300CacheRefreshLeaseActiveError(ValueError):
@@ -69,6 +72,7 @@ class Notification:
     # list_notifications are existing records, so they retain the backwards-
     # compatible default of True.
     created: bool = True
+    user_id: str = DEFAULT_LOCAL_USER_ID
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,59 +343,82 @@ class ResearchJob:
     started_at: datetime | None
     completed_at: datetime | None
     updated_at: datetime
+    user_id: str = DEFAULT_LOCAL_USER_ID
+
+
+@dataclass(frozen=True, slots=True)
+class UserRecord:
+    """Persisted multi-tenant user account."""
+
+    user_id: str
+    email: str
+    display_name: str
+    password_hash: str
+    role: Literal["user", "admin"]
+    is_active: bool
+    invited_by_code: str | None
+    created_at: datetime
+    last_login_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class InviteCodeRecord:
+    """Admin-issued invitation code gating beta user registration."""
+
+    code: str
+    created_by_user_id: str
+    max_uses: int
+    used_count: int
+    note: str
+    expires_at: datetime | None
+    revoked_at: datetime | None
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class UserSessionRecord:
+    """Durable refresh-token session row supporting rotation and revocation."""
+
+    session_id: str
+    user_id: str
+    refresh_token_hash: str
+    user_agent: str
+    ip_address: str
+    expires_at: datetime
+    revoked_at: datetime | None
+    created_at: datetime
 
 
 class SQLiteRepository:
-    """Store validated market records locally with idempotent writes.
+    """Store validated market records and multi-tenant user state with idempotent writes.
 
-    The repository deliberately stores only a short error *code* for failed syncs.
-    Raw provider exceptions can contain request details and must never enter the cache.
+    Supports both local SQLite (default) and production PostgreSQL 16 when an
+    external ``DatabaseAdapter`` is injected.
     """
 
-    def __init__(self, database_path: str | Path, *, read_only: bool = False) -> None:
+    def __init__(
+        self,
+        database_path: str | Path,
+        *,
+        read_only: bool = False,
+        db_adapter: DatabaseAdapter | None = None,
+    ) -> None:
         self.database_path = Path(database_path)
         self.read_only = read_only
-        self._memory_connection: sqlite3.Connection | None = None
-        if self.read_only and str(database_path) == ":memory:":
-            raise ValueError("an in-memory SQLite repository cannot be read-only")
-        if str(database_path) == ":memory:":
-            self._memory_connection = sqlite3.connect(":memory:")
-            self._memory_connection.row_factory = sqlite3.Row
-            self._memory_connection.execute("PRAGMA foreign_keys = ON")
-        if self.database_path != Path(":memory:") and not self.read_only:
-            self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.read_only:
+        self._adapter: DatabaseAdapter = db_adapter or SQLiteAdapter(
+            database_path, read_only=read_only,
+        )
+        self._dialect = getattr(self._adapter, "dialect", "sqlite")
+        if self._dialect == "sqlite" and not self.read_only:
             self._initialize()
-
-    def _connect(self) -> sqlite3.Connection:
-        if self._memory_connection is not None:
-            return self._memory_connection
-        if self.read_only:
-            connection = sqlite3.connect(
-                f"{self.database_path.resolve().as_uri()}?mode=ro", uri=True, timeout=30,
-            )
-        else:
-            connection = sqlite3.connect(self.database_path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        # The two CSI 300 workers have independent connections.  A long busy
-        # timeout lets SQLite serialize their writes instead of turning normal
-        # short-lived lock contention into a failed refresh item.
-        connection.execute("PRAGMA busy_timeout = 30000")
-        if not self.read_only:
-            connection.execute("PRAGMA synchronous = NORMAL")
-        return connection
 
     @contextmanager
     def _connection(self):
-        if self._memory_connection is not None:
-            yield self._memory_connection
-            return
-        connection = self._connect()
-        try:
+        with self._adapter.connection() as connection:
             yield connection
-        finally:
-            connection.close()
+
+    def close(self) -> None:
+        self._adapter.close()
 
     def _initialize(self) -> None:
         with self._connection() as connection:
@@ -849,6 +876,64 @@ class SQLiteRepository:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id TEXT PRIMARY KEY,
+                    email TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
+                    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+                    invited_by_code TEXT,
+                    created_at TEXT NOT NULL,
+                    last_login_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS invite_codes (
+                    code TEXT PRIMARY KEY,
+                    created_by_user_id TEXT NOT NULL,
+                    max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1),
+                    used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0 AND used_count <= max_uses),
+                    note TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT,
+                    revoked_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    refresh_token_hash TEXT NOT NULL UNIQUE,
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    ip_address TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT NOT NULL,
+                    revoked_at TEXT,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS user_watchlists (
+                    user_id TEXT NOT NULL,
+                    ts_code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                    added_at TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (user_id, ts_code)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_settings (
+                    user_id TEXT NOT NULL,
+                    setting_key TEXT NOT NULL,
+                    setting_value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, setting_key)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_user_watchlists_user_enabled
+                    ON user_watchlists(user_id, enabled, ts_code);
+                CREATE INDEX IF NOT EXISTS idx_user_sessions_user
+                    ON user_sessions(user_id, expires_at DESC);
+
                 CREATE INDEX IF NOT EXISTS idx_screener_score
                     ON stock_screener_snapshot(score DESC, ts_code ASC);
                 CREATE INDEX IF NOT EXISTS idx_screener_hot
@@ -885,12 +970,28 @@ class SQLiteRepository:
             }
             if "input_snapshot_json" not in research_run_columns:
                 connection.execute("ALTER TABLE research_runs ADD COLUMN input_snapshot_json TEXT")
+            if "user_id" not in research_run_columns:
+                connection.execute(
+                    f"ALTER TABLE research_runs ADD COLUMN user_id TEXT NOT NULL DEFAULT '{DEFAULT_LOCAL_USER_ID}'"
+                )
             notification_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(notifications)").fetchall()
             }
             if "dedupe_key" not in notification_columns:
                 connection.execute("ALTER TABLE notifications ADD COLUMN dedupe_key TEXT")
+            if "user_id" not in notification_columns:
+                connection.execute(
+                    f"ALTER TABLE notifications ADD COLUMN user_id TEXT NOT NULL DEFAULT '{DEFAULT_LOCAL_USER_ID}'"
+                )
+            research_job_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(research_jobs)").fetchall()
+            }
+            if "user_id" not in research_job_columns:
+                connection.execute(
+                    f"ALTER TABLE research_jobs ADD COLUMN user_id TEXT NOT NULL DEFAULT '{DEFAULT_LOCAL_USER_ID}'"
+                )
             market_ranking_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(market_ranking_items)").fetchall()
@@ -925,9 +1026,29 @@ class SQLiteRepository:
                     connection.execute(
                         f"ALTER TABLE stock_screener_snapshot ADD COLUMN {col_name} {col_ddl}"
                     )
+            connection.execute("DROP INDEX IF EXISTS idx_notifications_dedupe_key")
             connection.execute(
-                """CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe_key
-                ON notifications(dedupe_key) WHERE dedupe_key IS NOT NULL"""
+                """CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_user_dedupe
+                ON notifications(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL"""
+            )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS idx_research_runs_user_ts_created
+                ON research_runs(user_id, ts_code, created_at DESC)"""
+            )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS idx_research_jobs_user_created
+                ON research_jobs(user_id, created_at DESC)"""
+            )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS idx_notifications_user_unread
+                ON notifications(user_id, read_at, created_at DESC)"""
+            )
+            # Backfill legacy single-user watchlist rows into user_watchlists idempotently.
+            connection.execute(
+                """INSERT INTO user_watchlists (user_id, ts_code, name, enabled, added_at, notes)
+                SELECT ?, ts_code, name, enabled, added_at, notes FROM watchlist WHERE 1 = 1
+                ON CONFLICT(user_id, ts_code) DO NOTHING""",
+                (DEFAULT_LOCAL_USER_ID,),
             )
             connection.commit()
 
@@ -936,7 +1057,9 @@ class SQLiteRepository:
         return value.isoformat()
 
     @staticmethod
-    def _parse_timestamp(value: str) -> datetime:
+    def _parse_timestamp(value: str | datetime) -> datetime:
+        if isinstance(value, datetime):
+            return value
         return datetime.fromisoformat(value)
 
     def upsert_securities(self, securities: Iterable[Security]) -> int:
@@ -1802,25 +1925,23 @@ class SQLiteRepository:
     # Watchlist rows intentionally do not reference ``securities``.  A user
     # can add a valid exchange code before the next market-data sync provides
     # its display name to the cache.
-    def upsert_watchlist_entry(self, entry: WatchlistEntry) -> WatchlistEntry:
-        """Create or update one user-managed watchlist entry.
-
-        ``added_at`` represents the original addition time.  Subsequent saves
-        update user-editable fields while preserving that timestamp, which
-        keeps the operation idempotent and makes UI retries safe.
-        """
+    def upsert_watchlist_entry(
+        self, entry: WatchlistEntry, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+    ) -> WatchlistEntry:
+        """Create or update one user-managed watchlist entry scoped to ``user_id``."""
 
         with self._connection() as connection:
             connection.execute(
                 """
-                INSERT INTO watchlist (ts_code, name, enabled, added_at, notes)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(ts_code) DO UPDATE SET
+                INSERT INTO user_watchlists (user_id, ts_code, name, enabled, added_at, notes)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, ts_code) DO UPDATE SET
                     name = excluded.name,
                     enabled = excluded.enabled,
                     notes = excluded.notes
                 """,
                 (
+                    user_id,
                     entry.ts_code,
                     entry.name,
                     int(entry.enabled),
@@ -1828,53 +1949,89 @@ class SQLiteRepository:
                     entry.notes,
                 ),
             )
+            if user_id == DEFAULT_LOCAL_USER_ID:
+                connection.execute(
+                    """
+                    INSERT INTO watchlist (ts_code, name, enabled, added_at, notes)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(ts_code) DO UPDATE SET
+                        name = excluded.name,
+                        enabled = excluded.enabled,
+                        notes = excluded.notes
+                    """,
+                    (
+                        entry.ts_code,
+                        entry.name,
+                        int(entry.enabled),
+                        self._timestamp(entry.added_at),
+                        entry.notes,
+                    ),
+                )
             connection.commit()
-        return self.get_watchlist_entry(entry.ts_code)
+        return self.get_watchlist_entry(entry.ts_code, user_id=user_id)
 
-    def get_watchlist_entry(self, ts_code: str) -> WatchlistEntry:
-        """Return a watchlist entry or raise ``KeyError`` when it is absent."""
+    def get_watchlist_entry(
+        self, ts_code: str, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+    ) -> WatchlistEntry:
+        """Return a watchlist entry for ``user_id`` or raise ``KeyError`` when absent."""
 
         with self._connection() as connection:
             row = connection.execute(
                 """SELECT ts_code, name, enabled, added_at, notes
-                FROM watchlist WHERE ts_code = ?""",
-                (ts_code,),
+                FROM user_watchlists WHERE user_id = ? AND ts_code = ?""",
+                (user_id, ts_code),
             ).fetchone()
         if row is None:
             raise KeyError(f"unknown watchlist security: {ts_code}")
         return self._watchlist_entry_from_row(row)
 
-    def list_watchlist_entries(self, *, enabled_only: bool = False) -> list[WatchlistEntry]:
-        """List saved entries in stable code order, optionally only enabled ones."""
+    def list_watchlist_entries(
+        self, *, enabled_only: bool = False, user_id: str = DEFAULT_LOCAL_USER_ID,
+    ) -> list[WatchlistEntry]:
+        """List saved entries for ``user_id`` in stable code order."""
 
-        query = "SELECT ts_code, name, enabled, added_at, notes FROM watchlist"
-        parameters: tuple[object, ...] = ()
+        query = "SELECT ts_code, name, enabled, added_at, notes FROM user_watchlists WHERE user_id = ?"
+        parameters: list[object] = [user_id]
         if enabled_only:
-            query += " WHERE enabled = ?"
-            parameters = (1,)
+            query += " AND enabled = ?"
+            parameters.append(1)
         query += " ORDER BY ts_code ASC"
         with self._connection() as connection:
             rows = connection.execute(query, parameters).fetchall()
         return [self._watchlist_entry_from_row(row) for row in rows]
 
-    def set_watchlist_enabled(self, ts_code: str, *, enabled: bool) -> WatchlistEntry:
-        """Enable or pause monitoring without altering the rest of the entry."""
+    def set_watchlist_enabled(
+        self, ts_code: str, *, enabled: bool, user_id: str = DEFAULT_LOCAL_USER_ID,
+    ) -> WatchlistEntry:
+        """Enable or pause monitoring for ``user_id`` without altering the rest of the entry."""
 
         with self._connection() as connection:
             cursor = connection.execute(
-                "UPDATE watchlist SET enabled = ? WHERE ts_code = ?",
-                (int(enabled), ts_code),
+                "UPDATE user_watchlists SET enabled = ? WHERE user_id = ? AND ts_code = ?",
+                (int(enabled), user_id, ts_code),
             )
+            if user_id == DEFAULT_LOCAL_USER_ID:
+                connection.execute(
+                    "UPDATE watchlist SET enabled = ? WHERE ts_code = ?",
+                    (int(enabled), ts_code),
+                )
             connection.commit()
         if cursor.rowcount != 1:
             raise KeyError(f"unknown watchlist security: {ts_code}")
-        return self.get_watchlist_entry(ts_code)
+        return self.get_watchlist_entry(ts_code, user_id=user_id)
 
-    def delete_watchlist_entry(self, ts_code: str) -> None:
-        """Remove a user entry. Historical signal events remain auditable."""
+    def delete_watchlist_entry(
+        self, ts_code: str, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+    ) -> None:
+        """Remove a user entry for ``user_id``."""
 
         with self._connection() as connection:
-            cursor = connection.execute("DELETE FROM watchlist WHERE ts_code = ?", (ts_code,))
+            cursor = connection.execute(
+                "DELETE FROM user_watchlists WHERE user_id = ? AND ts_code = ?",
+                (user_id, ts_code),
+            )
+            if user_id == DEFAULT_LOCAL_USER_ID:
+                connection.execute("DELETE FROM watchlist WHERE ts_code = ?", (ts_code,))
             connection.commit()
         if cursor.rowcount != 1:
             raise KeyError(f"unknown watchlist security: {ts_code}")
@@ -2365,25 +2522,39 @@ class SQLiteRepository:
             raise ValueError("dedupe_key must be a non-empty string up to 256 characters")
 
     def _insert_notification(
-        self, connection: sqlite3.Connection, notification: Notification,
+        self, connection: Any, notification: Notification,
     ) -> Notification:
         """Insert one pre-built notification without committing the current transaction."""
 
         self._validate_notification(notification)
-        cursor = connection.execute(
-            """INSERT OR IGNORE INTO notifications (
-                notification_id, ts_code, category, title, body, created_at, read_at, dedupe_key
-            ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)""",
-            (
-                notification.notification_id, notification.ts_code, notification.category,
-                notification.title, notification.body, self._timestamp(notification.created_at),
-                notification.dedupe_key,
-            ),
-        )
+        if notification.dedupe_key is not None:
+            cursor = connection.execute(
+                """INSERT INTO notifications (
+                    notification_id, user_id, ts_code, category, title, body, created_at, read_at, dedupe_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                ON CONFLICT(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING""",
+                (
+                    notification.notification_id, notification.user_id, notification.ts_code,
+                    notification.category, notification.title, notification.body,
+                    self._timestamp(notification.created_at), notification.dedupe_key,
+                ),
+            )
+        else:
+            cursor = connection.execute(
+                """INSERT INTO notifications (
+                    notification_id, user_id, ts_code, category, title, body, created_at, read_at, dedupe_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)""",
+                (
+                    notification.notification_id, notification.user_id, notification.ts_code,
+                    notification.category, notification.title, notification.body,
+                    self._timestamp(notification.created_at),
+                ),
+            )
         if notification.dedupe_key is None or cursor.rowcount == 1:
             return notification
         row = connection.execute(
-            "SELECT * FROM notifications WHERE dedupe_key = ?", (notification.dedupe_key,)
+            "SELECT * FROM notifications WHERE user_id = ? AND dedupe_key = ?",
+            (notification.user_id, notification.dedupe_key),
         ).fetchone()
         if row is None:  # defensive: a malformed legacy index must not masquerade as success
             raise RuntimeError("notification dedupe conflict has no stored notification")
@@ -2489,15 +2660,16 @@ class SQLiteRepository:
         model_name: str,
         prompt_version: str = "tradingagents-lite-v1",
         scorecard_id: str | None = None,
+        user_id: str = DEFAULT_LOCAL_USER_ID,
     ) -> str:
         run_id = uuid.uuid4().hex
         with self._connection() as connection:
             connection.execute(
                 """INSERT INTO research_runs (
-                    run_id, ts_code, scorecard_id, model_name, prompt_version, brief_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    run_id, user_id, ts_code, scorecard_id, model_name, prompt_version, brief_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    run_id, brief.event.ts_code, scorecard_id, model_name, prompt_version,
+                    run_id, user_id, brief.event.ts_code, scorecard_id, model_name, prompt_version,
                     brief.model_dump_json(), self._timestamp(brief.generated_at),
                 ),
             )
@@ -2589,6 +2761,7 @@ class SQLiteRepository:
     def save_scorecard_research_run(
         self, brief: ResearchBrief, *, context: Any, model_name: str,
         prompt_version: str = "tradingagents-lite-v1",
+        user_id: str = DEFAULT_LOCAL_USER_ID,
     ) -> str:
         """Persist a successful LLM run with frozen scorecard/source inputs."""
 
@@ -2597,10 +2770,10 @@ class SQLiteRepository:
         with self._connection() as connection:
             connection.execute(
                 """INSERT INTO research_runs (
-                    run_id, ts_code, scorecard_id, model_name, prompt_version, brief_json,
+                    run_id, user_id, ts_code, scorecard_id, model_name, prompt_version, brief_json,
                     input_snapshot_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (run_id, brief.event.ts_code, snapshot.scorecard_id, model_name, prompt_version,
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (run_id, user_id, brief.event.ts_code, snapshot.scorecard_id, model_name, prompt_version,
                  brief.model_dump_json(), snapshot.model_dump_json(), self._timestamp(brief.generated_at)),
             )
             connection.commit()
@@ -2628,16 +2801,17 @@ class SQLiteRepository:
         )
 
     def list_scorecard_research_runs(
-        self, *, ts_code: str | None = None, limit: int = 50
+        self, *, ts_code: str | None = None, limit: int = 50,
+        user_id: str = DEFAULT_LOCAL_USER_ID,
     ) -> list[ArchivedResearchRun]:
-        """List history newest-first without resolving mutable current sources."""
+        """List history newest-first scoped strictly to ``user_id``."""
 
         if limit < 1:
             raise ValueError("limit must be positive")
-        query = "SELECT * FROM research_runs"
-        parameters: list[object] = []
+        query = "SELECT * FROM research_runs WHERE user_id = ?"
+        parameters: list[object] = [user_id]
         if ts_code is not None:
-            query += " WHERE ts_code = ?"
+            query += " AND ts_code = ?"
             parameters.append(ts_code)
         query += " ORDER BY created_at DESC, run_id DESC LIMIT ?"
         parameters.append(limit)
@@ -2645,25 +2819,28 @@ class SQLiteRepository:
             rows = connection.execute(query, parameters).fetchall()
         return [self._research_run_from_row(row) for row in rows]
 
-    def get_scorecard_research_run(self, run_id: str) -> ArchivedResearchRun:
+    def get_scorecard_research_run(
+        self, run_id: str, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+    ) -> ArchivedResearchRun:
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT * FROM research_runs WHERE run_id = ?", (run_id,)
+                "SELECT * FROM research_runs WHERE run_id = ? AND user_id = ?",
+                (run_id, user_id),
             ).fetchone()
         if row is None:
             raise KeyError(f"unknown research run: {run_id}")
         return self._research_run_from_row(row)
 
-    def delete_scorecard_research_run(self, run_id: str) -> None:
-        """Delete one local research archive without touching its referenced facts.
-
-        Research runs keep their input snapshot in the same row.  Daily bars,
-        scorecards, sources, notifications, and all other research runs are
-        deliberately independent records and must remain intact.
-        """
+    def delete_scorecard_research_run(
+        self, run_id: str, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+    ) -> None:
+        """Delete one research archive owned by ``user_id`` without touching shared facts."""
 
         with self._connection() as connection:
-            cursor = connection.execute("DELETE FROM research_runs WHERE run_id = ?", (run_id,))
+            cursor = connection.execute(
+                "DELETE FROM research_runs WHERE run_id = ? AND user_id = ?",
+                (run_id, user_id),
+            )
             connection.commit()
         if cursor.rowcount != 1:
             raise KeyError(f"unknown research run: {run_id}")
@@ -2898,7 +3075,8 @@ class SQLiteRepository:
         return [self._scheduled_scan_from_row(row) for row in rows]
 
     @staticmethod
-    def _notification_from_row(row: sqlite3.Row, *, created: bool = True) -> Notification:
+    def _notification_from_row(row: Any, *, created: bool = True) -> Notification:
+        keys = row.keys()
         return Notification(
             notification_id=row["notification_id"], ts_code=row["ts_code"],
             category=row["category"], title=row["title"], body=row["body"],
@@ -2908,94 +3086,95 @@ class SQLiteRepository:
                 if row["read_at"] else None
             ),
             dedupe_key=row["dedupe_key"], created=created,
+            user_id=row["user_id"] if "user_id" in keys else DEFAULT_LOCAL_USER_ID,
         )
 
     def add_notification(
-        self, *, ts_code: str, category: str, title: str, body: str, dedupe_key: str | None = None,
+        self, *, ts_code: str, category: str, title: str, body: str,
+        dedupe_key: str | None = None, user_id: str = DEFAULT_LOCAL_USER_ID,
     ) -> Notification:
-        """Store a notification, idempotently when a non-null key is supplied.
-
-        Calls without ``dedupe_key`` preserve legacy append-only behavior.
-        Calls with a key return the existing record and ``created=False`` if a
-        previous delivery already used that key.
-        """
+        """Store a notification scoped to ``user_id``, idempotently when ``dedupe_key`` is set."""
 
         notification = Notification(
             notification_id=uuid.uuid4().hex, ts_code=ts_code, category=category,
             title=title, body=body, created_at=datetime.now(), dedupe_key=dedupe_key,
+            user_id=user_id,
         )
         with self._connection() as connection:
             stored = self._insert_notification(connection, notification)
             connection.commit()
         return stored
 
-    def list_notifications(self, *, unread_only: bool = False, limit: int = 50) -> list[Notification]:
+    def list_notifications(
+        self, *, unread_only: bool = False, limit: int = 50,
+        user_id: str = DEFAULT_LOCAL_USER_ID,
+    ) -> list[Notification]:
         if limit < 1:
             raise ValueError("limit must be positive")
-        query = "SELECT * FROM notifications"
+        query = "SELECT * FROM notifications WHERE user_id = ?"
+        params: list[object] = [user_id]
         if unread_only:
-            query += " WHERE read_at IS NULL"
+            query += " AND read_at IS NULL"
         query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
         with self._connection() as connection:
-            rows = connection.execute(query, (limit,)).fetchall()
+            rows = connection.execute(query, params).fetchall()
         return [self._notification_from_row(row) for row in rows]
 
-    def mark_notification_read(self, notification_id: str) -> bool:
-        """Mark one existing notification read.
-
-        Returns ``True`` when this call changed an unread row and ``False``
-        when the notification was already read.  An unknown identifier remains
-        a caller error, rather than being silently treated as a read record.
-        """
+    def mark_notification_read(
+        self, notification_id: str, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+    ) -> bool:
+        """Mark one existing notification owned by ``user_id`` read."""
 
         with self._connection() as connection:
             cursor = connection.execute(
-                "UPDATE notifications SET read_at = ? WHERE notification_id = ? AND read_at IS NULL",
-                (datetime.now().isoformat(), notification_id),
+                "UPDATE notifications SET read_at = ? WHERE notification_id = ? AND user_id = ? AND read_at IS NULL",
+                (datetime.now().isoformat(), notification_id, user_id),
             )
             if cursor.rowcount == 1:
                 connection.commit()
                 return True
             row = connection.execute(
-                "SELECT 1 FROM notifications WHERE notification_id = ?", (notification_id,)
+                "SELECT 1 FROM notifications WHERE notification_id = ? AND user_id = ?",
+                (notification_id, user_id),
             ).fetchone()
             connection.commit()
         if row is None:
             raise KeyError(f"unknown notification: {notification_id}")
         return False
 
-    def mark_research_completion_notification_read(self, run_id: str) -> Notification:
+    def mark_research_completion_notification_read(
+        self, run_id: str, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+    ) -> Notification:
         """Acknowledge the durable completion notification associated with one brief."""
 
         dedupe_key = f"research-complete:{run_id}"
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT * FROM notifications WHERE dedupe_key = ?", (dedupe_key,)
+                "SELECT * FROM notifications WHERE user_id = ? AND dedupe_key = ?",
+                (user_id, dedupe_key),
             ).fetchone()
             if row is None:
                 raise KeyError(f"unknown research completion notification: {run_id}")
             if row["read_at"] is None:
                 connection.execute(
-                    "UPDATE notifications SET read_at = ? WHERE notification_id = ?",
-                    (datetime.now().isoformat(), row["notification_id"]),
+                    "UPDATE notifications SET read_at = ? WHERE notification_id = ? AND user_id = ?",
+                    (datetime.now().isoformat(), row["notification_id"], user_id),
                 )
                 row = connection.execute(
-                    "SELECT * FROM notifications WHERE notification_id = ?", (row["notification_id"],)
+                    "SELECT * FROM notifications WHERE notification_id = ? AND user_id = ?",
+                    (row["notification_id"], user_id),
                 ).fetchone()
             connection.commit()
         return self._notification_from_row(row)
 
-    def mark_all_notifications_read(self) -> int:
-        """Mark every unread local notification read and return the changed count.
-
-        The single guarded UPDATE makes repeated UI clicks safe: already-read
-        rows are not touched and a second request returns zero.
-        """
+    def mark_all_notifications_read(self, *, user_id: str = DEFAULT_LOCAL_USER_ID) -> int:
+        """Mark every unread notification for ``user_id`` read and return changed count."""
 
         with self._connection() as connection:
             cursor = connection.execute(
-                "UPDATE notifications SET read_at = ? WHERE read_at IS NULL",
-                (datetime.now().isoformat(),),
+                "UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL",
+                (datetime.now().isoformat(), user_id),
             )
             connection.commit()
         return int(cursor.rowcount)
@@ -3707,6 +3886,7 @@ class SQLiteRepository:
         style: str = "balanced",
         page: int = 1,
         page_size: int = 50,
+        user_id: str = DEFAULT_LOCAL_USER_ID,
     ) -> ScreenerPage:
         safe_page = max(1, int(page))
         safe_page_size = min(200, max(1, int(page_size)))
@@ -3730,46 +3910,58 @@ class SQLiteRepository:
                 page=safe_page,
                 page_size=safe_page_size,
                 empty_summary=empty_summary,
+                user_id=user_id,
             )
 
+        is_local_owner = user_id == DEFAULT_LOCAL_USER_ID
+        effective_wl_expr = (
+            "CASE WHEN uw.ts_code IS NOT NULL THEN uw.enabled ELSE s.in_watchlist END"
+            if is_local_owner
+            else "COALESCE(uw.enabled, 0)"
+        )
+        from_sql = (
+            "FROM stock_screener_snapshot AS s "
+            "LEFT JOIN user_watchlists AS uw ON uw.ts_code = s.ts_code AND uw.user_id = ?"
+        )
+        base_params: list[object] = [user_id]
         clauses: list[str] = []
         params: list[object] = []
 
         if scope == "watchlist":
-            clauses.append("in_watchlist = 1")
+            clauses.append(f"({effective_wl_expr}) = 1")
         elif scope == "csi300":
-            clauses.append("is_csi300 = 1")
+            clauses.append("s.is_csi300 = 1")
         elif scope == "high_score":
-            clauses.append("hard_risk_triggered = 0 AND score >= 55 AND rating IN ('强烈看多', '看多', '强烈关注', '适度关注')")
+            clauses.append("s.hard_risk_triggered = 0 AND s.score >= 55 AND s.rating IN ('强烈看多', '看多', '强烈关注', '适度关注')")
         elif scope == "risk":
-            clauses.append("hard_risk_triggered = 1")
+            clauses.append("s.hard_risk_triggered = 1")
         elif scope == "hot":
-            clauses.append("hot_rank IS NOT NULL")
+            clauses.append("s.hot_rank IS NOT NULL")
 
         needle = query.strip()
         if needle:
-            like = f"%{needle}%"
-            clauses.append("(ts_code LIKE ? COLLATE NOCASE OR name LIKE ? COLLATE NOCASE OR COALESCE(industry_name, '') LIKE ? COLLATE NOCASE)")
+            like = f"%{needle.lower()}%"
+            clauses.append("(LOWER(s.ts_code) LIKE ? OR LOWER(s.name) LIKE ? OR LOWER(COALESCE(s.industry_name, '')) LIKE ?)")
             params.extend((like, like, like))
         if industry:
-            clauses.append("industry_name = ?")
+            clauses.append("s.industry_name = ?")
             params.append(industry.strip())
         if rating:
-            clauses.append("rating = ?")
+            clauses.append("s.rating = ?")
             params.append(rating.strip())
         if min_score is not None:
-            clauses.append("score >= ?")
+            clauses.append("s.score >= ?")
             params.append(float(min_score))
         if exclude_hard_risk:
-            clauses.append("hard_risk_triggered = 0")
+            clauses.append("s.hard_risk_triggered = 0")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         order_map = {
-            "score_desc": "CASE WHEN score IS NULL THEN 1 ELSE 0 END ASC, score DESC, COALESCE(amount, 0) DESC, ts_code ASC",
-            "change_desc": "CASE WHEN change_percent IS NULL THEN 1 ELSE 0 END ASC, change_percent DESC, ts_code ASC",
-            "amount_desc": "CASE WHEN amount IS NULL THEN 1 ELSE 0 END ASC, amount DESC, ts_code ASC",
-            "hot_asc": "CASE WHEN hot_rank IS NULL THEN 1 ELSE 0 END ASC, hot_rank ASC, COALESCE(amount, 0) DESC, ts_code ASC",
-            "coverage_desc": "CASE WHEN coverage_rate IS NULL THEN 1 ELSE 0 END ASC, coverage_rate DESC, COALESCE(score, -1) DESC, ts_code ASC",
+            "score_desc": "CASE WHEN s.score IS NULL THEN 1 ELSE 0 END ASC, s.score DESC, COALESCE(s.amount, 0) DESC, s.ts_code ASC",
+            "change_desc": "CASE WHEN s.change_percent IS NULL THEN 1 ELSE 0 END ASC, s.change_percent DESC, s.ts_code ASC",
+            "amount_desc": "CASE WHEN s.amount IS NULL THEN 1 ELSE 0 END ASC, s.amount DESC, s.ts_code ASC",
+            "hot_asc": "CASE WHEN s.hot_rank IS NULL THEN 1 ELSE 0 END ASC, s.hot_rank ASC, COALESCE(s.amount, 0) DESC, s.ts_code ASC",
+            "coverage_desc": "CASE WHEN s.coverage_rate IS NULL THEN 1 ELSE 0 END ASC, s.coverage_rate DESC, COALESCE(s.score, -1) DESC, s.ts_code ASC",
         }
         order_sql = order_map.get(sort, order_map["score_desc"])
         offset = (safe_page - 1) * safe_page_size
@@ -3777,27 +3969,29 @@ class SQLiteRepository:
         with self._connection() as connection:
             try:
                 total = int(connection.execute(
-                    f"SELECT COUNT(*) AS count FROM stock_screener_snapshot {where_sql}",
-                    params,
+                    f"SELECT COUNT(*) AS count {from_sql} {where_sql}",
+                    [*base_params, *params],
                 ).fetchone()["count"])
                 rows = connection.execute(
-                    f"""SELECT * FROM stock_screener_snapshot
+                    f"""SELECT s.*, ({effective_wl_expr}) AS effective_in_watchlist
+                    {from_sql}
                     {where_sql}
                     ORDER BY {order_sql}
                     LIMIT ? OFFSET ?""",
-                    [*params, safe_page_size, offset],
+                    [*base_params, *params, safe_page_size, offset],
                 ).fetchall()
                 summary_row = connection.execute(
-                    """SELECT
+                    f"""SELECT
                         COUNT(*) AS total_count,
-                        SUM(CASE WHEN score IS NOT NULL THEN 1 ELSE 0 END) AS scored_count,
-                        SUM(CASE WHEN hard_risk_triggered = 0 AND score >= 55 AND rating IN ('强烈看多', '看多', '强烈关注', '适度关注') THEN 1 ELSE 0 END) AS eligible_count,
-                        SUM(CASE WHEN rating IN ('强烈看多', '强烈关注') THEN 1 ELSE 0 END) AS strong_count,
-                        SUM(CASE WHEN hard_risk_triggered = 1 THEN 1 ELSE 0 END) AS hard_risk_count,
-                        SUM(CASE WHEN in_watchlist = 1 THEN 1 ELSE 0 END) AS watchlist_count,
-                        SUM(CASE WHEN is_csi300 = 1 THEN 1 ELSE 0 END) AS csi300_count,
-                        MAX(as_of) AS latest_as_of
-                    FROM stock_screener_snapshot"""
+                        SUM(CASE WHEN s.score IS NOT NULL THEN 1 ELSE 0 END) AS scored_count,
+                        SUM(CASE WHEN s.hard_risk_triggered = 0 AND s.score >= 55 AND s.rating IN ('强烈看多', '看多', '强烈关注', '适度关注') THEN 1 ELSE 0 END) AS eligible_count,
+                        SUM(CASE WHEN s.rating IN ('强烈看多', '强烈关注') THEN 1 ELSE 0 END) AS strong_count,
+                        SUM(CASE WHEN s.hard_risk_triggered = 1 THEN 1 ELSE 0 END) AS hard_risk_count,
+                        SUM(CASE WHEN ({effective_wl_expr}) = 1 THEN 1 ELSE 0 END) AS watchlist_count,
+                        SUM(CASE WHEN s.is_csi300 = 1 THEN 1 ELSE 0 END) AS csi300_count,
+                        MAX(s.as_of) AS latest_as_of
+                    {from_sql}""",
+                    base_params,
                 ).fetchone()
                 industry_rows = connection.execute(
                     """SELECT DISTINCT industry_name FROM stock_screener_snapshot
@@ -3817,7 +4011,10 @@ class SQLiteRepository:
             "csi300_count": int(summary_row["csi300_count"] or 0),
             "latest_as_of": summary_row["latest_as_of"],
         }
-        items = tuple(self._screener_row_from_db(row) for row in rows)
+        items = tuple(
+            replace(self._screener_row_from_db(row), in_watchlist=bool(row["effective_in_watchlist"]))
+            for row in rows
+        )
         industries = tuple(str(row["industry_name"]) for row in industry_rows)
         return ScreenerPage(items, total, safe_page, safe_page_size, industries, summary)
 
@@ -3835,12 +4032,25 @@ class SQLiteRepository:
         page: int,
         page_size: int,
         empty_summary: dict[str, object],
+        user_id: str = DEFAULT_LOCAL_USER_ID,
     ) -> ScreenerPage:
         """Read-only in-memory re-weighting for momentum/value using the single compute_strategy_score truth."""
 
+        is_local_owner = user_id == DEFAULT_LOCAL_USER_ID
+        effective_wl_expr = (
+            "CASE WHEN uw.ts_code IS NOT NULL THEN uw.enabled ELSE s.in_watchlist END"
+            if is_local_owner
+            else "COALESCE(uw.enabled, 0)"
+        )
         with self._connection() as connection:
             try:
-                raw_rows = connection.execute("SELECT * FROM stock_screener_snapshot").fetchall()
+                raw_rows = connection.execute(
+                    f"""SELECT s.*, ({effective_wl_expr}) AS effective_in_watchlist
+                    FROM stock_screener_snapshot AS s
+                    LEFT JOIN user_watchlists AS uw
+                        ON uw.ts_code = s.ts_code AND uw.user_id = ?""",
+                    (user_id,),
+                ).fetchall()
             except sqlite3.OperationalError:
                 return ScreenerPage((), 0, page, page_size, (), empty_summary)
 
@@ -3860,7 +4070,10 @@ class SQLiteRepository:
         csi300_count = 0
 
         for raw in raw_rows:
-            item = self._screener_row_from_db(raw)
+            item = replace(
+                self._screener_row_from_db(raw),
+                in_watchlist=bool(raw["effective_in_watchlist"]),
+            )
             has_sub = (
                 item.technical_score is not None
                 or item.fundamental_score is not None
@@ -4086,23 +4299,25 @@ class SQLiteRepository:
         return result
 
     def create_research_job(
-        self, *, job_id: str, ts_code: str, name: str, created_at: datetime | None = None,
+        self, *, job_id: str, ts_code: str, name: str,
+        created_at: datetime | None = None, user_id: str = DEFAULT_LOCAL_USER_ID,
     ) -> ResearchJob:
         now = created_at or datetime.now()
         ts = self._timestamp(now)
         with self._connection() as connection:
             connection.execute(
                 """INSERT INTO research_jobs (
-                    job_id, ts_code, name, status, stage, run_id, notification_id,
+                    job_id, user_id, ts_code, name, status, stage, run_id, notification_id,
                     error_code, created_at, started_at, completed_at, updated_at
-                ) VALUES (?, ?, ?, 'queued', 'queued', NULL, NULL, NULL, ?, NULL, NULL, ?)""",
-                (job_id, ts_code, name, ts, ts),
+                ) VALUES (?, ?, ?, ?, 'queued', 'queued', NULL, NULL, NULL, ?, NULL, NULL, ?)""",
+                (job_id, user_id, ts_code, name, ts, ts),
             )
             connection.commit()
         return ResearchJob(
             job_id=job_id, ts_code=ts_code, name=name, status="queued", stage="queued",
             run_id=None, notification_id=None, error_code=None,
             created_at=now, started_at=None, completed_at=None, updated_at=now,
+            user_id=user_id,
         )
 
     def update_research_job(
@@ -4148,37 +4363,72 @@ class SQLiteRepository:
             connection.commit()
         return self._research_job_from_row(updated)
 
-    def get_research_job(self, job_id: str) -> ResearchJob | None:
+    def get_research_job(
+        self, job_id: str, *, user_id: str | None = None,
+    ) -> ResearchJob | None:
         with self._connection() as connection:
             try:
-                row = connection.execute(
-                    "SELECT * FROM research_jobs WHERE job_id = ?", (job_id,)
-                ).fetchone()
+                if user_id is not None:
+                    row = connection.execute(
+                        "SELECT * FROM research_jobs WHERE job_id = ? AND user_id = ?",
+                        (job_id, user_id),
+                    ).fetchone()
+                else:
+                    row = connection.execute(
+                        "SELECT * FROM research_jobs WHERE job_id = ?", (job_id,)
+                    ).fetchone()
             except sqlite3.OperationalError:
                 return None
         return self._research_job_from_row(row) if row is not None else None
 
     def list_research_jobs(
         self, *, ts_code: str | None = None, limit: int = 20,
+        user_id: str = DEFAULT_LOCAL_USER_ID,
     ) -> list[ResearchJob]:
         with self._connection() as connection:
             try:
                 if ts_code:
                     rows = connection.execute(
-                        "SELECT * FROM research_jobs WHERE ts_code = ? ORDER BY created_at DESC LIMIT ?",
-                        (ts_code, max(1, int(limit))),
+                        "SELECT * FROM research_jobs WHERE user_id = ? AND ts_code = ? ORDER BY created_at DESC LIMIT ?",
+                        (user_id, ts_code, max(1, int(limit))),
                     ).fetchall()
                 else:
                     rows = connection.execute(
-                        "SELECT * FROM research_jobs ORDER BY created_at DESC LIMIT ?",
-                        (max(1, int(limit)),),
+                        "SELECT * FROM research_jobs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+                        (user_id, max(1, int(limit))),
                     ).fetchall()
             except sqlite3.OperationalError:
                 return []
         return [self._research_job_from_row(row) for row in rows]
 
+    def count_active_research_jobs(self, *, user_id: str = DEFAULT_LOCAL_USER_ID) -> int:
+        with self._connection() as connection:
+            try:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS count FROM research_jobs WHERE user_id = ? AND status IN ('queued', 'running')",
+                    (user_id,),
+                ).fetchone()
+                return int(row["count"] or 0) if row is not None else 0
+            except sqlite3.OperationalError:
+                return 0
+
+    def list_stale_active_research_jobs(self, *, older_than: datetime) -> list[ResearchJob]:
+        cutoff = self._timestamp(older_than)
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    """SELECT * FROM research_jobs
+                    WHERE status IN ('queued', 'running') AND updated_at < ?
+                    ORDER BY updated_at ASC""",
+                    (cutoff,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [self._research_job_from_row(row) for row in rows]
+
     @classmethod
-    def _research_job_from_row(cls, row: sqlite3.Row) -> ResearchJob:
+    def _research_job_from_row(cls, row: Any) -> ResearchJob:
+        keys = row.keys()
         return ResearchJob(
             job_id=row["job_id"],
             ts_code=row["ts_code"],
@@ -4192,6 +4442,7 @@ class SQLiteRepository:
             started_at=cls._parse_timestamp(row["started_at"]) if row["started_at"] else None,
             completed_at=cls._parse_timestamp(row["completed_at"]) if row["completed_at"] else None,
             updated_at=cls._parse_timestamp(row["updated_at"]),
+            user_id=row["user_id"] if "user_id" in keys else DEFAULT_LOCAL_USER_ID,
         )
 
     def list_all_screener_snapshots(self) -> list[ScreenerSnapshotRow]:
@@ -4264,3 +4515,308 @@ class SQLiteRepository:
                     )
             connection.commit()
         return self.get_runtime_settings()
+
+    # --- Per-user settings (BYOK & model/agent preferences) -------------
+    def get_user_settings(self, user_id: str) -> tuple[dict[str, str], datetime | None]:
+        """Read persisted per-user setting overrides strictly scoped to ``user_id``."""
+
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    "SELECT setting_key, setting_value, updated_at FROM user_settings WHERE user_id = ?",
+                    (user_id,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}, None
+        overrides: dict[str, str] = {}
+        latest_updated: datetime | None = None
+        for row in rows:
+            overrides[str(row["setting_key"])] = str(row["setting_value"])
+            ts = self._parse_timestamp(row["updated_at"])
+            if latest_updated is None or ts > latest_updated:
+                latest_updated = ts
+        return overrides, latest_updated
+
+    def set_user_settings(
+        self,
+        user_id: str,
+        updates: dict[str, str | None],
+        *,
+        updated_at: datetime | None = None,
+    ) -> tuple[dict[str, str], datetime | None]:
+        """Persist per-user setting overrides; None deletes the key override."""
+
+        now = updated_at or datetime.now()
+        stamp = self._timestamp(now)
+        with self._connection() as connection:
+            for key, value in updates.items():
+                if value is None:
+                    connection.execute(
+                        "DELETE FROM user_settings WHERE user_id = ? AND setting_key = ?",
+                        (user_id, key),
+                    )
+                else:
+                    connection.execute(
+                        """
+                        INSERT INTO user_settings(user_id, setting_key, setting_value, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(user_id, setting_key) DO UPDATE SET
+                            setting_value = excluded.setting_value,
+                            updated_at = excluded.updated_at
+                        """,
+                        (user_id, key, str(value), stamp),
+                    )
+            connection.commit()
+        return self.get_user_settings(user_id)
+
+    # --- Users, invite codes, and refresh-token sessions ----------------
+    @classmethod
+    def _user_from_row(cls, row: Any) -> UserRecord:
+        return UserRecord(
+            user_id=str(row["user_id"]),
+            email=str(row["email"]),
+            display_name=str(row["display_name"]),
+            password_hash=str(row["password_hash"]),
+            role="admin" if str(row["role"]) == "admin" else "user",
+            is_active=bool(row["is_active"]),
+            invited_by_code=str(row["invited_by_code"]) if row["invited_by_code"] else None,
+            created_at=cls._parse_timestamp(row["created_at"]),
+            last_login_at=cls._parse_timestamp(row["last_login_at"]) if row["last_login_at"] else None,
+        )
+
+    @classmethod
+    def _invite_from_row(cls, row: Any) -> InviteCodeRecord:
+        return InviteCodeRecord(
+            code=str(row["code"]),
+            created_by_user_id=str(row["created_by_user_id"]),
+            max_uses=int(row["max_uses"]),
+            used_count=int(row["used_count"]),
+            note=str(row["note"] or ""),
+            expires_at=cls._parse_timestamp(row["expires_at"]) if row["expires_at"] else None,
+            revoked_at=cls._parse_timestamp(row["revoked_at"]) if row["revoked_at"] else None,
+            created_at=cls._parse_timestamp(row["created_at"]),
+        )
+
+    @classmethod
+    def _session_from_row(cls, row: Any) -> UserSessionRecord:
+        return UserSessionRecord(
+            session_id=str(row["session_id"]),
+            user_id=str(row["user_id"]),
+            refresh_token_hash=str(row["refresh_token_hash"]),
+            user_agent=str(row["user_agent"] or ""),
+            ip_address=str(row["ip_address"] or ""),
+            expires_at=cls._parse_timestamp(row["expires_at"]),
+            revoked_at=cls._parse_timestamp(row["revoked_at"]) if row["revoked_at"] else None,
+            created_at=cls._parse_timestamp(row["created_at"]),
+        )
+
+    def create_user(
+        self,
+        *,
+        email: str,
+        display_name: str,
+        password_hash: str,
+        role: Literal["user", "admin"] = "user",
+        invited_by_code: str | None = None,
+        user_id: str | None = None,
+        now: datetime | None = None,
+    ) -> UserRecord:
+        uid = user_id or f"usr_{uuid.uuid4().hex[:16]}"
+        normalized_email = email.strip().lower()
+        stamp = self._timestamp(now or datetime.now())
+        with self._connection() as connection:
+            existing = connection.execute(
+                "SELECT 1 FROM users WHERE email = ?", (normalized_email,)
+            ).fetchone()
+            if existing is not None:
+                raise ValueError("email_already_registered")
+            connection.execute(
+                """INSERT INTO users (
+                    user_id, email, display_name, password_hash, role, is_active,
+                    invited_by_code, created_at, last_login_at
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL)""",
+                (uid, normalized_email, display_name.strip(), password_hash, role, invited_by_code, stamp),
+            )
+            row = connection.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+            connection.commit()
+        return self._user_from_row(row)
+
+    def get_user_by_id(self, user_id: str) -> UserRecord | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        return self._user_from_row(row) if row is not None else None
+
+    def get_user_by_email(self, email: str) -> UserRecord | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM users WHERE email = ?", (email.strip().lower(),)
+            ).fetchone()
+        return self._user_from_row(row) if row is not None else None
+
+    def update_user_last_login(self, user_id: str, *, now: datetime | None = None) -> None:
+        stamp = self._timestamp(now or datetime.now())
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE users SET last_login_at = ? WHERE user_id = ?",
+                (stamp, user_id),
+            )
+            connection.commit()
+
+    def create_invite_code(
+        self,
+        *,
+        code: str,
+        created_by_user_id: str,
+        max_uses: int = 1,
+        note: str = "",
+        expires_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> InviteCodeRecord:
+        normalized_code = code.strip().upper()
+        stamp = self._timestamp(now or datetime.now())
+        exp = self._timestamp(expires_at) if expires_at is not None else None
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO invite_codes (
+                    code, created_by_user_id, max_uses, used_count, note, expires_at, revoked_at, created_at
+                ) VALUES (?, ?, ?, 0, ?, ?, NULL, ?)""",
+                (normalized_code, created_by_user_id, max(1, int(max_uses)), note.strip(), exp, stamp),
+            )
+            row = connection.execute(
+                "SELECT * FROM invite_codes WHERE code = ?", (normalized_code,)
+            ).fetchone()
+            connection.commit()
+        return self._invite_from_row(row)
+
+    def list_invite_codes(self, *, limit: int = 100) -> list[InviteCodeRecord]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM invite_codes ORDER BY created_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [self._invite_from_row(row) for row in rows]
+
+    def revoke_invite_code(self, code: str, *, now: datetime | None = None) -> bool:
+        normalized_code = code.strip().upper()
+        stamp = self._timestamp(now or datetime.now())
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE invite_codes SET revoked_at = ? WHERE code = ? AND revoked_at IS NULL",
+                (stamp, normalized_code),
+            )
+            connection.commit()
+        return int(cursor.rowcount) == 1
+
+    def redeem_invite_and_create_user(
+        self,
+        *,
+        invite_code: str,
+        email: str,
+        display_name: str,
+        password_hash: str,
+        now: datetime | None = None,
+    ) -> UserRecord:
+        """Atomically verify & consume one invite code slot and create the user account."""
+
+        current = now or datetime.now()
+        stamp = self._timestamp(current)
+        normalized_code = invite_code.strip().upper()
+        normalized_email = email.strip().lower()
+        uid = f"usr_{uuid.uuid4().hex[:16]}"
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if connection.execute(
+                    "SELECT 1 FROM users WHERE email = ?", (normalized_email,)
+                ).fetchone() is not None:
+                    raise ValueError("email_already_registered")
+
+                inv = connection.execute(
+                    "SELECT * FROM invite_codes WHERE code = ?", (normalized_code,)
+                ).fetchone()
+                if inv is None or inv["revoked_at"] is not None:
+                    raise ValueError("invite_code_invalid")
+                if inv["expires_at"] and self._parse_timestamp(inv["expires_at"]) < current:
+                    raise ValueError("invite_code_expired")
+                if int(inv["used_count"]) >= int(inv["max_uses"]):
+                    raise ValueError("invite_code_exhausted")
+
+                updated = connection.execute(
+                    """UPDATE invite_codes
+                    SET used_count = used_count + 1
+                    WHERE code = ? AND revoked_at IS NULL AND used_count < max_uses""",
+                    (normalized_code,),
+                )
+                if int(updated.rowcount) != 1:
+                    raise ValueError("invite_code_exhausted")
+
+                connection.execute(
+                    """INSERT INTO users (
+                        user_id, email, display_name, password_hash, role, is_active,
+                        invited_by_code, created_at, last_login_at
+                    ) VALUES (?, ?, ?, ?, 'user', 1, ?, ?, NULL)""",
+                    (uid, normalized_email, display_name.strip(), password_hash, normalized_code, stamp),
+                )
+                row = connection.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+        return self._user_from_row(row)
+
+    def create_user_session(
+        self,
+        *,
+        user_id: str,
+        refresh_token_hash: str,
+        expires_at: datetime,
+        user_agent: str = "",
+        ip_address: str = "",
+        now: datetime | None = None,
+    ) -> UserSessionRecord:
+        sid = f"ses_{uuid.uuid4().hex[:20]}"
+        stamp = self._timestamp(now or datetime.now())
+        exp = self._timestamp(expires_at)
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO user_sessions (
+                    session_id, user_id, refresh_token_hash, user_agent, ip_address,
+                    expires_at, revoked_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)""",
+                (sid, user_id, refresh_token_hash, user_agent[:240], ip_address[:80], exp, stamp),
+            )
+            row = connection.execute(
+                "SELECT * FROM user_sessions WHERE session_id = ?", (sid,)
+            ).fetchone()
+            connection.commit()
+        return self._session_from_row(row)
+
+    def get_user_session_by_token_hash(self, refresh_token_hash: str) -> UserSessionRecord | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM user_sessions WHERE refresh_token_hash = ?",
+                (refresh_token_hash,),
+            ).fetchone()
+        return self._session_from_row(row) if row is not None else None
+
+    def revoke_user_session(self, session_id: str, *, now: datetime | None = None) -> bool:
+        stamp = self._timestamp(now or datetime.now())
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE user_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL",
+                (stamp, session_id),
+            )
+            connection.commit()
+        return int(cursor.rowcount) == 1
+
+    def revoke_all_user_sessions(self, user_id: str, *, now: datetime | None = None) -> int:
+        stamp = self._timestamp(now or datetime.now())
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                (stamp, user_id),
+            )
+            connection.commit()
+        return int(cursor.rowcount)

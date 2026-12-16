@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import sqlite3
@@ -15,8 +16,9 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from finscope.config import Settings
+from finscope.services.auth import AuthError, AuthService
 from finscope.services.scheduled_scan import SHANGHAI_TIMEZONE, run_scheduled_cache_scan
-from finscope.storage import SQLiteRepository
+from finscope.storage import DEFAULT_LOCAL_USER_ID, SQLiteRepository, create_repository
 
 
 SCHEDULER_TIMEZONE = SHANGHAI_TIMEZONE.key
@@ -104,7 +106,7 @@ def create_scheduler(job):
 
 
 def _run_from_settings(settings: Settings, *, retry_failed: bool = False):
-    repository = SQLiteRepository(settings.database_path)
+    repository = create_repository(settings)
     return run_scheduled_cache_scan(
         repository,
         as_of=datetime.now(SHANGHAI_TIMEZONE),
@@ -112,6 +114,75 @@ def _run_from_settings(settings: Settings, *, retry_failed: bool = False):
         stale_lease_after=timedelta(minutes=settings.scheduled_scan_stale_lease_minutes),
         retry_failed=retry_failed,
     )
+
+
+def _run_create_admin(
+    settings: Settings,
+    *,
+    email: str,
+    password: str | None,
+    display_name: str,
+) -> int:
+    resolved_password = password if password is not None else getpass.getpass("Admin password: ")
+    repository = create_repository(settings)
+    try:
+        user = AuthService(repository, settings).create_admin_account(
+            email=email,
+            password=resolved_password,
+            display_name=display_name,
+        )
+    except AuthError as exc:
+        print(json.dumps({"error": exc.code, "message": exc.message}, ensure_ascii=False))
+        return 1
+    print(
+        json.dumps(
+            {
+                "user_id": user.user_id,
+                "email": user.email,
+                "display_name": user.display_name,
+                "role": user.role,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def _run_create_invite(
+    settings: Settings,
+    *,
+    created_by: str | None,
+    max_uses: int,
+    expires_days: int | None,
+    note: str,
+    code: str | None,
+) -> int:
+    repository = create_repository(settings)
+    creator_id = DEFAULT_LOCAL_USER_ID
+    if created_by:
+        by_email = repository.get_user_by_email(created_by)
+        creator_id = by_email.user_id if by_email is not None else created_by
+    record = AuthService(repository, settings).create_invite(
+        created_by_user_id=creator_id,
+        max_uses=max_uses,
+        expires_days=expires_days,
+        note=note,
+        code=code,
+    )
+    print(
+        json.dumps(
+            {
+                "code": record.code,
+                "max_uses": record.max_uses,
+                "expires_at": record.expires_at.isoformat() if record.expires_at else None,
+                "note": record.note,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
+    return 0
 
 
 def _scheduled_outcome_report(outcome) -> dict[str, object]:
@@ -148,6 +219,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="explicitly retry today's failed ledger entry (requires --run-once)",
     )
+    admin_command = subcommands.add_parser("create-admin", help="create an administrator account")
+    admin_command.add_argument("--email", required=True, help="admin email address")
+    admin_command.add_argument("--password", default=None, help="admin password (prompted if omitted)")
+    admin_command.add_argument("--name", default="管理员", help="display name")
+
+    invite_command = subcommands.add_parser("create-invite", help="generate a beta invite code")
+    invite_command.add_argument("--created-by", default=None, help="creator admin email or user_id")
+    invite_command.add_argument("--max-uses", type=int, default=5, help="maximum redemptions")
+    invite_command.add_argument("--expires-days", type=int, default=30, help="validity in days (0 = never)")
+    invite_command.add_argument("--note", default="", help="internal note")
+    invite_command.add_argument("--code", default=None, help="optional explicit invite code")
+
     arguments = parser.parse_args(argv)
     if (
         arguments.command == "scheduler"
@@ -160,9 +243,26 @@ def main(argv: list[str] | None = None) -> int:
         # Health deliberately avoids Settings.from_env(): malformed scheduler
         # values must not prevent a local database-only inspection.
         return _run_health(Path(os.getenv("FINSCOPE_DATABASE_PATH", "data/finscope.db")))
+    settings = Settings.from_env()
+    if arguments.command == "create-admin":
+        return _run_create_admin(
+            settings,
+            email=arguments.email,
+            password=arguments.password,
+            display_name=arguments.name,
+        )
+    if arguments.command == "create-invite":
+        expires_days = arguments.expires_days if arguments.expires_days > 0 else None
+        return _run_create_invite(
+            settings,
+            created_by=arguments.created_by,
+            max_uses=arguments.max_uses,
+            expires_days=expires_days,
+            note=arguments.note,
+            code=arguments.code,
+        )
     if arguments.command != "scheduler":  # pragma: no cover - argparse owns this boundary
         return 2
-    settings = Settings.from_env()
     if arguments.run_once:
         outcome = _run_from_settings(settings, retry_failed=arguments.retry_failed)
         print(json.dumps(_scheduled_outcome_report(outcome), ensure_ascii=False, sort_keys=True))

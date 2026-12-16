@@ -8,21 +8,39 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from finscope.api.deps import get_repository, get_settings
+from finscope.api.deps import (
+    get_current_user,
+    get_redis,
+    get_repository,
+    get_settings,
+    require_admin,
+)
 from finscope.api.routers.stocks import _canonical_ts_code
 from finscope.api.schemas.actions import ActionOutcomeDTO
 from finscope.api.schemas.common import ApiEnvelope
 from finscope.api.schemas.market_rankings import MarketRankingsDTO
 from finscope.config import Settings
+from finscope.infra.redis_client import RedisService
 from finscope.services.actions import ActionService
+from finscope.services.auth import AuthError, CurrentUser
 from finscope.services.csi300_cache_refresh import Csi300CacheRefreshService
-from finscope.storage import Csi300CacheRefreshLeaseActiveError, SQLiteRepository
+from finscope.storage import (
+    DEFAULT_LOCAL_USER_ID,
+    Csi300CacheRefreshLeaseActiveError,
+    SQLiteRepository,
+)
 
 
 router = APIRouter(tags=["actions"])
 
 
-def _actions(request: Request, repository: SQLiteRepository, settings: Settings) -> ActionService:
+def _actions(
+    request: Request,
+    repository: SQLiteRepository,
+    settings: Settings,
+    *,
+    user_id: str = DEFAULT_LOCAL_USER_ID,
+) -> ActionService:
     """Allow tests/hosts to inject a safe adapter without provider creation at GET time."""
 
     supplied = getattr(request.app.state, "action_service", None)
@@ -31,8 +49,8 @@ def _actions(request: Request, repository: SQLiteRepository, settings: Settings)
     from finscope.services.runtime_settings import resolve_effective_settings
 
     base_settings = getattr(request.app.state, "base_env_settings", settings)
-    effective, _, _ = resolve_effective_settings(base_settings, repository)
-    return ActionService(repository, effective)
+    effective, _, _ = resolve_effective_settings(base_settings, repository, user_id=user_id)
+    return ActionService(repository, effective, user_id=user_id)
 
 
 def _outcome_or_not_found(outcome) -> ApiEnvelope[ActionOutcomeDTO]:
@@ -86,6 +104,7 @@ def _dispatch_csi300_run(service: Csi300CacheRefreshService, run_id: str) -> Non
 @router.post("/scans/cache", response_model=ApiEnvelope[ActionOutcomeDTO])
 def run_cache_scan(
     request: Request,
+    _: CurrentUser = Depends(require_admin),
     repository: SQLiteRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
 ) -> ApiEnvelope[ActionOutcomeDTO]:
@@ -95,6 +114,7 @@ def run_cache_scan(
 @router.post("/scans/cache/recompute", response_model=ApiEnvelope[ActionOutcomeDTO])
 def recompute_cache_scores(
     request: Request,
+    _: CurrentUser = Depends(require_admin),
     repository: SQLiteRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
 ) -> ApiEnvelope[ActionOutcomeDTO]:
@@ -104,6 +124,7 @@ def recompute_cache_scores(
 @router.post("/scans/csi300/refresh", response_model=ApiEnvelope[ActionOutcomeDTO])
 def start_csi300_refresh(
     request: Request,
+    _: CurrentUser = Depends(require_admin),
     repository: SQLiteRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
 ) -> ApiEnvelope[ActionOutcomeDTO]:
@@ -133,6 +154,7 @@ def start_csi300_refresh(
 def resume_csi300_refresh(
     run_id: str,
     request: Request,
+    _: CurrentUser = Depends(require_admin),
     repository: SQLiteRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
 ) -> ApiEnvelope[ActionOutcomeDTO]:
@@ -169,6 +191,7 @@ def resume_csi300_refresh(
 def stop_csi300_refresh(
     run_id: str,
     request: Request,
+    _: CurrentUser = Depends(require_admin),
     repository: SQLiteRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
 ) -> ApiEnvelope[ActionOutcomeDTO]:
@@ -189,6 +212,7 @@ def stop_csi300_refresh(
 
 @router.get("/market-rankings", response_model=ApiEnvelope[MarketRankingsDTO])
 def get_market_rankings(
+    _: CurrentUser = Depends(get_current_user),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[MarketRankingsDTO]:
     """Read the retained local ranking cache; never calls AKShare or an LLM."""
@@ -217,6 +241,7 @@ def get_market_rankings(
 @router.post("/market-rankings/refresh", response_model=ApiEnvelope[ActionOutcomeDTO])
 def refresh_market_rankings(
     request: Request,
+    _: CurrentUser = Depends(require_admin),
     repository: SQLiteRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
 ) -> ApiEnvelope[ActionOutcomeDTO]:
@@ -229,10 +254,15 @@ def refresh_market_rankings(
 def refresh_stock(
     ts_code: str,
     request: Request,
+    user: CurrentUser = Depends(get_current_user),
     repository: SQLiteRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
 ) -> ApiEnvelope[ActionOutcomeDTO]:
-    return _outcome_or_not_found(_actions(request, repository, settings).refresh_stock(_canonical_ts_code(ts_code)))
+    return _outcome_or_not_found(
+        _actions(request, repository, settings, user_id=user.user_id).refresh_stock(
+            _canonical_ts_code(ts_code)
+        )
+    )
 
 
 @router.post("/stocks/{ts_code}/intraday-bars/refresh", response_model=ApiEnvelope[ActionOutcomeDTO])
@@ -241,13 +271,14 @@ def refresh_intraday_bars(
     request: Request,
     period: str = Query(default="5", pattern=r"^(1|5|15|30|60)$"),
     session_date: date | None = Query(default=None),
+    user: CurrentUser = Depends(get_current_user),
     repository: SQLiteRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
 ) -> ApiEnvelope[ActionOutcomeDTO]:
     """The sole browser route allowed to request and cache AKShare intraday data."""
 
     return _outcome_or_not_found(
-        _actions(request, repository, settings).refresh_intraday(
+        _actions(request, repository, settings, user_id=user.user_id).refresh_intraday(
             _canonical_ts_code(ts_code), period=period, session_date=session_date,
         )
     )
@@ -257,6 +288,7 @@ def refresh_intraday_bars(
 def trigger_market_warmup(
     request: Request,
     force: bool = Query(default=False),
+    _: CurrentUser = Depends(require_admin),
     repository: SQLiteRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
 ) -> ApiEnvelope[ActionOutcomeDTO]:
@@ -265,6 +297,24 @@ def trigger_market_warmup(
     from finscope.services.actions import ActionOutcome
 
     coordinator = getattr(request.app.state, "warmup_coordinator", None)
+    if coordinator is None and settings.task_backend == "celery":
+        from finscope.workers.tasks import run_market_warmup_task
+
+        task = run_market_warmup_task.apply_async(
+            kwargs={"force": force}, queue="market.scheduled",
+        )
+        return _outcome_or_not_found(
+            ActionOutcome(
+                "market_warmup",
+                "queued",
+                details={
+                    "state": "syncing",
+                    "stage": "queued",
+                    "stage_label": "已投递后台全市场预热队列",
+                    "task_id": str(getattr(task, "id", "")),
+                },
+            )
+        )
     if coordinator is None:
         from finscope.services.fast_market_sync import WarmupCoordinator
 
@@ -286,6 +336,7 @@ def _persist_research_failure_notification(
     ts_code: str,
     stock_name: str,
     error_code: str | None,
+    user_id: str = DEFAULT_LOCAL_USER_ID,
 ) -> str | None:
     """Persist one actionable failure notice in the Notification Center."""
 
@@ -300,6 +351,7 @@ def _persist_research_failure_notification(
             title=f"简报未完成 · {short_title}",
             body=f"{label}：{detail}原有评分卡与缓存未被修改。",
             dedupe_key=f"research-failed:{job_id}",
+            user_id=user_id,
         )
         return str(notice.notification_id)
     except Exception:
@@ -313,6 +365,7 @@ def _run_async_research_job(
     stock_name: str = "",
     repository: SQLiteRepository,
     action_service: ActionService,
+    user_id: str = DEFAULT_LOCAL_USER_ID,
 ) -> None:
     try:
         repository.update_research_job(
@@ -340,6 +393,7 @@ def _run_async_research_job(
                 ts_code=ts_code,
                 stock_name=stock_name,
                 error_code=resolved_error_code,
+                user_id=user_id,
             )
             repository.update_research_job(
                 job_id,
@@ -357,6 +411,7 @@ def _run_async_research_job(
                 ts_code=ts_code,
                 stock_name=stock_name,
                 error_code="research_failed",
+                user_id=user_id,
             )
             repository.update_research_job(
                 job_id,
@@ -375,11 +430,13 @@ def generate_research(
     ts_code: str,
     request: Request,
     async_mode: bool = Query(default=False),
+    user: CurrentUser = Depends(get_current_user),
     repository: SQLiteRepository = Depends(get_repository),
     settings: Settings = Depends(get_settings),
+    redis: RedisService = Depends(get_redis),
 ) -> ApiEnvelope[ActionOutcomeDTO]:
     code = _canonical_ts_code(ts_code)
-    actions = _actions(request, repository, settings)
+    actions = _actions(request, repository, settings, user_id=user.user_id)
     if not async_mode:
         return _outcome_or_not_found(actions.generate_research(code))
 
@@ -388,31 +445,66 @@ def generate_research(
     # Verify security exists before queuing
     security = None
     try:
-        security = repository.get_watchlist_entry(code)
+        security = repository.get_watchlist_entry(code, user_id=user.user_id)
     except KeyError:
         security = repository.get_security(code)
     if security is None:
         raise HTTPException(status_code=404)
-    if getattr(request.app.state, "action_service", None) is None and not actions.settings.can_use_llm:
+    has_injected_service = getattr(request.app.state, "action_service", None) is not None
+    if not has_injected_service and not actions.settings.can_use_llm:
         return _outcome_or_not_found(ActionOutcome("research", "unavailable", "llm_not_configured"))
+
+    active_count = repository.count_active_research_jobs(user_id=user.user_id)
+    if active_count >= settings.max_concurrent_jobs_per_user:
+        raise AuthError(
+            "too_many_active_jobs",
+            f"当前已有 {active_count} 个深度简报任务正在执行，请等待完成后再提交。",
+            status_code=429,
+        )
 
     job = repository.create_research_job(
         job_id=f"research-job-{uuid4().hex[:12]}",
         ts_code=code,
         name=security.name,
+        user_id=user.user_id,
     )
-    Thread(
-        target=_run_async_research_job,
-        kwargs={
-            "job_id": job.job_id,
-            "ts_code": code,
-            "stock_name": security.name,
-            "repository": repository,
-            "action_service": actions,
-        },
-        daemon=True,
-        name=f"finscope-research-{job.job_id[:16]}",
-    ).start()
+
+    if settings.task_backend == "celery" and not has_injected_service:
+        from finscope.workers.tasks import run_research_job_task
+
+        run_research_job_task.apply_async(
+            kwargs={
+                "job_id": job.job_id,
+                "user_id": user.user_id,
+                "ts_code": code,
+                "stock_name": security.name,
+            },
+            queue="llm.research",
+        )
+    else:
+        def _thread_runner() -> None:
+            _run_async_research_job(
+                job_id=job.job_id,
+                ts_code=code,
+                stock_name=security.name,
+                repository=repository,
+                action_service=actions,
+                user_id=user.user_id,
+            )
+            try:
+                latest = repository.get_research_job(job.job_id, user_id=user.user_id)
+                if latest is not None:
+                    from finscope.services.read_models import research_job_dto
+
+                    redis.publish_job_event(job.job_id, research_job_dto(latest))
+            except Exception:
+                pass
+
+        Thread(
+            target=_thread_runner,
+            daemon=True,
+            name=f"finscope-research-{job.job_id[:16]}",
+        ).start()
     return _outcome_or_not_found(
         ActionOutcome(
             "research",

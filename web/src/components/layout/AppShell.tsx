@@ -1,8 +1,10 @@
 import { useEffect, type ReactNode } from 'react'
-import { BellOutlined } from '@ant-design/icons'
-import { useQuery } from '@tanstack/react-query'
-import { Badge, Button, Popover, Tag } from 'antd'
-import { Link, NavLink, useLocation } from 'react-router-dom'
+import { BellOutlined, LogoutOutlined, SettingOutlined } from '@ant-design/icons'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Badge, Button, Dropdown, Popover, Tag, type MenuProps } from 'antd'
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom'
+import { logoutSession } from '../../api/auth'
+import { useAuthStore } from '../../app/authStore'
 import { dataAdapter, getDataAdapter } from '../../app/dataBoundary'
 import { useUiStore } from '../../app/uiStore'
 import { NotificationPopover } from '../notifications/NotificationPopover'
@@ -26,10 +28,62 @@ function FinScopeBrandMark() {
 
 export function AppShell({ title, children }: AppShellProps) {
   const location = useLocation()
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const authRequired = useAuthStore((state) => state.authRequired)
+  const user = useAuthStore((state) => state.user)
+  const clearSession = useAuthStore((state) => state.clearSession)
   const unreadNotificationCount = useUiStore((state) => state.unreadNotificationCount)
   const setUnreadNotificationCount = useUiStore((state) => state.setUnreadNotificationCount)
   const developmentDataNotice = getDataAdapter().developmentDataNotice
   const isOverviewRoute = location.pathname === '/' || location.pathname === '/candidates'
+
+  const handleLogout = async () => {
+    try {
+      await logoutSession()
+    } catch {
+      // Clear local session regardless of network response.
+    }
+    clearSession()
+    queryClient.clear()
+    navigate('/login', { replace: true })
+  }
+
+  const userInitials = user
+    ? (user.display_name.trim() || user.email).slice(0, 2).toUpperCase()
+    : 'FS'
+
+  const accountMenuItems: MenuProps['items'] = user
+    ? [
+        {
+          key: 'profile',
+          disabled: true,
+          label: (
+            <div className="account-menu__header">
+              <strong>{user.display_name}</strong>
+              <small>{user.email}</small>
+              <Tag color={user.role === 'admin' ? 'green' : 'blue'} style={{ marginTop: 4 }}>
+                {user.role === 'admin' ? '管理员' : '内测用户'}
+              </Tag>
+            </div>
+          ),
+        },
+        { type: 'divider' },
+        {
+          key: 'settings',
+          icon: <SettingOutlined />,
+          label: '系统设置',
+          onClick: () => navigate('/settings'),
+        },
+        {
+          key: 'logout',
+          icon: <LogoutOutlined />,
+          danger: true,
+          label: '退出登录',
+          onClick: () => { void handleLogout() },
+        },
+      ]
+    : []
 
   const notificationsQuery = useQuery({
     queryKey: ['notifications'],
@@ -92,9 +146,17 @@ export function AppShell({ title, children }: AppShellProps) {
               </Popover>
             </Badge>
 
-            <Link to="/settings" className="obsidian-avatar-btn" aria-label="快捷设置">
-              <span>FS</span>
-            </Link>
+            {authRequired && user ? (
+              <Dropdown menu={{ items: accountMenuItems }} trigger={['click']} placement="bottomRight">
+                <button type="button" className="obsidian-avatar-btn" aria-label="账号菜单">
+                  <span>{userInitials}</span>
+                </button>
+              </Dropdown>
+            ) : (
+              <Link to="/settings" className="obsidian-avatar-btn" aria-label="快捷设置">
+                <span>FS</span>
+              </Link>
+            )}
           </div>
         </div>
       </header>

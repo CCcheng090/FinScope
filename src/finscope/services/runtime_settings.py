@@ -12,6 +12,26 @@ import time
 from typing import Any
 
 from finscope.config import Settings
+from finscope.storage.crypto import decrypt_secret, encrypt_secret, is_encrypted_secret
+
+
+DEFAULT_LOCAL_USER_ID = "local-owner"
+GLOBAL_ONLY_SETTINGS_KEYS = frozenset({"tushare_token", "scoring_strategy_id"})
+USER_SCOPED_SETTINGS_KEYS = frozenset(
+    {
+        "llm_enabled",
+        "llm_base_url",
+        "llm_model",
+        "llm_api_key",
+        "llm_timeout_seconds",
+        "llm_max_tokens",
+        "llm_thinking_mode",
+        "llm_debate_rounds",
+        "agent_strategy_pack_id",
+        "agent_role_overrides_json",
+        "agent_custom_strategy_packs_json",
+    }
+)
 
 
 LLM_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
@@ -244,22 +264,120 @@ def merge_settings_with_overrides(base: Settings, overrides: dict[str, str]) -> 
     )
 
 
+def encrypt_user_api_key(
+    raw_key: str,
+    *,
+    settings: Settings,
+    user_id: str = DEFAULT_LOCAL_USER_ID,
+) -> str:
+    """Encrypt a user's BYOK API key with AES-256-GCM when a master key is configured."""
+
+    cleaned = raw_key.strip()
+    if not cleaned:
+        return ""
+    if settings.master_encryption_key:
+        return encrypt_secret(
+            cleaned,
+            master_key=settings.master_encryption_key,
+            aad=f"{user_id}:llm_api_key",
+        )
+    if settings.auth_required:
+        raise ValueError("FINSCOPE_MASTER_ENCRYPTION_KEY is required when auth is enabled")
+    return cleaned
+
+
+def decrypt_user_api_key(
+    stored_value: str | None,
+    *,
+    settings: Settings,
+    user_id: str = DEFAULT_LOCAL_USER_ID,
+) -> str | None:
+    """Decrypt an AES-256-GCM BYOK secret or return legacy local plaintext."""
+
+    if stored_value is None:
+        return None
+    cleaned = stored_value.strip()
+    if not cleaned:
+        return None
+    if is_encrypted_secret(cleaned):
+        if not settings.master_encryption_key:
+            return None
+        try:
+            return decrypt_secret(
+                cleaned,
+                master_key=settings.master_encryption_key,
+                aad=f"{user_id}:llm_api_key",
+            )
+        except ValueError:
+            return None
+    return cleaned
+
+
 def resolve_effective_settings(
     base: Settings,
     repository: Any | None,
+    *,
+    user_id: str = DEFAULT_LOCAL_USER_ID,
 ) -> tuple[Settings, dict[str, str], datetime | None]:
-    """Read persisted overrides safely (read-only compatible) and merge over base settings."""
+    """Read persisted global + per-user overrides safely and merge over base settings.
+
+    For real multi-tenant users (``user_id != DEFAULT_LOCAL_USER_ID``), pure BYOK
+    isolation is strictly enforced: LLM settings and API keys come exclusively from
+    ``user_settings`` (never inherited from ``.env`` or another user), while global
+    ``tushare_token`` and ``scoring_strategy_id`` come from ``runtime_settings``.
+    """
 
     if repository is None:
+        if user_id != DEFAULT_LOCAL_USER_ID:
+            return replace(base, llm_api_key=None, llm_enabled=False), {}, None
         return base, {}, None
-    getter = getattr(repository, "get_runtime_settings", None)
-    if not callable(getter):
-        return base, {}, None
-    try:
-        overrides, updated_at = getter()
-    except Exception:
-        return base, {}, None
-    return merge_settings_with_overrides(base, overrides), overrides, updated_at
+
+    global_overrides: dict[str, str] = {}
+    global_updated_at: datetime | None = None
+    global_getter = getattr(repository, "get_runtime_settings", None)
+    if callable(global_getter):
+        try:
+            global_overrides, global_updated_at = global_getter()
+        except Exception:
+            global_overrides, global_updated_at = {}, None
+
+    user_overrides: dict[str, str] = {}
+    user_updated_at: datetime | None = None
+    user_getter = getattr(repository, "get_user_settings", None)
+    if callable(user_getter):
+        try:
+            user_overrides, user_updated_at = user_getter(user_id)
+        except Exception:
+            user_overrides, user_updated_at = {}, None
+
+    is_multi_tenant_user = user_id != DEFAULT_LOCAL_USER_ID
+    if is_multi_tenant_user:
+        merged_overrides: dict[str, str] = {
+            k: v for k, v in global_overrides.items() if k in GLOBAL_ONLY_SETTINGS_KEYS
+        }
+        merged_overrides.update(
+            {k: v for k, v in user_overrides.items() if k in USER_SCOPED_SETTINGS_KEYS}
+        )
+        effective_base = replace(base, llm_api_key=None, llm_enabled=False)
+    else:
+        merged_overrides = {**global_overrides, **user_overrides}
+        effective_base = base
+
+    if "llm_api_key" in merged_overrides:
+        decrypted = decrypt_user_api_key(
+            merged_overrides["llm_api_key"],
+            settings=base,
+            user_id=user_id,
+        )
+        merged_overrides["llm_api_key"] = decrypted or ""
+
+    updated_candidates = [dt for dt in (global_updated_at, user_updated_at) if dt is not None]
+    updated_at = max(updated_candidates) if updated_candidates else None
+    return (
+        merge_settings_with_overrides(effective_base, merged_overrides),
+        merged_overrides,
+        updated_at,
+    )
 
 
 def _credential_source(
@@ -284,6 +402,8 @@ def build_runtime_config_projection(
     effective: Settings,
     overrides: dict[str, str],
     updated_at: datetime | None,
+    include_tushare: bool = True,
+    user_is_multi_tenant: bool = False,
 ) -> dict[str, Any]:
     """Build a strictly masked DTO payload safe for GET/POST API responses."""
 
@@ -296,7 +416,7 @@ def build_runtime_config_projection(
         "llm_api_key_source": _credential_source(
             key="llm_api_key",
             overrides=overrides,
-            env_value=base.llm_api_key,
+            env_value=None if user_is_multi_tenant else base.llm_api_key,
             effective_value=effective.llm_api_key,
         ),
         "llm_timeout_seconds": effective.llm_timeout_seconds,
@@ -305,13 +425,17 @@ def build_runtime_config_projection(
         "llm_debate_rounds": effective.llm_debate_rounds,
         "agent_strategy_pack_id": effective.agent_strategy_pack_id,
         "scoring_strategy_id": effective.scoring_strategy_id,
-        "has_tushare_token": effective.has_tushare_token,
-        "tushare_token_masked": mask_secret(effective.tushare_token),
-        "tushare_token_source": _credential_source(
-            key="tushare_token",
-            overrides=overrides,
-            env_value=base.tushare_token,
-            effective_value=effective.tushare_token,
+        "has_tushare_token": effective.has_tushare_token if include_tushare else False,
+        "tushare_token_masked": mask_secret(effective.tushare_token) if include_tushare else None,
+        "tushare_token_source": (
+            _credential_source(
+                key="tushare_token",
+                overrides=overrides,
+                env_value=base.tushare_token,
+                effective_value=effective.tushare_token,
+            )
+            if include_tushare
+            else "unset"
         ),
         "updated_at": updated_at.isoformat() if updated_at is not None else None,
         "presets": list(LLM_PROVIDER_PRESETS),

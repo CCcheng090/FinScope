@@ -1,12 +1,15 @@
-"""SQLite-backed local cache for market data and synchronization metadata."""
+"""Dual-engine storage layer (local SQLite & production PostgreSQL 16)."""
 
+from .factory import create_repository
 from .sqlite import (
+    DEFAULT_LOCAL_USER_ID,
     ArchivedResearchRun,
     Csi300CacheRefreshItem,
     Csi300CacheRefreshLeaseActiveError,
     Csi300CacheRefreshRun,
     Csi300UniverseStatus,
     HotStockItem,
+    InviteCodeRecord,
     MarketRankingItem,
     MarketRankingsCache,
     Notification,
@@ -17,10 +20,30 @@ from .sqlite import (
     ScreenerSnapshotRow,
     SQLiteRepository,
     SyncRun,
+    UserRecord,
+    UserSessionRecord,
 )
 
 __all__ = [
-    "ArchivedResearchRun", "Csi300CacheRefreshItem", "Csi300CacheRefreshLeaseActiveError", "Csi300CacheRefreshRun", "Csi300UniverseStatus",
-    "HotStockItem", "MarketRankingItem", "MarketRankingsCache", "Notification", "ResearchJob", "ResearchRunInputSnapshot",
-    "ScheduledScanRun", "ScreenerPage", "ScreenerSnapshotRow", "SQLiteRepository", "SyncRun",
+    "DEFAULT_LOCAL_USER_ID",
+    "ArchivedResearchRun",
+    "Csi300CacheRefreshItem",
+    "Csi300CacheRefreshLeaseActiveError",
+    "Csi300CacheRefreshRun",
+    "Csi300UniverseStatus",
+    "HotStockItem",
+    "InviteCodeRecord",
+    "MarketRankingItem",
+    "MarketRankingsCache",
+    "Notification",
+    "ResearchJob",
+    "ResearchRunInputSnapshot",
+    "ScheduledScanRun",
+    "ScreenerPage",
+    "ScreenerSnapshotRow",
+    "SQLiteRepository",
+    "SyncRun",
+    "UserRecord",
+    "UserSessionRecord",
+    "create_repository",
 ]

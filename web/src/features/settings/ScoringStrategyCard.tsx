@@ -37,7 +37,7 @@ function downloadScoringJson(strategy: ScoringStrategy) {
   URL.revokeObjectURL(url)
 }
 
-export function ScoringStrategyCard({ data }: { data: ScoringStrategies }) {
+export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringStrategies; canMutate?: boolean }) {
   const queryClient = useQueryClient()
   const [messageApi, contextHolder] = message.useMessage()
   const [selectedId, setSelectedId] = useState(data.active_strategy_id)
@@ -163,17 +163,19 @@ export function ScoringStrategyCard({ data }: { data: ScoringStrategies }) {
             >
               影子对比预览（不改线上）
             </Button>
-            <Button
-              type="primary"
-              icon={<CheckCircleOutlined aria-hidden="true" />}
-              loading={activateMutation.isPending}
-              disabled={!selected || selected.strategy_id === data.active_strategy_id}
-              onClick={() => {
-                if (selected) activateMutation.mutate(selected.strategy_id)
-              }}
-            >
-              激活策略并重算全市场
-            </Button>
+            {canMutate ? (
+              <Button
+                type="primary"
+                icon={<CheckCircleOutlined aria-hidden="true" />}
+                loading={activateMutation.isPending}
+                disabled={!selected || selected.strategy_id === data.active_strategy_id}
+                onClick={() => {
+                  if (selected) activateMutation.mutate(selected.strategy_id)
+                }}
+              >
+                激活策略并重算全市场
+              </Button>
+            ) : null}
             {selected ? (
               <Button
                 icon={<DownloadOutlined aria-hidden="true" />}
@@ -182,12 +184,14 @@ export function ScoringStrategyCard({ data }: { data: ScoringStrategies }) {
                 导出策略 JSON
               </Button>
             ) : null}
-            <Button
-              icon={<UploadOutlined aria-hidden="true" />}
-              onClick={() => setImportOpen(true)}
-            >
-              导入新策略 JSON
-            </Button>
+            {canMutate ? (
+              <Button
+                icon={<UploadOutlined aria-hidden="true" />}
+                onClick={() => setImportOpen(true)}
+              >
+                导入新策略 JSON
+              </Button>
+            ) : null}
           </Space>
         </div>
 

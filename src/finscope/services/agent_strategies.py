@@ -24,6 +24,7 @@ from finscope.agents.strategy_models import (
 
 PRESETS_DIR = Path(__file__).resolve().parents[1] / "agents" / "presets"
 DEFAULT_AGENT_STRATEGY_PACK_ID = "institutional_balanced"
+DEFAULT_LOCAL_USER_ID = "local-owner"
 
 _KEY_ACTIVE_PACK = "agent_strategy_pack_id"
 _KEY_ROLE_OVERRIDES = "agent_role_overrides_json"
@@ -58,21 +59,49 @@ def load_builtin_agent_strategy_packs() -> dict[str, AgentStrategyPack]:
 class AgentStrategyService:
     """Manage built-in & custom Agent strategy packs independently of API keys."""
 
-    def __init__(self, repository: Any | None = None) -> None:
+    def __init__(
+        self, repository: Any | None = None, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+    ) -> None:
         self.repository = repository
+        self.user_id = user_id or DEFAULT_LOCAL_USER_ID
         self._builtin_packs = load_builtin_agent_strategy_packs()
 
     def _read_runtime_overrides(self) -> dict[str, str]:
         if self.repository is None:
             return {}
+        if self.user_id != DEFAULT_LOCAL_USER_ID:
+            user_getter = getattr(self.repository, "get_user_settings", None)
+            if callable(user_getter):
+                try:
+                    overrides, _ = user_getter(self.user_id)
+                    return dict(overrides)
+                except Exception:
+                    return {}
+            return {}
+        merged: dict[str, str] = {}
         getter = getattr(self.repository, "get_runtime_settings", None)
-        if not callable(getter):
-            return {}
-        try:
-            overrides, _ = getter()
-            return dict(overrides)
-        except Exception:
-            return {}
+        if callable(getter):
+            try:
+                overrides, _ = getter()
+                merged.update(overrides)
+            except Exception:
+                pass
+        user_getter = getattr(self.repository, "get_user_settings", None)
+        if callable(user_getter):
+            try:
+                user_overrides, _ = user_getter(self.user_id)
+                merged.update(user_overrides)
+            except Exception:
+                pass
+        return merged
+
+    def _write_overrides(self, updates: dict[str, str | None]) -> None:
+        if self.repository is None:
+            raise RuntimeError("Repository is required to persist agent strategies")
+        if self.user_id != DEFAULT_LOCAL_USER_ID:
+            self.repository.set_user_settings(self.user_id, updates)
+            return
+        self.repository.set_runtime_settings(updates)
 
     def _load_custom_packs(self, overrides: dict[str, str]) -> dict[str, AgentStrategyPack]:
         raw_text = overrides.get(_KEY_CUSTOM_PACKS, "").strip()
@@ -225,7 +254,7 @@ class AgentStrategyService:
             updates[_KEY_ROLE_OVERRIDES] = json.dumps(validated, ensure_ascii=False)
 
         if updates:
-            self.repository.set_runtime_settings(updates)
+            self._write_overrides(updates)
         return self.build_projection(fallback_pack_id=pack_id)
 
     def import_pack(
@@ -256,7 +285,7 @@ class AgentStrategyService:
         updates: dict[str, str | None] = {_KEY_CUSTOM_PACKS: serialized}
         if activate:
             updates[_KEY_ACTIVE_PACK] = pack.pack_id
-        self.repository.set_runtime_settings(updates)
+        self._write_overrides(updates)
         return self.build_projection()
 
     def export_pack(self, pack_id: str | None = None) -> dict[str, Any]:
@@ -281,7 +310,7 @@ class AgentStrategyService:
 
         if self.repository is None:
             raise RuntimeError("Repository is required to reset agent strategies")
-        self.repository.set_runtime_settings({
+        self._write_overrides({
             _KEY_ACTIVE_PACK: DEFAULT_AGENT_STRATEGY_PACK_ID,
             _KEY_ROLE_OVERRIDES: None,
         })

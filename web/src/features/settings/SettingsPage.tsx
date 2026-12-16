@@ -27,7 +27,9 @@ import {
   updateRuntimeConfig,
 } from '../../api/operations'
 import { AgentStrategyCard } from './AgentStrategyCard'
+import { InviteCodesCard } from './InviteCodesCard'
 import { ScoringStrategyCard } from './ScoringStrategyCard'
+import { useAuthStore } from '../../app/authStore'
 import { dataAdapter } from '../../app/dataBoundary'
 import { AppShell } from '../../components/layout/AppShell'
 import { DataState } from '../../components/ui/DataState'
@@ -471,6 +473,10 @@ function TushareConfigCard({ config }: { config: RuntimeConfig }) {
 }
 
 export function SettingsPage() {
+  const authRequired = useAuthStore((state) => state.authRequired)
+  const user = useAuthStore((state) => state.user)
+  const isAdmin = !authRequired || user?.role === 'admin'
+
   const health = useQuery({ queryKey: ['health'], queryFn: ({ signal }) => dataAdapter.getHealth(signal), staleTime: 30_000 })
   const latestScan = useQuery({ queryKey: ['latest-scan'], queryFn: ({ signal }) => dataAdapter.getLatestScan(signal), staleTime: 30_000 })
   const runtimeConfig = useQuery({
@@ -519,9 +525,11 @@ export function SettingsPage() {
               <ScoringStrategyCard
                 key={`scoring-${scoringStrategies.data.active_strategy_id}-${scoringStrategies.data.active_fingerprint}`}
                 data={scoringStrategies.data}
+                canMutate={isAdmin}
               />
             ) : null}
-            <TushareConfigCard key={`ts-${configKey}`} config={runtimeConfig.data} />
+            {isAdmin ? <TushareConfigCard key={`ts-${configKey}`} config={runtimeConfig.data} /> : null}
+            {authRequired && user?.role === 'admin' ? <InviteCodesCard /> : null}
           </>
         ) : runtimeConfig.isError ? (
           <Alert
@@ -557,7 +565,13 @@ export function SettingsPage() {
               { key: 'schema', label: 'SQLite Schema', children: health.data.schema_ready ? '已就绪' : '未就绪' },
               { key: 'version', label: '应用版本', children: health.data.app_version },
               { key: 'scan', label: '定时扫描', children: scan ? '已有记录' : '尚无记录' },
-              { key: 'secrets', label: '凭证存储', children: '本地 SQLite（接口仅返回脱敏掩码）' },
+              {
+                key: 'secrets',
+                label: '凭证存储',
+                children: authRequired
+                  ? 'AES-256-GCM 加密存储（按账号独立隔离，接口仅返回脱敏掩码）'
+                  : '本地 SQLite（接口仅返回脱敏掩码）',
+              },
             ]}
           />
         </Card>

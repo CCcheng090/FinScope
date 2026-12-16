@@ -15,7 +15,21 @@ from urllib.parse import urlsplit, urlunsplit
 from finscope.api.schemas.overview import CandidateRiskTone
 from finscope.research.scoring import RATING_LABELS, ResearchScorecard
 from finscope.services.risk_radar import build_risk_radar
-from finscope.storage import ArchivedResearchRun, Notification, ScheduledScanRun, SQLiteRepository
+from finscope.storage import (
+    DEFAULT_LOCAL_USER_ID,
+    ArchivedResearchRun,
+    Notification,
+    ScheduledScanRun,
+    SQLiteRepository,
+)
+
+
+def _call_scoped(fn, *args, user_id: str = DEFAULT_LOCAL_USER_ID, **kwargs):
+    """Pass ``user_id`` to repository methods for non-default tenants."""
+
+    if user_id != DEFAULT_LOCAL_USER_ID:
+        return fn(*args, user_id=user_id, **kwargs)
+    return fn(*args, **kwargs)
 
 
 WATCHLIST_CACHE_SCOPE_LABEL = "已启用自选股真实缓存"
@@ -121,8 +135,15 @@ def _candidate_risk_status(repository: SQLiteRepository, card: ResearchScorecard
     }
 
 
-def overview(repository: SQLiteRepository) -> dict[str, object]:
-    entries = {entry.ts_code: entry for entry in repository.list_watchlist_entries(enabled_only=True)}
+def overview(
+    repository: SQLiteRepository, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+) -> dict[str, object]:
+    entries = {
+        entry.ts_code: entry
+        for entry in _call_scoped(
+            repository.list_watchlist_entries, enabled_only=True, user_id=user_id,
+        )
+    }
     scorecards = _latest_scorecards_by_code(repository)
     def candidate_item(code: str, name: str, card: ResearchScorecard) -> dict[str, object]:
         return {
@@ -202,14 +223,27 @@ def overview(repository: SQLiteRepository) -> dict[str, object]:
         "latest_scheduled_scan": latest_scan(repository),
         "candidates": candidates,
         "csi300_candidates": csi300_candidates,
-        "unread_notifications": {"count": len(repository.list_notifications(unread_only=True))},
+        "unread_notifications": {
+            "count": len(
+                _call_scoped(repository.list_notifications, unread_only=True, user_id=user_id)
+            )
+        },
     }
 
 
-def search_stocks(repository: SQLiteRepository, *, query: str = "", enabled: bool | None = None) -> list[dict[str, object]]:
+def search_stocks(
+    repository: SQLiteRepository,
+    *,
+    query: str = "",
+    enabled: bool | None = None,
+    user_id: str = DEFAULT_LOCAL_USER_ID,
+) -> list[dict[str, object]]:
     """Search only the local directory and watchlist, by code or display name."""
 
-    entries = {entry.ts_code: entry for entry in repository.list_watchlist_entries()}
+    entries = {
+        entry.ts_code: entry
+        for entry in _call_scoped(repository.list_watchlist_entries, user_id=user_id)
+    }
     records = {item.ts_code: item for item in repository.list_security_directory()}
     records.update({item.ts_code: item for item in repository.list_securities()})
     needle = query.strip().lower()
@@ -509,7 +543,9 @@ def _resolve_sources(repository: SQLiteRepository, source_ids: list[str]) -> tup
     return resolved, missing
 
 
-def workbench(repository: SQLiteRepository, ts_code: str) -> dict[str, object]:
+def workbench(
+    repository: SQLiteRepository, ts_code: str, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+) -> dict[str, object]:
     """Assemble a workbench entirely from persisted cache rows using O(1) lookups."""
 
     if hasattr(repository, "get_security"):
@@ -520,7 +556,7 @@ def workbench(repository: SQLiteRepository, ts_code: str) -> dict[str, object]:
     if security is None:
         raise KeyError(ts_code)
     try:
-        wl_entry = repository.get_watchlist_entry(ts_code)
+        wl_entry = _call_scoped(repository.get_watchlist_entry, ts_code, user_id=user_id)
         is_enabled = bool(wl_entry.enabled)
     except KeyError:
         is_enabled = False
@@ -595,7 +631,12 @@ def workbench(repository: SQLiteRepository, ts_code: str) -> dict[str, object]:
     recent_briefs: list[dict[str, object]] = []
     if hasattr(repository, "list_scorecard_research_runs"):
         try:
-            archived_runs = repository.list_scorecard_research_runs(ts_code=ts_code, limit=5)
+            archived_runs = _call_scoped(
+                repository.list_scorecard_research_runs,
+                ts_code=ts_code,
+                limit=5,
+                user_id=user_id,
+            )
         except Exception:
             archived_runs = ()
         for item in archived_runs:
@@ -776,7 +817,9 @@ def _screener_item_dto(row) -> dict[str, object]:
     }
 
 
-def _fallback_screener_rows(repository: SQLiteRepository) -> list[dict[str, object]]:
+def _fallback_screener_rows(
+    repository: SQLiteRepository, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+) -> list[dict[str, object]]:
     """Pure read-only projection when stock_screener_snapshot has not been populated yet."""
 
     securities: dict[str, object] = {
@@ -787,7 +830,10 @@ def _fallback_screener_rows(repository: SQLiteRepository) -> list[dict[str, obje
     if not securities:
         return []
     watchlist_codes = {
-        entry.ts_code for entry in repository.list_watchlist_entries(enabled_only=True)
+        entry.ts_code
+        for entry in _call_scoped(
+            repository.list_watchlist_entries, enabled_only=True, user_id=user_id,
+        )
     }
     csi300_codes = {member.ts_code for member in repository.list_csi300_constituents()}
     scorecards = _latest_scorecards_by_code(repository)
@@ -876,11 +922,13 @@ def screener_page(
     style: str = "balanced",
     page: int = 1,
     page_size: int = 50,
+    user_id: str = DEFAULT_LOCAL_USER_ID,
 ) -> dict[str, object]:
     """Read paginated full-market screener rows from SQLite without side effects."""
 
     style_key = style if style in {"balanced", "momentum", "value"} else "balanced"
-    result = repository.query_screener(
+    result = _call_scoped(
+        repository.query_screener,
         scope=scope,
         query=query,
         industry=industry,
@@ -891,6 +939,7 @@ def screener_page(
         style=style_key,
         page=page,
         page_size=page_size,
+        user_id=user_id,
     )
     if result.summary["total_count"] > 0:
         return {
@@ -904,7 +953,7 @@ def screener_page(
         }
 
     # Read-only fallback for legacy/seeded databases before first warmup
-    all_rows = _fallback_screener_rows(repository)
+    all_rows = _fallback_screener_rows(repository, user_id=user_id)
     industries_set = sorted({str(r["industry_name"]) for r in all_rows if r["industry_name"]})
     bullish_labels = {"强烈看多", "看多", "强烈关注", "适度关注"}
     strong_labels = {"强烈看多", "强烈关注"}

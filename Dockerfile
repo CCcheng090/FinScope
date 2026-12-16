@@ -8,7 +8,14 @@ RUN npm ci
 COPY web ./
 RUN npm run build
 
-FROM python:3.11-slim
+FROM nginx:1.27-alpine AS web-nginx
+
+COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=frontend-builder /web/dist /usr/share/nginx/html
+
+EXPOSE 80
+
+FROM python:3.11-slim AS app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -17,7 +24,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml ./
+COPY pyproject.toml alembic.ini ./
+COPY alembic ./alembic
+COPY scripts ./scripts
 COPY src ./src
 COPY --from=frontend-builder /web/dist ./web/dist
 
