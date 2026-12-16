@@ -1,13 +1,28 @@
-import { render, screen } from '@testing-library/react'
+import { cleanup, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, useParams } from 'react-router-dom'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('../api/auth', () => ({
+  getAuthMode: vi.fn().mockResolvedValue({ auth_required: false, registration_mode: 'invite_only' }),
+  refreshAuthSession: vi.fn().mockRejectedValue(new Error('not used')),
+}))
 
 vi.mock('../features/research/WorkbenchPage', () => ({
   WorkbenchPage: () => <div data-testid="workbench-ts-code">{useParams().tsCode ?? 'ROOT'}</div>,
 }))
 
 import App, { finscopeRoutes } from '../App'
+import { useAuthStore } from './authStore'
+
+beforeEach(() => {
+  useAuthStore.getState().reset()
+})
+
+afterEach(() => {
+  cleanup()
+  useAuthStore.getState().reset()
+})
 
 function renderRoute(initialEntry: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
