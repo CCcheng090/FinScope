@@ -1,4 +1,9 @@
 .env
+.env.*
+!.env.example
+!.env.prod.example
+*.pem
+*.key
 .venv/
 __pycache__/
 *.py[cod]
@@ -11,12 +16,16 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 data/finscope.db
+data/*.db
 data/*.db-wal
 data/*.db-shm
+data/*.sqlite3
 data/cache/
 data/pytest-tmp/
 data/runtime/
 reports/generated/
+output/结课作业_*/
+output/_local_backup_scripts/
 .review_*.sqlite3
 .tmp-*
 

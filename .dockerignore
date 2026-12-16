@@ -1,7 +1,9 @@
 .env
 .env.*
 !.env.example
+!.env.prod.example
 data/
+output/
 *.db
 *.sqlite3
 .git
