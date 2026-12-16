@@ -87,7 +87,12 @@ def _factor_summary(
     scorecard: ResearchScorecard, *, unresolved_source_ids: set[str]
 ) -> str:
     parts: list[str] = []
-    for name in ("fundamental", "valuation", "technical", "event"):
+    base_order = ("fundamental", "valuation", "technical", "event")
+    extra_order = tuple(
+        name for name in scorecard.factor_details
+        if name not in base_order
+    )
+    for name in (*base_order, *extra_order):
         status = scorecard.factor_statuses.get(name)
         status_text = getattr(status, "value", status) or "not_covered"
         score = scorecard.factor_scores.get(name)

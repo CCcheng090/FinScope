@@ -143,6 +143,46 @@ class WatchlistCreateDTO(BaseModel):
     name: str = Field(min_length=1, max_length=80)
 
 
+class WorkbenchTradingProfileDTO(BaseModel):
+    """Deterministic A-share position, liquidity, drawdown, and limit-price facts."""
+
+    model_config = ConfigDict(frozen=True)
+
+    bar_count: int = 0
+    latest_close: float | None = None
+    avg_amount_20d_yuan: float | None = None
+    low_liquidity_2e: bool | None = None
+    chg_5d_pct: float | None = None
+    zone_window_bars: int = 0
+    zone_120d: float | None = None
+    chase_high_warning: bool | None = None
+    risk_window_bars: int = 0
+    ann_vol_pct: float | None = None
+    max_drawdown_pct: float | None = None
+    worst_5d_pct: float | None = None
+    worst_20d_pct: float | None = None
+    next_limit_up: float | None = None
+    next_limit_down: float | None = None
+    limit_ratio: float | None = None
+
+
+class WorkbenchRecentBriefDTO(BaseModel):
+    """Compact summary of an archived AI brief for the current stock."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run_id: str
+    model_name: str
+    prompt_version: str
+    created_at: str
+    snapshot_state: str
+    risk_level: str | None = None
+    final_summary: str
+    verdict_winner: str | None = None
+    verdict_conviction: str | None = None
+    debate_rounds_completed: int | None = None
+
+
 class WorkbenchDTO(BaseModel):
     """Typed browser contract for one cached research workbench."""
 
@@ -159,6 +199,8 @@ class WorkbenchDTO(BaseModel):
     source_statuses: SourceStatusCollectionDTO
     sources: SourceCollectionDTO
     provenance: dict[str, object]
+    trading_profile: WorkbenchTradingProfileDTO | None = None
+    recent_briefs: list[WorkbenchRecentBriefDTO] = Field(default_factory=list)
 
 
 class ScreenerRiskStatusDTO(BaseModel):

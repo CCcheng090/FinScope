@@ -45,11 +45,18 @@ def claim_lineage_violations(assessments: list[AgentAssessment]) -> list[str]:
         if item.claim_id is not None
     ]
     claim_agent = {item.claim_id: agent_name for agent_name, item in all_identified}
-    upstream_ids = {
-        upstream_id
+    claim_round = {
+        item.claim_id: (item.debate_round if item.debate_round is not None else assessment.debate_round)
         for assessment in assessments
         for item in assessment.claim_evidence
-        for upstream_id in item.upstream_claim_ids
+        if item.claim_id is not None
+    }
+    claim_item_map = {item.claim_id: item for _, item in all_identified}
+    upstream_ids = {
+        ref_id
+        for assessment in assessments
+        for item in assessment.claim_evidence
+        for ref_id in (*item.upstream_claim_ids, *item.target_claim_ids)
     }
     unknown_ids = sorted(upstream_ids - set(claim_agent))
     unknown_violation = (
@@ -92,9 +99,9 @@ def claim_lineage_violations(assessments: list[AgentAssessment]) -> list[str]:
 
     graph = {
         item.claim_id: [
-            upstream_id
-            for upstream_id in item.upstream_claim_ids
-            if upstream_id in claim_agent
+            ref_id
+            for ref_id in dict.fromkeys((*item.upstream_claim_ids, *item.target_claim_ids))
+            if ref_id in claim_agent
         ]
         for _, item in all_identified
     }
@@ -135,10 +142,53 @@ def claim_lineage_violations(assessments: list[AgentAssessment]) -> list[str]:
 
     for assessment in lineage_assessments:
         for item in assessment.claim_evidence:
+            effective_round = item.debate_round if item.debate_round is not None else assessment.debate_round
             upstream_agents = {
                 claim_agent.get(upstream_id) for upstream_id in item.upstream_claim_ids
             }
             has_domain = bool(upstream_agents & DOMAIN_AGENT_NAMES)
+
+            if effective_round is not None and assessment.agent_name in {"bull_researcher", "bear_researcher"}:
+                # Adversarial v3 debate lineage contract
+                required_domain_evidence = {
+                    evidence_id
+                    for upstream_id in item.upstream_claim_ids
+                    if claim_agent.get(upstream_id) in DOMAIN_AGENT_NAMES
+                    and upstream_id in claim_item_map
+                    for evidence_id in claim_item_map[upstream_id].evidence_ids
+                }
+                if required_domain_evidence and not required_domain_evidence.issubset(item.evidence_ids):
+                    violations.append(
+                        f"{assessment.agent_name} evidence must include upstream domain evidence"
+                    )
+                if effective_round == 1:
+                    if not has_domain:
+                        violations.append(
+                            f"{assessment.agent_name} opening finding must cite a domain upstream claim"
+                        )
+                else:
+                    opponent = "bear_researcher" if assessment.agent_name == "bull_researcher" else "bull_researcher"
+                    valid_targets = [
+                        tid for tid in item.target_claim_ids
+                        if claim_agent.get(tid) == opponent
+                        and (claim_round.get(tid) or 0) < effective_round
+                    ]
+                    if not valid_targets:
+                        violations.append(
+                            f"{assessment.agent_name} rebuttal must target an earlier-round {opponent} claim"
+                        )
+                    invalid_targets = [
+                        tid for tid in item.target_claim_ids
+                        if claim_agent.get(tid) != opponent
+                        or (claim_round.get(tid) or 0) >= effective_round
+                    ]
+                    if invalid_targets:
+                        violations.append(
+                            f"{assessment.agent_name} target_claim_ids must only reference earlier-round {opponent} claims"
+                        )
+                continue
+
+            # Legacy v2 single-pass Bull -> Bear contract
             if assessment.agent_name == "bull_researcher" and not has_domain:
                 violations.append("Bull finding must cite a domain upstream claim")
             if assessment.agent_name == "bear_researcher" and (
@@ -212,6 +262,12 @@ def invalid_claim_lineage_claim_ids(assessments: list[AgentAssessment]) -> set[s
     ]
     claim_agent = {item.claim_id: agent_name for agent_name, item in identified_entries}
     claim_item = {item.claim_id: item for _, item in identified_entries}
+    claim_round = {
+        item.claim_id: (item.debate_round if item.debate_round is not None else assessment.debate_round)
+        for assessment in assessments
+        for item in assessment.claim_evidence
+        if item.claim_id is not None
+    }
     known_ids = set(claim_agent)
     invalid_ids: set[str] = set()
 
@@ -223,7 +279,7 @@ def invalid_claim_lineage_claim_ids(assessments: list[AgentAssessment]) -> set[s
         if count > 1
     }
     for agent_name, item in entries:
-        if set(item.upstream_claim_ids) - known_ids:
+        if (set(item.upstream_claim_ids) | set(item.target_claim_ids)) - known_ids:
             if item.claim_id is not None:
                 invalid_ids.add(item.claim_id)
         if item.claim_id in duplicate_ids:
@@ -280,10 +336,41 @@ def invalid_claim_lineage_claim_ids(assessments: list[AgentAssessment]) -> set[s
         for item in assessment.claim_evidence:
             if not identified_lineage_mode:
                 continue
+            effective_round = item.debate_round if item.debate_round is not None else assessment.debate_round
             upstream_agents = {
                 claim_agent.get(upstream_id) for upstream_id in item.upstream_claim_ids
             }
             has_domain = bool(upstream_agents & DOMAIN_AGENT_NAMES)
+            if effective_round is not None and assessment.agent_name in {"bull_researcher", "bear_researcher"}:
+                required_evidence = {
+                    evidence_id
+                    for upstream_id in item.upstream_claim_ids
+                    if claim_agent.get(upstream_id) in DOMAIN_AGENT_NAMES
+                    and upstream_id in claim_item
+                    for evidence_id in claim_item[upstream_id].evidence_ids
+                }
+                if required_evidence and not required_evidence.issubset(item.evidence_ids):
+                    if item.claim_id is not None:
+                        invalid_ids.add(item.claim_id)
+                if effective_round == 1:
+                    if not has_domain and item.claim_id is not None:
+                        invalid_ids.add(item.claim_id)
+                else:
+                    opponent = "bear_researcher" if assessment.agent_name == "bull_researcher" else "bull_researcher"
+                    valid_targets = [
+                        tid for tid in item.target_claim_ids
+                        if claim_agent.get(tid) == opponent
+                        and (claim_round.get(tid) or 0) < effective_round
+                    ]
+                    invalid_targets = [
+                        tid for tid in item.target_claim_ids
+                        if claim_agent.get(tid) != opponent
+                        or (claim_round.get(tid) or 0) >= effective_round
+                    ]
+                    if (not valid_targets or invalid_targets) and item.claim_id is not None:
+                        invalid_ids.add(item.claim_id)
+                continue
+
             role_invalid = (
                 assessment.agent_name == "bull_researcher" and not has_domain
             ) or (
@@ -321,7 +408,9 @@ def invalid_claim_lineage_claim_ids(assessments: list[AgentAssessment]) -> set[s
                     invalid_ids.add(item.claim_id)
 
     def depends_on_self(start_id: str, current_id: str, seen: set[str]) -> bool:
-        for upstream_id in claim_item[current_id].upstream_claim_ids:
+        for upstream_id in dict.fromkeys(
+            (*claim_item[current_id].upstream_claim_ids, *claim_item[current_id].target_claim_ids)
+        ):
             if upstream_id == start_id:
                 return True
             if upstream_id in claim_item and upstream_id not in seen:
@@ -337,7 +426,7 @@ def invalid_claim_lineage_claim_ids(assessments: list[AgentAssessment]) -> set[s
     while changed:
         changed = False
         for agent_name, item in entries:
-            if set(item.upstream_claim_ids) & invalid_ids:
+            if (set(item.upstream_claim_ids) | set(item.target_claim_ids)) & invalid_ids:
                 if item.claim_id is not None and item.claim_id not in invalid_ids:
                     invalid_ids.add(item.claim_id)
                     changed = True
@@ -351,6 +440,21 @@ def validate_claim_lineage(brief: ResearchBrief) -> None:
     violations = claim_lineage_violations(brief.assessments)
     if violations:
         raise ValueError(violations[0])
+    verdict = getattr(brief, "debate_verdict", None)
+    if verdict is not None:
+        claim_agent = {
+            item.claim_id: assessment.agent_name
+            for assessment in brief.assessments
+            for item in assessment.claim_evidence
+            if item.claim_id is not None
+        }
+        for issue in verdict.issues:
+            for cid in issue.bull_claim_ids:
+                if claim_agent.get(cid) != "bull_researcher":
+                    raise ValueError(f"debate_verdict bull_claim_id is invalid: {cid}")
+            for cid in issue.bear_claim_ids:
+                if claim_agent.get(cid) != "bear_researcher":
+                    raise ValueError(f"debate_verdict bear_claim_id is invalid: {cid}")
 
 
 def validate_evidence_chain(

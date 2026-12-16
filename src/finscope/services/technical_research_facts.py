@@ -7,13 +7,14 @@ numeric inputs for research while keeping market-data retrieval separate.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from math import isfinite
 from typing import Any, Protocol, Sequence
 
 from finscope.data import DailyBar
 from finscope.models import SourceReference
+from finscope.research.a_share_rules import compute_bar_risk_and_position_metrics
 
 
 @dataclass(frozen=True)
@@ -400,6 +401,32 @@ class TechnicalCoverageFacts:
 
 
 @dataclass(frozen=True)
+class PositionLiquidityFacts:
+    """Verified liquidity (<2亿 trap), 120d zone, 5d gain, and exact next-day limits."""
+
+    avg_amount_20d_yuan: float | None = None
+    low_liquidity_2e: bool | None = None
+    chg_5d_pct: float | None = None
+    zone_window_bars: int = 0
+    zone_120d: float | None = None
+    chase_high_warning: bool | None = None
+    next_limit_up: float | None = None
+    next_limit_down: float | None = None
+    limit_ratio: float | None = None
+
+
+@dataclass(frozen=True)
+class HistoricalRiskFacts:
+    """4-tier historical volatility & drawdown profile from cached daily bars."""
+
+    window_bars: int = 0
+    ann_vol_pct: float | None = None
+    max_drawdown_pct: float | None = None
+    worst_5d_pct: float | None = None
+    worst_20d_pct: float | None = None
+
+
+@dataclass(frozen=True)
 class TechnicalSnapshot:
     as_of: datetime | None
     bar_count: int
@@ -412,6 +439,8 @@ class TechnicalSnapshot:
     money_flow: MoneyFlowFacts
     coverage: TechnicalCoverageFacts
     data_gaps: tuple[str, ...]
+    position_liquidity: PositionLiquidityFacts = field(default_factory=PositionLiquidityFacts)
+    historical_risk: HistoricalRiskFacts = field(default_factory=HistoricalRiskFacts)
 
 
 @dataclass(frozen=True)
@@ -477,6 +506,26 @@ def _technical_snapshot_source(ts_code: str, snapshot: TechnicalSnapshot) -> Sou
     flow_label = "净流入金额" if money.provider == "Tushare" else "主力净流入"
     def number(value: float | None) -> str:
         return f"{value:g}" if value is not None else "未覆盖"
+    def pct(value: float | None) -> str:
+        return f"{value:g}%" if value is not None else "未覆盖"
+    def flag(value: bool | None) -> str:
+        if value is None:
+            return "未覆盖"
+        return "是" if value else "否"
+
+    pos = snapshot.position_liquidity
+    risk = snapshot.historical_risk
+    amount_yi_text = (
+        f"{pos.avg_amount_20d_yuan / 1e8:.2f}亿元"
+        if pos.avg_amount_20d_yuan is not None
+        else "未覆盖"
+    )
+    zone_label = f"近{pos.zone_window_bars}日价格区间分位" if pos.zone_window_bars else "近120日价格区间分位"
+    limit_text = (
+        f"±{int(round(pos.limit_ratio * 100))}%涨停{pos.next_limit_up:.2f}/跌停{pos.next_limit_down:.2f}"
+        if None not in (pos.next_limit_up, pos.next_limit_down, pos.limit_ratio)
+        else "未覆盖"
+    )
     return SourceReference(
         source_id=f"technical-snapshot-{ts_code}-{source_date:%Y%m%d%H%M%S}",
         source_type="market",
@@ -491,6 +540,12 @@ def _technical_snapshot_source(ts_code: str, snapshot: TechnicalSnapshot) -> Sou
             f"5日均量={number(snapshot.volume.average_volume_5d)}手；"
             f"20日均量={number(snapshot.volume.average_volume_20d)}手；"
             f"量比(最新/前5日均量)={number(snapshot.volume.volume_ratio_5d)}；"
+            f"20日估算日均成交额={amount_yi_text}（低于2亿流动性预警={flag(pos.low_liquidity_2e)}）；"
+            f"近5日涨跌幅={pct(pos.chg_5d_pct)}；{zone_label}={number(pos.zone_120d)}"
+            f"（追高过热预警={flag(pos.chase_high_warning)}）；"
+            f"四层历史回撤(近{risk.window_bars}日)=年化波动率{pct(risk.ann_vol_pct)}、"
+            f"最大回撤{pct(risk.max_drawdown_pct)}、最差5日{pct(risk.worst_5d_pct)}、"
+            f"最差20日{pct(risk.worst_20d_pct)}；次日精确涨跌停参考={limit_text}；"
             f"覆盖状态=日线:{snapshot.coverage.daily_bars}、均线:{snapshot.coverage.moving_averages}、"
             f"MACD:{snapshot.coverage.macd}、成交量:{snapshot.coverage.volume}、资金流:{snapshot.coverage.money_flow}；"
             f"资金流覆盖={money.coverage}；{flow_label}={number(money.main_net_inflow)}"
@@ -507,6 +562,7 @@ def build_technical_research_evidence(
     money_flow: MoneyFlowCollection | None = None,
     daily_sources: Sequence[SourceReference] = (),
     unresolved_daily_source_ids: Sequence[str] = (),
+    security_name: str | None = None,
 ) -> TechnicalResearchEvidence:
     """Freeze cache-derived indicators and optional provider flow for one brief.
 
@@ -514,7 +570,9 @@ def build_technical_research_evidence(
     safely represents a provider failure as a gap rather than a neutral flow.
     """
 
-    snapshot = build_technical_snapshot(bars, money_flow=money_flow)
+    snapshot = build_technical_snapshot(
+        bars, money_flow=money_flow, ts_code=ts_code, security_name=security_name,
+    )
     return TechnicalResearchEvidence(
         snapshot=snapshot,
         technical_source=_technical_snapshot_source(ts_code, snapshot),
@@ -572,7 +630,11 @@ def _macd(closes: Sequence[float]) -> MacdFacts:
 
 
 def build_technical_snapshot(
-    bars: Sequence[DailyBar], *, money_flow: MoneyFlowCollection | None = None,
+    bars: Sequence[DailyBar],
+    *,
+    money_flow: MoneyFlowCollection | None = None,
+    ts_code: str | None = None,
+    security_name: str | None = None,
 ) -> TechnicalSnapshot:
     """Build immutable, reproducible technical facts from cached daily bars.
 
@@ -627,6 +689,12 @@ def build_technical_snapshot(
     if money_flow_facts.data_gap:
         gaps.append(money_flow_facts.data_gap)
 
+    metrics = compute_bar_risk_and_position_metrics(
+        ordered,
+        ts_code=ts_code or (ordered[-1].ts_code if ordered else None),
+        security_name=security_name,
+    )
+
     return TechnicalSnapshot(
         as_of=ordered[-1].traded_at if ordered else None,
         bar_count=len(ordered),
@@ -658,4 +726,22 @@ def build_technical_snapshot(
             money_flow_reason=None if money_flow_facts.coverage == "可用" else (money_flow_facts.data_gap or "资金流来源不可用"),
         ),
         data_gaps=tuple(gaps),
+        position_liquidity=PositionLiquidityFacts(
+            avg_amount_20d_yuan=metrics.avg_amount_20d_yuan,
+            low_liquidity_2e=metrics.low_liquidity_2e,
+            chg_5d_pct=metrics.chg_5d_pct,
+            zone_window_bars=metrics.zone_window_bars,
+            zone_120d=metrics.zone_120d,
+            chase_high_warning=metrics.chase_high_warning,
+            next_limit_up=metrics.next_limit_up,
+            next_limit_down=metrics.next_limit_down,
+            limit_ratio=metrics.limit_ratio,
+        ),
+        historical_risk=HistoricalRiskFacts(
+            window_bars=metrics.risk_window_bars,
+            ann_vol_pct=metrics.ann_vol_pct,
+            max_drawdown_pct=metrics.max_drawdown_pct,
+            worst_5d_pct=metrics.worst_5d_pct,
+            worst_20d_pct=metrics.worst_20d_pct,
+        ),
     )

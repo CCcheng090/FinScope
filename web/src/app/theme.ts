@@ -92,6 +92,10 @@ export const finScopeTheme: ThemeConfig = {
       contentBg: '#141924',
       headerBg: '#141924',
     },
+    Notification: {
+      colorBgElevated: 'rgba(19, 24, 35, 0.92)',
+      borderRadiusLG: 18,
+    },
     Descriptions: {
       labelBg: 'rgba(255, 255, 255, 0.03)',
       contentColor: '#f4f7fa',

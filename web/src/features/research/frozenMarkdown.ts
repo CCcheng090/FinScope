@@ -11,9 +11,28 @@ export function frozenRunMarkdown(run: ResearchRunDetail): string {
     if (run.snapshot.unresolved_source_ids.length) lines.push(`- 不可用来源快照：${run.snapshot.unresolved_source_ids.map(markdownText).join('、')}`)
   } else lines.push('- 旧简报未保存评分或证据资料')
   lines.push('', '## 可验证研究结论')
+  const verdict = run.brief.debate_verdict
+  if (verdict) {
+    lines.push('', '### 裁判分议题裁决')
+    lines.push(`- 辩论轮次：${verdict.rounds_completed} 轮（状态：${markdownText(verdict.stopped_reason)}）`)
+    for (const point of verdict.consensus_points) lines.push(`- 共识：${markdownText(point)}`)
+    for (const issue of verdict.issues) {
+      lines.push(`- 议题【${markdownText(issue.topic)}】（裁定：${markdownText(issue.verdict)}）：${markdownText(issue.evidence_assessment)}；观察条件：${markdownText(issue.resolution_condition)}`)
+    }
+    for (const trigger of verdict.key_watch_triggers) lines.push(`- 20日盯盘信号：${markdownText(trigger)}`)
+  }
   for (const assessment of run.brief.assessments) {
-    lines.push(`### ${markdownText(agentLabel(assessment.agent_name))}`, markdownText(assessment.summary))
-    for (const claim of assessment.claims) lines.push(`- ${markdownText(claim)}`)
+    const roundSuffix = assessment.debate_round ? `（第 ${assessment.debate_round} 轮）` : ''
+    lines.push(`### ${markdownText(agentLabel(assessment.agent_name))}${roundSuffix}`, markdownText(assessment.summary))
+    if (assessment.claim_evidence && assessment.claim_evidence.length > 0) {
+      for (const item of assessment.claim_evidence) {
+        const prefix = item.relation ? `[${item.relation}] ` : ''
+        const invalidation = item.invalidation_condition ? `（失效条件：${item.invalidation_condition}）` : ''
+        lines.push(`- ${markdownText(prefix + item.claim + invalidation)}`)
+      }
+    } else {
+      for (const claim of assessment.claims) lines.push(`- ${markdownText(claim)}`)
+    }
     if (assessment.uncertainties.length) lines.push(`- 待验证：${assessment.uncertainties.map(markdownText).join('；')}`)
     lines.push(`- 证据：${assessment.evidence_ids.map(markdownText).join('、') || '未保存证据标识'}`)
   }

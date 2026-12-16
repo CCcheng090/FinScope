@@ -279,10 +279,38 @@ def trigger_market_warmup(
     )
 
 
+def _persist_research_failure_notification(
+    *,
+    repository: SQLiteRepository,
+    job_id: str,
+    ts_code: str,
+    stock_name: str,
+    error_code: str | None,
+) -> str | None:
+    """Persist one actionable failure notice in the Notification Center."""
+
+    try:
+        from finscope.services.runtime_settings import describe_research_error
+
+        short_title, detail = describe_research_error(error_code)
+        label = f"{stock_name}（{ts_code}）" if stock_name else ts_code
+        notice = repository.add_notification(
+            ts_code=ts_code,
+            category="research",
+            title=f"简报未完成 · {short_title}",
+            body=f"{label}：{detail}原有评分卡与缓存未被修改。",
+            dedupe_key=f"research-failed:{job_id}",
+        )
+        return str(notice.notification_id)
+    except Exception:
+        return None
+
+
 def _run_async_research_job(
     *,
     job_id: str,
     ts_code: str,
+    stock_name: str = "",
     repository: SQLiteRepository,
     action_service: ActionService,
 ) -> None:
@@ -305,19 +333,36 @@ def _run_async_research_job(
                 completed_at=datetime.now(),
             )
         else:
+            resolved_error_code = outcome.error_code or outcome.status
+            notification_id = _persist_research_failure_notification(
+                repository=repository,
+                job_id=job_id,
+                ts_code=ts_code,
+                stock_name=stock_name,
+                error_code=resolved_error_code,
+            )
             repository.update_research_job(
                 job_id,
                 status="failed",
                 stage="failed",
-                error_code=outcome.error_code or outcome.status,
+                notification_id=notification_id,
+                error_code=resolved_error_code,
                 completed_at=datetime.now(),
             )
     except Exception:
         try:
+            notification_id = _persist_research_failure_notification(
+                repository=repository,
+                job_id=job_id,
+                ts_code=ts_code,
+                stock_name=stock_name,
+                error_code="research_failed",
+            )
             repository.update_research_job(
                 job_id,
                 status="failed",
                 stage="failed",
+                notification_id=notification_id,
                 error_code="research_failed",
                 completed_at=datetime.now(),
             )
@@ -361,6 +406,7 @@ def generate_research(
         kwargs={
             "job_id": job.job_id,
             "ts_code": code,
+            "stock_name": security.name,
             "repository": repository,
             "action_service": actions,
         },

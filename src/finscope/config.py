@@ -22,8 +22,12 @@ class Settings:
     llm_base_url: str = "https://api.deepseek.com"
     llm_model: str = "deepseek-flash"
     llm_enabled: bool = False
-    llm_timeout_seconds: float = 90.0
-    llm_max_tokens: int = 4096
+    llm_timeout_seconds: float = 180.0
+    llm_max_tokens: int = 8192
+    llm_thinking_mode: str = "auto"
+    llm_debate_rounds: int = 2
+    agent_strategy_pack_id: str = "institutional_balanced"
+    scoring_strategy_id: str = "attention_v3_tv_balanced"
     scheduled_scan_cache_max_age_days: int = 10
     scheduled_scan_stale_lease_minutes: int = 30
     auto_warmup: bool = False
@@ -35,6 +39,14 @@ class Settings:
             or self.scheduled_scan_stale_lease_minutes < 1
         ):
             raise ValueError("scheduled_scan_stale_lease_minutes must be a positive integer")
+        if self.llm_thinking_mode not in {"auto", "enabled", "disabled"}:
+            raise ValueError("llm_thinking_mode must be one of auto, enabled, disabled")
+        if (
+            not isinstance(self.llm_debate_rounds, int)
+            or isinstance(self.llm_debate_rounds, bool)
+            or not 1 <= self.llm_debate_rounds <= 3
+        ):
+            raise ValueError("llm_debate_rounds must be an integer between 1 and 3")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -44,6 +56,13 @@ class Settings:
             auto_warmup = env_name.strip().lower() != "test"
         else:
             auto_warmup = raw_warmup.strip().lower() in {"1", "true", "yes", "on"}
+        raw_thinking = os.getenv("LLM_THINKING_MODE", "auto").strip().lower()
+        thinking_mode = raw_thinking if raw_thinking in {"auto", "enabled", "disabled"} else "auto"
+        try:
+            raw_rounds = int(os.getenv("LLM_DEBATE_ROUNDS", "2"))
+            debate_rounds = min(3, max(1, raw_rounds))
+        except ValueError:
+            debate_rounds = 2
         return cls(
             environment=env_name,
             database_path=Path(
@@ -56,8 +75,18 @@ class Settings:
             llm_model=os.getenv("LLM_MODEL", "deepseek-flash"),
             llm_enabled=os.getenv("FINSCOPE_LLM_ENABLED", "false").strip().lower()
             in {"1", "true", "yes", "on"},
-            llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "90")),
-            llm_max_tokens=int(os.getenv("LLM_MAX_TOKENS", "4096")),
+            llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "180")),
+            llm_max_tokens=int(os.getenv("LLM_MAX_TOKENS", "8192")),
+            llm_thinking_mode=thinking_mode,
+            llm_debate_rounds=debate_rounds,
+            agent_strategy_pack_id=os.getenv(
+                "AGENT_STRATEGY_PACK_ID", "institutional_balanced"
+            ).strip()
+            or "institutional_balanced",
+            scoring_strategy_id=os.getenv(
+                "SCORING_STRATEGY_ID", "attention_v3_tv_balanced"
+            ).strip()
+            or "attention_v3_tv_balanced",
             scheduled_scan_cache_max_age_days=int(
                 os.getenv("SCHEDULED_SCAN_CACHE_MAX_AGE_DAYS", "10")
             ),

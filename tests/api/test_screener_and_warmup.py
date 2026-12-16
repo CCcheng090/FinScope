@@ -163,6 +163,40 @@ def test_non_watchlist_stock_can_open_workbench_and_trigger_async_research(api_c
     assert final_job["run_id"] == "run-300750.SZ"
 
 
+def test_async_research_job_failure_persists_specific_notification(api_client, api_repository) -> None:
+    _seed_screener_data(api_repository)
+
+    class _BalanceFailingActions:
+        def generate_research(self, ts_code: str, *, enrich_if_needed: bool = False) -> ActionOutcome:
+            return ActionOutcome("research", "failed", "llm_insufficient_balance")
+
+    api_client.app.state.action_service = _BalanceFailingActions()
+    post_resp = api_client.post("/api/v1/stocks/300750.SZ/research-runs?async_mode=true")
+    assert post_resp.status_code == 200
+    job_id = post_resp.json()["data"]["details"]["job_id"]
+
+    final_job = None
+    for _ in range(40):
+        poll = api_client.get(f"/api/v1/research-runs/jobs/{job_id}")
+        assert poll.status_code == 200
+        final_job = poll.json()["data"]
+        if final_job["status"] in {"succeeded", "failed"}:
+            break
+        time.sleep(0.05)
+
+    assert final_job is not None
+    assert final_job["status"] == "failed"
+    assert final_job["error_code"] == "llm_insufficient_balance"
+    assert final_job["notification_id"]
+
+    notices = api_client.get("/api/v1/notifications").json()["data"]["items"]
+    matched = [item for item in notices if item["notification_id"] == final_job["notification_id"]]
+    assert len(matched) == 1
+    assert matched[0]["title"] == "简报未完成 · 模型账号余额不足"
+    assert "宁德时代（300750.SZ）" in matched[0]["body"]
+    assert "余额不足" in matched[0]["body"]
+
+
 def test_explicit_warmup_post_dispatches_coordinator(api_client) -> None:
     class _FakeCoordinator:
         def __init__(self) -> None:

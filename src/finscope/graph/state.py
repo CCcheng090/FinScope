@@ -5,7 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import NotRequired, TypedDict
 
-from finscope.models import AgentAssessment, ResearchBrief, RiskLevel, SourceReference, StockEvent
+from finscope.models import (
+    AgentAssessment,
+    DebateVerdict,
+    ResearchBrief,
+    RiskLevel,
+    SourceReference,
+    StockEvent,
+)
 from finscope.research.contracts import ScorecardResearchBoundary
 
 
@@ -17,6 +24,10 @@ class WorkflowState(TypedDict):
     risk_level: NotRequired[RiskLevel]
     evidence_completeness: NotRequired[float]
     final_summary: NotRequired[str]
+    debate_round: NotRequired[int]
+    max_debate_rounds: NotRequired[int]
+    debate_stopped_reason: NotRequired[str]
+    debate_verdict: NotRequired[DebateVerdict | None]
     brief: NotRequired[ResearchBrief]
 
 
@@ -25,6 +36,10 @@ class NodeUpdate(TypedDict, total=False):
     risk_level: RiskLevel
     evidence_completeness: float
     final_summary: str
+    debate_round: int
+    max_debate_rounds: int
+    debate_stopped_reason: str
+    debate_verdict: DebateVerdict | None
     brief: ResearchBrief
 
 

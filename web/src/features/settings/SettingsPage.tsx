@@ -9,6 +9,7 @@ import {
   Input,
   InputNumber,
   Popconfirm,
+  Segmented,
   Space,
   Statistic,
   Switch,
@@ -18,15 +19,19 @@ import {
 } from 'antd'
 import { Link } from 'react-router-dom'
 import {
+  getAgentStrategies,
   getRuntimeConfig,
+  getScoringStrategies,
   testLlmConnection,
   testTushareConnection,
   updateRuntimeConfig,
 } from '../../api/operations'
+import { AgentStrategyCard } from './AgentStrategyCard'
+import { ScoringStrategyCard } from './ScoringStrategyCard'
 import { dataAdapter } from '../../app/dataBoundary'
 import { AppShell } from '../../components/layout/AppShell'
 import { DataState } from '../../components/ui/DataState'
-import type { ConnectionTestResult, CredentialSource, LLMProviderPreset, RuntimeConfig } from '../../types/api'
+import type { ConnectionTestResult, CredentialSource, LLMProviderPreset, RuntimeConfig, ThinkingMode } from '../../types/api'
 
 function displayTime(value: string | null) {
   return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '未记录'
@@ -38,6 +43,19 @@ function sourceLabel(source: CredentialSource): string {
   return '未配置'
 }
 
+const REASONING_MODEL_MARKERS = ['reasoner', 'v4-pro', 'r1', 'qwq', 'thinking', 'o1', 'o3', 'o4', 'qwen3-max', 'glm-z1']
+
+function resolveAutoTokenLimit(model: string, thinkingMode: ThinkingMode, debateRounds: number): number {
+  const rounds = Math.min(3, Math.max(1, debateRounds))
+  const lower = model.trim().toLowerCase()
+  const thinkingActive = thinkingMode === 'enabled'
+    || (thinkingMode === 'auto' && REASONING_MODEL_MARKERS.some((marker) => lower.includes(marker)))
+  if (thinkingActive) {
+    return rounds === 1 ? 12288 : rounds === 2 ? 16384 : 24576
+  }
+  return rounds === 1 ? 6144 : rounds === 2 ? 8192 : 10240
+}
+
 function LlmConfigCard({ config }: { config: RuntimeConfig }) {
   const queryClient = useQueryClient()
   const [messageApi, contextHolder] = message.useMessage()
@@ -46,8 +64,10 @@ function LlmConfigCard({ config }: { config: RuntimeConfig }) {
   const [model, setModel] = useState(config.llm_model)
   const [apiKeyDraft, setApiKeyDraft] = useState('')
   const [timeoutSeconds, setTimeoutSeconds] = useState<number>(config.llm_timeout_seconds)
-  const [maxTokens, setMaxTokens] = useState<number>(config.llm_max_tokens)
+  const [thinkingMode, setThinkingMode] = useState<ThinkingMode>(config.llm_thinking_mode ?? 'auto')
+  const [debateRounds, setDebateRounds] = useState<number>(config.llm_debate_rounds ?? 2)
   const [probeResult, setProbeResult] = useState<ConnectionTestResult | null>(null)
+  const autoTokenLimit = resolveAutoTokenLimit(model, thinkingMode, debateRounds)
 
   const activePreset = config.presets.find(
     (preset) => preset.base_url && baseUrl.trim().replace(/\/+$/, '') === preset.base_url.replace(/\/+$/, ''),
@@ -109,7 +129,8 @@ function LlmConfigCard({ config }: { config: RuntimeConfig }) {
       llm_model: cleanedModel,
       llm_api_key: apiKeyDraft.trim() || undefined,
       llm_timeout_seconds: timeoutSeconds,
-      llm_max_tokens: maxTokens,
+      llm_thinking_mode: thinkingMode,
+      llm_debate_rounds: debateRounds,
     })
   }
 
@@ -136,6 +157,7 @@ function LlmConfigCard({ config }: { config: RuntimeConfig }) {
       extra={
         <Space size={6}>
           <Tag color={config.llm_enabled ? 'green' : 'default'}>{config.llm_enabled ? '已启用' : '已关闭'}</Tag>
+          <Tag className="numeric">自动额度 {autoTokenLimit.toLocaleString()} tok</Tag>
           {config.has_llm_api_key && config.llm_api_key_masked ? (
             <Tag color="blue" icon={<KeyOutlined />}>
               {config.llm_api_key_masked} · {sourceLabel(config.llm_api_key_source)}
@@ -220,28 +242,45 @@ function LlmConfigCard({ config }: { config: RuntimeConfig }) {
             />
           </div>
 
-          <div className="settings-col-3 settings-field">
+          <div className="settings-col-6 settings-field">
             <label htmlFor="settings-llm-timeout" className="settings-field-label">超时（秒）</label>
             <InputNumber
               id="settings-llm-timeout"
               min={5}
-              max={300}
+              max={600}
               value={timeoutSeconds}
               onChange={(value) => { if (typeof value === 'number') setTimeoutSeconds(value) }}
               style={{ width: '100%' }}
             />
           </div>
 
-          <div className="settings-col-3 settings-field">
-            <label htmlFor="settings-llm-max-tokens" className="settings-field-label">最大输出 Token</label>
-            <InputNumber
-              id="settings-llm-max-tokens"
-              min={256}
-              max={32768}
-              step={256}
-              value={maxTokens}
-              onChange={(value) => { if (typeof value === 'number') setMaxTokens(value) }}
-              style={{ width: '100%' }}
+          <div className="settings-col-6 settings-field">
+            <span className="settings-field-label">推理模式（Thinking）</span>
+            <Segmented
+              block
+              aria-label="推理模式"
+              value={thinkingMode}
+              onChange={(val) => setThinkingMode(val as ThinkingMode)}
+              options={[
+                { label: '自动适配', value: 'auto' },
+                { label: '深度推理', value: 'enabled' },
+                { label: '快速关闭', value: 'disabled' },
+              ]}
+            />
+          </div>
+
+          <div className="settings-col-6 settings-field">
+            <span className="settings-field-label">多空辩论轮次</span>
+            <Segmented
+              block
+              aria-label="多空辩论轮次"
+              value={debateRounds}
+              onChange={(val) => setDebateRounds(Number(val))}
+              options={[
+                { label: '1 轮 · 快速立论', value: 1 },
+                { label: '2 轮 · 标准交锋', value: 2 },
+                { label: '3 轮 · 深度辩论', value: 3 },
+              ]}
             />
           </div>
         </div>
@@ -440,6 +479,18 @@ export function SettingsPage() {
     staleTime: 30_000,
     retry: false,
   })
+  const agentStrategies = useQuery({
+    queryKey: ['agent-strategies'],
+    queryFn: ({ signal }) => getAgentStrategies(signal),
+    staleTime: 30_000,
+    retry: false,
+  })
+  const scoringStrategies = useQuery({
+    queryKey: ['scoring-strategies'],
+    queryFn: ({ signal }) => getScoringStrategies(signal),
+    staleTime: 30_000,
+    retry: false,
+  })
 
   if (health.isLoading || latestScan.isLoading) {
     return <AppShell title="系统设置"><DataState title="正在读取系统状态" detail="加载中…" /></AppShell>
@@ -449,7 +500,7 @@ export function SettingsPage() {
   }
   const scan = latestScan.data?.latest_scheduled_scan
   const configKey = runtimeConfig.data
-    ? `${runtimeConfig.data.updated_at ?? 'init'}-${runtimeConfig.data.llm_model}-${runtimeConfig.data.llm_api_key_masked ?? 'none'}-${runtimeConfig.data.tushare_token_masked ?? 'none'}`
+    ? `${runtimeConfig.data.updated_at ?? 'init'}-${runtimeConfig.data.llm_model}-${runtimeConfig.data.llm_thinking_mode ?? 'auto'}-${runtimeConfig.data.llm_debate_rounds ?? 2}-${runtimeConfig.data.llm_api_key_masked ?? 'none'}-${runtimeConfig.data.tushare_token_masked ?? 'none'}`
     : 'loading'
 
   return (
@@ -458,6 +509,18 @@ export function SettingsPage() {
         {runtimeConfig.data ? (
           <>
             <LlmConfigCard key={`llm-${configKey}`} config={runtimeConfig.data} />
+            {agentStrategies.data ? (
+              <AgentStrategyCard
+                key={`agents-${agentStrategies.data.active_pack_id}-${agentStrategies.data.active_version_tag}`}
+                data={agentStrategies.data}
+              />
+            ) : null}
+            {scoringStrategies.data ? (
+              <ScoringStrategyCard
+                key={`scoring-${scoringStrategies.data.active_strategy_id}-${scoringStrategies.data.active_fingerprint}`}
+                data={scoringStrategies.data}
+              />
+            ) : null}
             <TushareConfigCard key={`ts-${configKey}`} config={runtimeConfig.data} />
           </>
         ) : runtimeConfig.isError ? (

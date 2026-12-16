@@ -21,6 +21,7 @@ LLM_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
         "base_url": "https://api.deepseek.com",
         "default_model": "deepseek-flash",
         "models": ["deepseek-flash", "deepseek-v4-pro"],
+        "reasoning_models": ["deepseek-v4-pro", "deepseek-reasoner"],
     },
     {
         "id": "dashscope",
@@ -28,6 +29,7 @@ LLM_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "default_model": "qwen-plus",
         "models": ["qwen-plus", "qwen-max", "qwen-turbo", "qwen3-max"],
+        "reasoning_models": ["qwen3-max", "qwq-plus"],
     },
     {
         "id": "zhipu",
@@ -35,6 +37,7 @@ LLM_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "default_model": "glm-4-plus",
         "models": ["glm-4-plus", "glm-4-air", "glm-4-flash"],
+        "reasoning_models": ["glm-z1-plus"],
     },
     {
         "id": "moonshot",
@@ -42,6 +45,7 @@ LLM_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
         "base_url": "https://api.moonshot.cn/v1",
         "default_model": "moonshot-v1-32k",
         "models": ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"],
+        "reasoning_models": ["kimi-thinking-preview"],
     },
     {
         "id": "openai",
@@ -49,6 +53,7 @@ LLM_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
         "base_url": "https://api.openai.com/v1",
         "default_model": "gpt-4o-mini",
         "models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1"],
+        "reasoning_models": ["o3", "o4-mini", "o1"],
     },
     {
         "id": "custom",
@@ -56,8 +61,76 @@ LLM_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
         "base_url": "",
         "default_model": "",
         "models": [],
+        "reasoning_models": [],
     },
 )
+
+
+_REASONING_MODEL_MARKERS = (
+    "reasoner",
+    "v4-pro",
+    "r1",
+    "qwq",
+    "thinking",
+    "o1",
+    "o3",
+    "o4",
+    "qwen3-max",
+    "glm-z1",
+)
+_FAST_MODEL_MARKERS = ("flash", "turbo", "mini", "air", "lite")
+
+
+def is_reasoning_model(model: str) -> bool:
+    """Heuristically detect whether a model supports or defaults to reasoning/thinking."""
+
+    normalized = (model or "").strip().lower()
+    if not normalized:
+        return False
+    if any(marker in normalized for marker in _REASONING_MODEL_MARKERS):
+        return True
+    if any(marker in normalized for marker in _FAST_MODEL_MARKERS):
+        return False
+    return False
+
+
+def is_thinking_active(*, model: str, thinking_mode: str = "auto") -> bool:
+    """Return whether hidden reasoning/thinking tokens will consume completion budget."""
+
+    mode = (thinking_mode or "auto").strip().lower()
+    if mode == "enabled":
+        return True
+    if mode == "disabled":
+        return False
+    return is_reasoning_model(model)
+
+
+def recommended_max_tokens(
+    *,
+    model: str,
+    thinking_mode: str = "auto",
+    debate_rounds: int = 2,
+) -> int:
+    """Automatically match completion token ceiling to model, thinking mode, and debate rounds."""
+
+    rounds = min(3, max(1, int(debate_rounds)))
+    if is_thinking_active(model=model, thinking_mode=thinking_mode):
+        return {1: 12288, 2: 16384, 3: 24576}[rounds]
+    return {1: 6144, 2: 8192, 3: 10240}[rounds]
+
+
+def recommended_timeout_seconds(
+    *,
+    model: str,
+    thinking_mode: str = "auto",
+    debate_rounds: int = 2,
+) -> float:
+    """Minimum safe per-call HTTP timeout floor for thinking mode and debate depth."""
+
+    rounds = min(3, max(1, int(debate_rounds)))
+    if is_thinking_active(model=model, thinking_mode=thinking_mode):
+        return {1: 150.0, 2: 180.0, 3: 240.0}[rounds]
+    return {1: 90.0, 2: 120.0, 3: 150.0}[rounds]
 
 
 def mask_secret(value: str | None) -> str | None:
@@ -86,7 +159,12 @@ def merge_settings_with_overrides(base: Settings, overrides: dict[str, str]) -> 
     """Apply persisted SQLite overrides onto environment-backed base settings."""
 
     if not overrides:
-        return base
+        auto_tokens = recommended_max_tokens(
+            model=base.llm_model,
+            thinking_mode=base.llm_thinking_mode,
+            debate_rounds=base.llm_debate_rounds,
+        )
+        return replace(base, llm_max_tokens=auto_tokens) if base.llm_max_tokens != auto_tokens else base
 
     llm_enabled = base.llm_enabled
     if "llm_enabled" in overrides:
@@ -114,19 +192,41 @@ def merge_settings_with_overrides(base: Settings, overrides: dict[str, str]) -> 
     if "llm_timeout_seconds" in overrides:
         try:
             parsed = float(overrides["llm_timeout_seconds"])
-            if 5.0 <= parsed <= 300.0:
+            if 5.0 <= parsed <= 600.0:
                 llm_timeout_seconds = parsed
         except ValueError:
             pass
 
-    llm_max_tokens = base.llm_max_tokens
-    if "llm_max_tokens" in overrides:
+    llm_thinking_mode = base.llm_thinking_mode
+    if "llm_thinking_mode" in overrides:
+        candidate_thinking = overrides["llm_thinking_mode"].strip().lower()
+        if candidate_thinking in {"auto", "enabled", "disabled"}:
+            llm_thinking_mode = candidate_thinking
+
+    llm_debate_rounds = base.llm_debate_rounds
+    if "llm_debate_rounds" in overrides:
         try:
-            parsed_int = int(overrides["llm_max_tokens"])
-            if 256 <= parsed_int <= 32768:
-                llm_max_tokens = parsed_int
+            parsed_rounds = int(overrides["llm_debate_rounds"])
+            if 1 <= parsed_rounds <= 3:
+                llm_debate_rounds = parsed_rounds
         except ValueError:
             pass
+
+    # Always match token budget automatically to (model, thinking_mode, debate_rounds)
+    # so stale saved token caps (e.g. legacy 4096) never truncate multi-round reasoning.
+    llm_max_tokens = recommended_max_tokens(
+        model=llm_model,
+        thinking_mode=llm_thinking_mode,
+        debate_rounds=llm_debate_rounds,
+    )
+
+    agent_strategy_pack_id = base.agent_strategy_pack_id
+    if "agent_strategy_pack_id" in overrides and overrides["agent_strategy_pack_id"].strip():
+        agent_strategy_pack_id = overrides["agent_strategy_pack_id"].strip()
+
+    scoring_strategy_id = base.scoring_strategy_id
+    if "scoring_strategy_id" in overrides and overrides["scoring_strategy_id"].strip():
+        scoring_strategy_id = overrides["scoring_strategy_id"].strip()
 
     return replace(
         base,
@@ -136,6 +236,10 @@ def merge_settings_with_overrides(base: Settings, overrides: dict[str, str]) -> 
         llm_api_key=llm_api_key,
         llm_timeout_seconds=llm_timeout_seconds,
         llm_max_tokens=llm_max_tokens,
+        llm_thinking_mode=llm_thinking_mode,
+        llm_debate_rounds=llm_debate_rounds,
+        agent_strategy_pack_id=agent_strategy_pack_id,
+        scoring_strategy_id=scoring_strategy_id,
         tushare_token=tushare_token,
     )
 
@@ -197,6 +301,10 @@ def build_runtime_config_projection(
         ),
         "llm_timeout_seconds": effective.llm_timeout_seconds,
         "llm_max_tokens": effective.llm_max_tokens,
+        "llm_thinking_mode": effective.llm_thinking_mode,
+        "llm_debate_rounds": effective.llm_debate_rounds,
+        "agent_strategy_pack_id": effective.agent_strategy_pack_id,
+        "scoring_strategy_id": effective.scoring_strategy_id,
         "has_tushare_token": effective.has_tushare_token,
         "tushare_token_masked": mask_secret(effective.tushare_token),
         "tushare_token_source": _credential_source(
@@ -210,21 +318,149 @@ def build_runtime_config_projection(
     }
 
 
-def _classify_llm_error(exc: Exception) -> tuple[str, str]:
+def classify_llm_error(exc: Exception) -> tuple[str, str]:
+    """Classify an upstream LLM exception into a safe error code and Chinese detail."""
+
     status_code = getattr(exc, "status_code", None)
+    try:
+        numeric_status = int(status_code) if status_code is not None else None
+    except (TypeError, ValueError):
+        numeric_status = None
     name = type(exc).__name__.lower()
     raw = str(exc).lower()
-    if status_code in {401, 403} or "authentication" in name or "api key" in raw or "unauthorized" in raw:
+    if (
+        numeric_status == 402
+        or "insufficient_balance" in raw
+        or "insufficient balance" in raw
+        or "balance" in raw
+    ):
+        return (
+            "insufficient_balance",
+            "账号余额不足：请前往模型服务商充值或在系统设置中更换 API Key。",
+        )
+    if (
+        numeric_status in {401, 403}
+        or "authentication" in name
+        or "permission" in name
+        or "invalid_api_key" in raw
+        or "api key" in raw
+        or "unauthorized" in raw
+    ):
         return "auth_failed", "认证失败：API Key 无效、已过期或无对应权限。"
-    if status_code == 404 or "notfound" in name or "model" in raw and ("not found" in raw or "does not exist" in raw):
+    if (
+        numeric_status == 404
+        or "notfound" in name
+        or ("model" in raw and ("not found" in raw or "does not exist" in raw or "not exist" in raw))
+    ):
         return "model_not_found", "模型不可用：请检查模型名称与 Base URL 是否匹配。"
-    if status_code == 429 or "ratelimit" in name or "quota" in raw or "balance" in raw:
-        return "rate_limited", "请求受限：账号余额不足或触发接口频率限制。"
-    if "timeout" in name or "timed out" in raw:
-        return "timeout", "连接超时：请检查网络代理或 Base URL 是否可达。"
-    if "connection" in name or "connect" in raw:
+    if (
+        numeric_status == 429
+        or "ratelimit" in name
+        or "rate_limit" in raw
+        or "rate limit" in raw
+        or "quota" in raw
+    ):
+        return "rate_limited", "请求受限：触发接口频率限制或配额上限，请稍后再试。"
+    if "timeout" in name or "timed out" in raw or "timeout" in raw:
+        return "timeout", "连接超时：模型响应过慢或网络不可达，请稍后重试。"
+    if "connection" in name or "connect" in raw or "ssl" in raw or "dns" in raw:
         return "connection_failed", "网络连接失败：请检查 Base URL 地址与网络连通性。"
+    if numeric_status == 400 or "badrequest" in name or "invalid_request" in raw:
+        return "bad_request", "请求参数不兼容：请检查模型名称与思考模式设置。"
+    if (
+        (numeric_status is not None and 500 <= numeric_status < 600)
+        or "internalserver" in name
+        or "serviceunavailable" in name
+        or "overloaded" in raw
+    ):
+        return "provider_unavailable", "模型服务商暂时不可用（5xx），请稍后重试。"
     return "probe_failed", "模型连接探测失败：请核对 Base URL、模型名称与 API Key。"
+
+
+_PROBE_TO_WORKFLOW_ERROR_CODE: dict[str, str] = {
+    "insufficient_balance": "llm_insufficient_balance",
+    "auth_failed": "llm_auth_failed",
+    "model_not_found": "llm_model_not_found",
+    "rate_limited": "llm_rate_limited",
+    "timeout": "llm_timeout",
+    "connection_failed": "llm_connection_failed",
+    "bad_request": "llm_bad_request",
+    "provider_unavailable": "llm_provider_unavailable",
+}
+
+
+def classify_llm_workflow_error_code(exc: Exception) -> str:
+    """Map an upstream LLM client exception to a stable, credential-safe workflow error code."""
+
+    probe_code, _ = classify_llm_error(exc)
+    return _PROBE_TO_WORKFLOW_ERROR_CODE.get(probe_code, "llm_request_failed")
+
+
+_RESEARCH_ERROR_DETAILS: dict[str, tuple[str, str]] = {
+    "llm_insufficient_balance": (
+        "模型账号余额不足",
+        "当前 API Key 余额不足（HTTP 402），请前往模型服务商充值或在系统设置中更换 API Key。",
+    ),
+    "llm_auth_failed": (
+        "API Key 认证失败",
+        "当前 API Key 无效、已过期或无调用权限（HTTP 401/403），请在系统设置中核对并测试连接。",
+    ),
+    "llm_model_not_found": (
+        "所选模型不可用",
+        "模型名称与 Base URL 不匹配或模型已下线（HTTP 404），请在系统设置中重新选择模型。",
+    ),
+    "llm_rate_limited": (
+        "触发接口频率限制",
+        "模型服务商返回限流或配额上限（HTTP 429），请稍后重试。",
+    ),
+    "llm_timeout": (
+        "模型响应超时",
+        "本次多智能体推理耗时超出上限，请稍后重试，或适当降低辩论轮次 / 将思考模式设为自动。",
+    ),
+    "llm_connection_failed": (
+        "无法连接模型服务",
+        "网络或代理连接失败，请检查网络连通性与系统设置中的 Base URL。",
+    ),
+    "llm_bad_request": (
+        "模型请求参数不兼容",
+        "模型接口拒绝了当前请求参数（HTTP 400），请检查模型名称与思考模式配置。",
+    ),
+    "llm_provider_unavailable": (
+        "模型服务商暂时不可用",
+        "上游模型服务出现临时故障（5xx），请稍后重试。",
+    ),
+    "llm_not_configured": (
+        "未启用大模型服务",
+        "请先在系统设置中启用大模型并填写有效的 API Key。",
+    ),
+    "llm_unavailable": (
+        "大模型运行环境不可用",
+        "请先检查系统设置中的大模型开关与 API Key 配置。",
+    ),
+    "llm_output_invalid": (
+        "模型输出未通过结构校验",
+        "模型未能返回符合证据契约的结构化结论，请重试或切换更稳定的模型。",
+    ),
+    "research_context_invalid": (
+        "单股研究上下文不足",
+        "当前标的缺少生成简报所需的基础评分卡数据，请先刷新单股缓存后重试。",
+    ),
+}
+
+
+def describe_research_error(error_code: str | None) -> tuple[str, str]:
+    """Return a concise Chinese (title, detail) pair for a research failure code."""
+
+    if error_code and error_code in _RESEARCH_ERROR_DETAILS:
+        return _RESEARCH_ERROR_DETAILS[error_code]
+    return (
+        "深度研究简报未完成",
+        "模型接口请求失败，请在系统设置中点击「测试连接」排查 API Key、余额与网络状态。",
+    )
+
+
+def _classify_llm_error(exc: Exception) -> tuple[str, str]:
+    return classify_llm_error(exc)
 
 
 def test_llm_connection(
@@ -260,10 +496,10 @@ def test_llm_connection(
         kwargs: dict[str, Any] = {
             "model": model.strip(),
             "messages": [{"role": "user", "content": "请回复OK"}],
-            "max_tokens": 8,
+            "max_tokens": 32,
             "temperature": 0,
         }
-        if "deepseek" in base_url.lower():
+        if "deepseek" in base_url.lower() and not is_reasoning_model(model):
             kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         response = client.chat.completions.create(**kwargs)
         latency_ms = int(round((time.perf_counter() - t0) * 1000))

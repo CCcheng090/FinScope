@@ -25,6 +25,7 @@ def scan_watchlist_from_cache(
     as_of: datetime | None = None,
     style: ResearchStyle = ResearchStyle.BALANCED,
     policy: ScorePolicy | None = None,
+    strategy: object | None = None,
     notification_scope: str | None = None,
     notification_trading_date: str | None = None,
     emit_notifications: bool = True,
@@ -112,6 +113,7 @@ def scan_watchlist_from_cache(
             valuation_snapshot=valuation,
             verified_events=events,
             verified_risk_penalties=risk_penalties,
+            strategy=strategy,
         )
         scorecards.append(scorecard)
         if not emit_notifications:

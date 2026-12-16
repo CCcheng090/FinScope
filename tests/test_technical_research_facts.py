@@ -327,3 +327,48 @@ def test_actual_adapters_fallback_from_tushare_exception_to_akshare_client() -> 
     assert result.coverage == "可用"
     assert result.provider == "AKShare"
     assert result.source is not None and result.source.source_id.startswith("akshare-moneyflow-")
+
+
+def test_technical_snapshot_and_excerpt_expose_liquidity_zone_4tier_risk_and_exact_limits() -> None:
+    evidence = build_technical_research_evidence(
+        "000001.SZ", make_bars(60), security_name="平安银行",
+    )
+    snap = evidence.snapshot
+    pos = snap.position_liquidity
+    risk = snap.historical_risk
+
+    assert pos.avg_amount_20d_yuan is not None
+    assert pos.low_liquidity_2e is True  # synthetic 500 lots * ~50 RMB * 100 << 2亿
+    assert pos.chg_5d_pct is not None
+    assert pos.zone_window_bars == 60
+    assert pos.zone_120d is not None and 0.9 <= pos.zone_120d <= 1.0
+    assert pos.chase_high_warning is True
+    assert pos.next_limit_up == pytest.approx(66.0)
+    assert pos.next_limit_down == pytest.approx(54.0)
+    assert pos.limit_ratio == pytest.approx(0.10)
+
+    assert risk.window_bars == 60
+    assert risk.ann_vol_pct is not None and risk.ann_vol_pct > 0
+    assert risk.max_drawdown_pct == 0.0  # monotonically rising synthetic bars
+    assert risk.worst_5d_pct is not None
+    assert risk.worst_20d_pct is not None
+
+    excerpt = evidence.technical_source.excerpt
+    assert "20日估算日均成交额=" in excerpt
+    assert "低于2亿流动性预警=是" in excerpt
+    assert "近60日价格区间分位=" in excerpt
+    assert "四层历史回撤(近60日)=" in excerpt
+    assert "次日精确涨跌停参考=±10%涨停66.00/跌停54.00" in excerpt
+
+    # ST main-board security uses exact 5% limit ratio
+    st_snap = build_technical_snapshot(make_bars(60), ts_code="000001.SZ", security_name="*ST样例")
+    assert st_snap.position_liquidity.limit_ratio == pytest.approx(0.05)
+    assert st_snap.position_liquidity.next_limit_up == pytest.approx(63.0)
+
+    # Short 5-bar series keeps unavailable metrics honestly None / 未覆盖
+    short_ev = build_technical_research_evidence("000001.SZ", make_bars(5))
+    assert short_ev.snapshot.position_liquidity.avg_amount_20d_yuan is None
+    assert short_ev.snapshot.position_liquidity.zone_120d is None
+    assert short_ev.snapshot.historical_risk.ann_vol_pct is None
+    assert short_ev.snapshot.historical_risk.max_drawdown_pct is None
+    assert "20日估算日均成交额=未覆盖（低于2亿流动性预警=未覆盖）" in short_ev.technical_source.excerpt

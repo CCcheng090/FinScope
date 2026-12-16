@@ -344,11 +344,23 @@ class ActionService:
         """
 
         from finscope.services.research_scan import scan_watchlist_from_cache
+        from finscope.services.strategy_shadow_diff import ScoringStrategyService
+
+        active_strategy = None
+        getter = getattr(self.repository, "get_runtime_settings", None)
+        if callable(getter):
+            try:
+                overrides, _ = getter()
+                if overrides.get("scoring_strategy_id", "").strip():
+                    active_strategy = ScoringStrategyService(self.repository).resolve_active()
+            except Exception:
+                active_strategy = None
 
         active_entry = entry.model_copy(update={"enabled": True}) if hasattr(entry, "model_copy") else entry
         scan_watchlist_from_cache(
             self.repository,
             [active_entry],
+            strategy=active_strategy,
             emit_notifications=False,
         )
 
@@ -452,6 +464,7 @@ class ActionService:
                 unresolved_daily_source_ids=tuple(
                     source_id for source_id in daily_source_ids if source_id not in resolved_daily_ids
                 ),
+                security_name=entry.name,
             )
             # These two packets are deliberately SQLite-only.  Generating a
             # brief may explicitly collect technical money-flow evidence, but
@@ -493,9 +506,15 @@ class ActionService:
             )
             workflow = self._make_workflow()
             brief = workflow.invoke(context.event, context.sources, boundary=context.boundary())
+            from finscope.services.agent_strategies import AgentStrategyService
+
+            effective_strategy = AgentStrategyService(self.repository).resolve_effective(
+                fallback_pack_id=self.settings.agent_strategy_pack_id,
+            )
+            prompt_version = f"debate-v3-r{self.settings.llm_debate_rounds}@{effective_strategy.version_tag}"
             run_id = self.repository.save_scorecard_research_run(
                 brief, context=context, model_name=self.settings.llm_model,
-                prompt_version="tradingagents-lite-v2",
+                prompt_version=prompt_version,
             )
             notification = self.repository.add_notification(
                 ts_code=entry.ts_code,
@@ -896,13 +915,43 @@ class ActionService:
         if self._workflow_factory is not None:
             return self._workflow_factory()
         from finscope.graph.live import LLMRuntimeConfig, LiveResearchWorkflow
+        from finscope.services.agent_strategies import AgentStrategyService
+        from finscope.services.runtime_settings import (
+            recommended_max_tokens,
+            recommended_timeout_seconds,
+        )
 
+        effective_strategy = AgentStrategyService(self.repository).resolve_effective(
+            fallback_pack_id=self.settings.agent_strategy_pack_id,
+        )
+        all_models = {self.settings.llm_model, *effective_strategy.role_model_overrides.values()}
+        auto_max_tokens = max(
+            recommended_max_tokens(
+                model=model_name,
+                thinking_mode=self.settings.llm_thinking_mode,
+                debate_rounds=self.settings.llm_debate_rounds,
+            )
+            for model_name in all_models
+        )
+        auto_timeout = max(
+            recommended_timeout_seconds(
+                model=model_name,
+                thinking_mode=self.settings.llm_thinking_mode,
+                debate_rounds=self.settings.llm_debate_rounds,
+            )
+            for model_name in all_models
+        )
         return LiveResearchWorkflow.from_openai(LLMRuntimeConfig(
             api_key=self.settings.llm_api_key or "",
             base_url=self.settings.llm_base_url,
             model=self.settings.llm_model,
-            timeout_seconds=self.settings.llm_timeout_seconds,
-            max_tokens=self.settings.llm_max_tokens,
+            timeout_seconds=max(self.settings.llm_timeout_seconds, auto_timeout),
+            max_tokens=auto_max_tokens,
+            thinking_mode=self.settings.llm_thinking_mode,
+            debate_rounds=self.settings.llm_debate_rounds,
+            role_instructions=effective_strategy.role_instructions,
+            role_model_overrides=effective_strategy.role_model_overrides,
+            strategy_version=effective_strategy.version_tag,
         ))
 
     def _refresh_daily(self, ts_code: str, name: str) -> dict[str, Any]:
@@ -1497,7 +1546,7 @@ class ActionService:
         if isinstance(exc, LLMOutputError):
             return "llm_output_invalid"
         if isinstance(exc, LLMRequestError):
-            return "llm_request_failed"
+            return exc.error_code or "llm_request_failed"
         if isinstance(exc, ValueError):
             return "research_context_invalid"
         return "research_failed"

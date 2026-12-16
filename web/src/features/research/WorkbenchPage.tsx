@@ -1,19 +1,18 @@
-import { useEffect, useState, type CSSProperties } from 'react'
-import { ReloadOutlined, StarFilled, StarOutlined } from '@ant-design/icons'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { AuditOutlined, FileTextOutlined, ReloadOutlined, RightOutlined, StarFilled, StarOutlined } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Alert, Button, Card, Col, Descriptions, Divider, Modal, Row, Space, Tag, Tooltip, Typography, message } from 'antd'
-import { Link, Navigate, useParams } from 'react-router-dom'
+import { Button, Card, Col, Descriptions, Divider, Modal, Row, Space, Tag, Tooltip, Typography, message, notification } from 'antd'
+import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
 import { generateResearchAsync, refreshStock } from '../../api/actions'
 import { getResearchJob } from '../../api/research'
 import { addWatchlistStock, getStockScreener, removeWatchlistStock } from '../../api/stocks'
 import { dataAdapter } from '../../app/dataBoundary'
 import { StockKlineChart } from '../../components/charts/StockKlineChart'
-import { OptionalRadarChart } from '../../components/charts/OptionalRadarChart'
 import { AppShell } from '../../components/layout/AppShell'
 import { EvidenceDrawer } from '../../components/research/EvidenceDrawer'
 import { DataState } from '../../components/ui/DataState'
 import { StatusBadge, type StatusTone } from '../../components/ui/StatusBadge'
-import type { JsonRecord, Workbench } from '../../types/api'
+import type { JsonRecord, Workbench, WorkbenchRecentBrief, WorkbenchTradingProfile } from '../../types/api'
 import { displayValuationMultiple, displayValue, formatDate } from './format'
 import { cacheAuditLabel, provenanceAuditLabel, sourceAuditSummary } from './sourceAuditSummary'
 import { presentCandidateGap } from '../overview/candidatePresentation'
@@ -23,6 +22,7 @@ import { WorkbenchErrorBoundary } from './WorkbenchErrorBoundary'
 import { formatSoftRiskCoverage } from './softRiskPresentation'
 import { WorkbenchStockSwitcher } from './WorkbenchStockSwitcher'
 import { loadRecentWorkbenchStocks, recordRecentWorkbenchStock } from './recentWorkbenchStocks'
+import { presentRefreshError, presentResearchError } from './researchErrorPresentation'
 
 function stateTone(state: string): StatusTone {
   if (state.includes('熔断') || state.includes('风险') || state === 'failed') return 'risk'
@@ -31,7 +31,14 @@ function stateTone(state: string): StatusTone {
   return 'uncovered'
 }
 
-const stateLabels: Record<string, string> = { available: '数据可用', partial: '部分可用', unavailable: '来源暂不可用', empty: '未返回数据', not_covered: '未覆盖', missing: '数据缺失' }
+const stateLabels: Record<string, string> = {
+  available: '数据可用',
+  partial: '部分可用',
+  unavailable: '来源暂不可用',
+  empty: '未返回数据',
+  not_covered: '未覆盖',
+  missing: '数据缺失',
+}
 function presentState(state: string) { return stateLabels[state] ?? state }
 
 function asTextList(value: unknown): string[] {
@@ -42,16 +49,18 @@ function asNumber(value: unknown) {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
-function GapList({ gaps }: { gaps: string[] }) {
-  if (gaps.length === 0) return <Typography.Text type="secondary">未保存额外缺口说明；不据此推定数据完整。</Typography.Text>
-  return <ul className="workbench-gap-list">{gaps.map((gap) => <li key={gap}>{presentCandidateGap(gap)}</li>)}</ul>
-}
-
 const factorLabels: Record<string, string> = {
   technical: '技术面',
   fundamental: '基本面',
   valuation: '估值',
+  liquidity_position: '量位防线',
+  risk_lowvol: '低波回撤',
   event: '公告与事件',
+}
+
+const policyLabels: Record<string, string> = {
+  'attention-v4-balanced': 'A股量位均衡（技40/量15/基25/估20）',
+  'attention-v4-value-lowvol': '长线红利低波（基35/估25/波25/技15）',
 }
 
 const styleLabels: Record<string, string> = {
@@ -147,7 +156,15 @@ function TechnicalVotesStrip({ votes }: { votes: TechnicalVoteSummary }) {
   )
 }
 
-function ScoreCard({ workbench }: { workbench: Workbench }) {
+function ScoreCard({
+  workbench,
+  gapCount,
+  onOpenEvidence,
+}: {
+  workbench: Workbench
+  gapCount: number
+  onOpenEvidence: () => void
+}) {
   const data = workbench.scorecard.data
   const score = asNumber(data?.score)
   const coverage = asNumber(data?.coverage_rate)
@@ -161,7 +178,13 @@ function ScoreCard({ workbench }: { workbench: Workbench }) {
   const missingFactors = factors && typeof factors === 'object' && !Array.isArray(factors)
     ? Object.entries(factors as JsonRecord).filter(([, value]) => asNumber(value) === undefined).map(([name]) => factorLabels[name] ?? name).join('、') || '无'
     : '未保存'
-  const styleText = typeof data?.style === 'string' && styleLabels[data.style] ? styleLabels[data.style] : displayValue(data?.style)
+  const policyText = typeof data?.policy_version === 'string' ? policyLabels[data.policy_version] : undefined
+  const styleText = policyText ?? (typeof data?.style === 'string' && styleLabels[data.style] ? styleLabels[data.style] : displayValue(data?.style))
+  const hardRiskTriggered = data?.hard_risk_triggered === true
+  const riskStateLabel = displayValue(workbench.risk.state)
+  const qualifiedRisk = typeof workbench.risk.qualified_status === 'string'
+    ? workbench.risk.qualified_status
+    : '风险核查未覆盖；数据缺失不代表无风险。'
 
   return (
     <Card
@@ -170,7 +193,7 @@ function ScoreCard({ workbench }: { workbench: Workbench }) {
       title="综合评级"
       extra={
         <Space size={6}>
-          {data?.hard_risk_triggered === true ? <Tag color="error" style={{ marginInlineEnd: 0 }}>硬风险熔断</Tag> : null}
+          {hardRiskTriggered ? <Tag color="error" style={{ marginInlineEnd: 0 }}>硬风险熔断</Tag> : null}
           <Tag className="workbench-score-card__rating">{ratingPresentation.label}</Tag>
         </Space>
       }
@@ -195,7 +218,6 @@ function ScoreCard({ workbench }: { workbench: Workbench }) {
         <Descriptions.Item label="评分模式">{styleText}</Descriptions.Item>
         <Descriptions.Item label="数据覆盖率">{coverage === undefined ? '未覆盖/数据不足' : `${Math.round(coverage * 100)}%`}</Descriptions.Item>
         <Descriptions.Item label="评分状态">{workbench.scorecard.state === 'available' ? '评分卡已生成' : presentState(workbench.scorecard.state)}</Descriptions.Item>
-        {data?.hard_risk_triggered !== undefined ? <Descriptions.Item label="硬风险熔断">{displayValue(data.hard_risk_triggered)}</Descriptions.Item> : null}
       </Descriptions>
 
       {tvVotes ? <><Divider /><TechnicalVotesStrip votes={tvVotes} /></> : null}
@@ -216,7 +238,138 @@ function ScoreCard({ workbench }: { workbench: Workbench }) {
       <Typography.Paragraph className="workbench-qualified-copy" style={{ marginTop: 12 }}>
         计入：{countedFactors} · 未计入：{missingFactors}{tvVotes ? ` · 指标 ${tvVotes.tvTotal}/26` : ''}
       </Typography.Paragraph>
-      {workbench.scorecard.gaps?.length ? <><Divider /><GapList gaps={workbench.scorecard.gaps} /></> : null}
+
+      <div
+        className={`workbench-risk-sentinel ${hardRiskTriggered ? 'is-triggered' : ''}`}
+        aria-label="风控边界状态"
+      >
+        <div className="workbench-risk-sentinel__head">
+          <Space size={6}>
+            <StatusBadge tone={hardRiskTriggered ? 'risk' : stateTone(riskStateLabel)}>
+              {hardRiskTriggered ? '硬风险熔断' : `风控 · ${riskStateLabel}`}
+            </StatusBadge>
+            {gapCount > 0 ? <span className="workbench-risk-sentinel__gaps">{gapCount} 项未覆盖</span> : null}
+          </Space>
+          <Button type="link" size="small" className="workbench-risk-sentinel__action" onClick={onOpenEvidence}>
+            核查详情
+          </Button>
+        </div>
+        <p className="workbench-risk-sentinel__copy">{qualifiedRisk}</p>
+      </div>
+    </Card>
+  )
+}
+
+function formatAmountYuan(value: number | null | undefined) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '未覆盖'
+  if (value >= 1e8) return `${(value / 1e8).toFixed(2)}亿`
+  if (value >= 1e4) return `${(value / 1e4).toFixed(0)}万`
+  return value.toLocaleString('zh-CN', { maximumFractionDigits: 0 })
+}
+
+function formatSignedPct(value: number | null | undefined) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '未覆盖'
+  return `${value > 0 ? '+' : ''}${value.toFixed(2)}%`
+}
+
+function formatPct(value: number | null | undefined) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '未覆盖'
+  return `${value.toFixed(1)}%`
+}
+
+function TradingBoundaryCard({ profile }: { profile: WorkbenchTradingProfile | null | undefined }) {
+  if (!profile || profile.bar_count === 0) {
+    return (
+      <Card className="workbench-detail-card" title="交易边界与历史风控" extra={<Tag>未覆盖</Tag>}>
+        <DataState title="日线缓存未覆盖" detail="暂未保存历史日线，无法计算 120 日区间位置、流动性与历史回撤。" />
+      </Card>
+    )
+  }
+
+  const zonePct = profile.zone_120d !== null && Number.isFinite(profile.zone_120d)
+    ? Math.max(0, Math.min(100, Math.round(profile.zone_120d * 100)))
+    : null
+  const zoneTone = zonePct === null ? 'neutral' : zonePct >= 90 ? 'hot' : zonePct <= 25 ? 'cool' : 'mid'
+  const zoneLabel = zonePct === null ? '未覆盖' : zonePct >= 90 ? '高位警惕' : zonePct <= 25 ? '低位区间' : '中枢区间'
+  const chg5Tone = profile.chg_5d_pct === null ? 'flat' : profile.chg_5d_pct > 0 ? 'up' : profile.chg_5d_pct < 0 ? 'down' : 'flat'
+  const limitPctLabel = profile.limit_ratio !== null ? `±${Math.round(profile.limit_ratio * 100)}%` : ''
+
+  return (
+    <Card
+      className="workbench-detail-card trading-boundary-card"
+      title="交易边界与历史风控"
+      extra={
+        <Space size={6}>
+          {profile.low_liquidity_2e ? <Tag color="warning" style={{ marginInlineEnd: 0 }}>低流动性 &lt;2亿</Tag> : null}
+          {profile.chase_high_warning ? <Tag color="error" style={{ marginInlineEnd: 0 }}>高位追高预警</Tag> : null}
+          {!profile.low_liquidity_2e && !profile.chase_high_warning ? (
+            <Tag color="default" style={{ marginInlineEnd: 0 }}>
+              {profile.risk_window_bars > 0 ? `近 ${profile.risk_window_bars} 交易日` : `${profile.bar_count} 根日线`}
+            </Tag>
+          ) : null}
+        </Space>
+      }
+    >
+      <div className="trading-boundary__zone">
+        <div className="trading-boundary__zone-head">
+          <span>
+            {profile.zone_window_bars > 0 ? `近 ${profile.zone_window_bars} 日价格位置` : '120 日价格位置'}
+          </span>
+          <Space size={8}>
+            <span className={`trading-boundary__zone-badge is-${zoneTone}`}>
+              {zonePct === null ? '未覆盖' : `${zonePct}% · ${zoneLabel}`}
+            </span>
+            <span className="trading-boundary__chg5">
+              5日 <strong className={`stock-kline-chart__fact--${chg5Tone}`}>{formatSignedPct(profile.chg_5d_pct)}</strong>
+            </span>
+          </Space>
+        </div>
+        <div className="trading-boundary__track" aria-label="区间位置进度条">
+          <div className={`trading-boundary__fill is-${zoneTone}`} style={{ width: `${zonePct ?? 0}%` }} />
+          {zonePct !== null ? <span className={`trading-boundary__dot is-${zoneTone}`} style={{ left: `${zonePct}%` }} /> : null}
+        </div>
+      </div>
+
+      <div className="trading-boundary__kpi-grid">
+        <div className="trading-boundary__kpi">
+          <span>20日均额</span>
+          <strong className={profile.low_liquidity_2e ? 'is-warn' : ''}>{formatAmountYuan(profile.avg_amount_20d_yuan)}</strong>
+          <small>{profile.low_liquidity_2e === true ? '低于2亿门槛' : profile.low_liquidity_2e === false ? '流动性达标' : '样本不足'}</small>
+        </div>
+        <div className="trading-boundary__kpi">
+          <span>次日涨停 {limitPctLabel}</span>
+          <strong className="stock-kline-chart__fact--up">
+            {profile.next_limit_up !== null ? profile.next_limit_up.toFixed(2) : '—'}
+          </strong>
+          <small>交易所精确进位</small>
+        </div>
+        <div className="trading-boundary__kpi">
+          <span>次日跌停 {limitPctLabel}</span>
+          <strong className="stock-kline-chart__fact--down">
+            {profile.next_limit_down !== null ? profile.next_limit_down.toFixed(2) : '—'}
+          </strong>
+          <small>含板块/ST 规则</small>
+        </div>
+      </div>
+
+      <div className="trading-boundary__risk-grid" aria-label="四档历史波动与回撤">
+        <div className="trading-boundary__risk-cell">
+          <span>年化波动率</span>
+          <strong>{formatPct(profile.ann_vol_pct)}</strong>
+        </div>
+        <div className="trading-boundary__risk-cell">
+          <span>近1年最大回撤</span>
+          <strong>{formatPct(profile.max_drawdown_pct)}</strong>
+        </div>
+        <div className="trading-boundary__risk-cell">
+          <span>最差 5 日跌幅</span>
+          <strong>{formatPct(profile.worst_5d_pct)}</strong>
+        </div>
+        <div className="trading-boundary__risk-cell">
+          <span>最差 20 日跌幅</span>
+          <strong>{formatPct(profile.worst_20d_pct)}</strong>
+        </div>
+      </div>
     </Card>
   )
 }
@@ -234,41 +387,6 @@ function displayState(sourceState: string, values: unknown[]) {
   return covered > 0 ? 'partial' : 'missing'
 }
 
-function FinancialInsightPanel({ workbench }: { workbench: Workbench }) {
-  const financial = workbench.financial.data
-  const valuation = workbench.valuation.data
-  const revenue = asNumber(financial?.revenue_yoy), profit = asNumber(financial?.net_profit_yoy), roe = asNumber(financial?.roe), margin = asNumber(financial?.net_profit_margin), gross = asNumber(financial?.gross_profit_margin)
-  const debt = asNumber(financial?.debt_to_asset), current = asNumber(financial?.current_ratio), quick = asNumber(financial?.quick_ratio), cashRatio = asNumber(financial?.cash_ratio)
-  const pe = asNumber(valuation?.pe_dynamic ?? valuation?.pe_ttm), staticPe = asNumber(valuation?.pe_static), pb = asNumber(valuation?.pb_mrq ?? valuation?.pb), psMrq = asNumber(valuation?.ps_mrq), psTtm = asNumber(valuation?.ps_ttm)
-  const valuationItems = [['P/E(动)', pe], ['P/E(静)', staticPe], ['市净率(MRQ)', pb], ['市销率(MRQ)', psMrq], ['市销率(TTM)', psTtm]] as const
-  const profitabilityItems = [['ROE(TTM)', roe], ['净利率', margin], ['毛利率', gross], ['营收同比', revenue], ['归母净利润同比', profit]] as const
-  const healthItems = [['负债/资产', debt], ['流动比率', current], ['速动比率', quick], ['现金比率', cashRatio]] as const
-  const cards = [
-    ['估值', displayState(workbench.valuation.state, valuationItems.map(([, value]) => value)), valuationItems.map(([label, value]) => [label, displayValuationMultiple(value)])],
-    ['盈利能力', displayState(workbench.financial.state, profitabilityItems.map(([, value]) => value)), profitabilityItems.map(([label, value]) => [label, metric(value, label === 'ROE(TTM)' || label === '净利率' || label === '毛利率' || label === '营收同比' || label === '归母净利润同比' ? '%' : '')])],
-    ['财务健康', displayState(workbench.financial.state, healthItems.map(([, value]) => value)), healthItems.map(([label, value]) => [label, metric(value, label === '负债/资产' ? '%' : '')])],
-  ] as const
-
-  return (
-    <Card className="workbench-detail-card" title="基本面分析">
-      <div className="workbench-fundamental-grid">
-        {cards.map(([title, state, items]) => (
-          <Card size="small" className="workbench-subcard" key={title} title={title} extra={<StatusBadge tone={stateTone(state)}>{presentState(state)}</StatusBadge>}>
-            <div className="workbench-factor-list">
-              {items.map(([label, value]) => (
-                <div key={label}>
-                  <span>{label}</span>
-                  <strong>{value}</strong>
-                </div>
-              ))}
-            </div>
-          </Card>
-        ))}
-      </div>
-    </Card>
-  )
-}
-
 function peerRangeLabel(percentile: number | undefined) {
   if (percentile === undefined) return '暂不适用'
   if (percentile < 0.25) return '行业较低区间'
@@ -283,10 +401,42 @@ function peerSourceLabel(method: unknown) {
   return '已保存的估值快照'
 }
 
-function PeerComparisonCard({ workbench, onOpenEvidence }: { workbench: Workbench; onOpenEvidence: () => void }) {
+function FundamentalAndPeerCard({
+  workbench,
+  onOpenEvidence,
+}: {
+  workbench: Workbench
+  onOpenEvidence: () => void
+}) {
+  const financial = workbench.financial.data
   const valuation = workbench.valuation.data
-  const pe = asNumber(valuation?.pe_ttm ?? valuation?.pe_dynamic)
-  const pb = asNumber(valuation?.pb ?? valuation?.pb_mrq)
+  const revenue = asNumber(financial?.revenue_yoy)
+  const profit = asNumber(financial?.net_profit_yoy)
+  const roe = asNumber(financial?.roe)
+  const margin = asNumber(financial?.net_profit_margin)
+  const gross = asNumber(financial?.gross_profit_margin)
+  const debt = asNumber(financial?.debt_to_asset)
+  const current = asNumber(financial?.current_ratio)
+  const quick = asNumber(financial?.quick_ratio)
+  const cashRatio = asNumber(financial?.cash_ratio)
+  const pe = asNumber(valuation?.pe_dynamic ?? valuation?.pe_ttm)
+  const staticPe = asNumber(valuation?.pe_static)
+  const pb = asNumber(valuation?.pb_mrq ?? valuation?.pb)
+  const psMrq = asNumber(valuation?.ps_mrq)
+  const psTtm = asNumber(valuation?.ps_ttm)
+
+  const valuationItems = [['P/E(动)', pe], ['P/E(静)', staticPe], ['市净率(MRQ)', pb], ['市销率(MRQ)', psMrq], ['市销率(TTM)', psTtm]] as const
+  const profitabilityItems = [['ROE(TTM)', roe], ['净利率', margin], ['毛利率', gross], ['营收同比', revenue], ['归母净利润同比', profit]] as const
+  const healthItems = [['负债/资产', debt], ['流动比率', current], ['速动比率', quick], ['现金比率', cashRatio]] as const
+
+  const columns = [
+    ['估值倍数', displayState(workbench.valuation.state, valuationItems.map(([, value]) => value)), valuationItems.map(([label, value]) => [label, displayValuationMultiple(value)])],
+    ['盈利能力', displayState(workbench.financial.state, profitabilityItems.map(([, value]) => value)), profitabilityItems.map(([label, value]) => [label, metric(value, '%')])],
+    ['财务健康', displayState(workbench.financial.state, healthItems.map(([, value]) => value)), healthItems.map(([label, value]) => [label, metric(value, label === '负债/资产' ? '%' : '')])],
+  ] as const
+
+  const peerPe = asNumber(valuation?.pe_ttm ?? valuation?.pe_dynamic)
+  const peerPb = asNumber(valuation?.pb ?? valuation?.pb_mrq)
   const pePercentile = asNumber(valuation?.industry_pe_percentile)
   const pbPercentile = asNumber(valuation?.industry_pb_percentile)
   const pePeers = asNumber(valuation?.pe_peer_count)
@@ -296,50 +446,153 @@ function PeerComparisonCard({ workbench, onOpenEvidence }: { workbench: Workbenc
     ? valuation.peer_evidence_source_id : undefined
   const industryName = typeof valuation?.industry_name === 'string' && valuation.industry_name.trim()
     ? valuation.industry_name : undefined
-  const hasComparableMetric = pePercentile !== undefined || pbPercentile !== undefined
+  const hasPeerComparison = workbench.valuation.state === 'available'
+    && verified
+    && Boolean(evidenceId)
+    && Boolean(industryName)
+    && (pePercentile !== undefined || pbPercentile !== undefined)
 
-  if (workbench.valuation.state !== 'available' || !verified || !evidenceId || !industryName || !hasComparableMetric) {
+  const renderPeerBar = (label: string, value: number | undefined, percentile: number | undefined, peers: number | undefined) => {
+    const pct = percentile !== undefined ? Math.max(0, Math.min(100, Math.round(percentile * 100))) : null
+    const toneColor = percentile === undefined ? 'default' : percentile < 0.25 ? 'green' : percentile > 0.75 ? 'orange' : 'blue'
     return (
-      <Card className="workbench-detail-card" title="同业比较" extra={<Tag>数据不足</Tag>}>
-        <DataState title="同业比较数据不足" detail="尚未保存完整同行估值快照，不作估算补充。" />
-      </Card>
+      <div className="peer-strip__item" key={label}>
+        <div className="peer-strip__head">
+          <span>
+            {label} <strong>{displayValuationMultiple(value)}</strong>
+          </span>
+          <Tag color={toneColor} style={{ marginInlineEnd: 0 }}>{peerRangeLabel(percentile)}</Tag>
+        </div>
+        <div className="peer-strip__track">
+          <div className="peer-strip__fill" style={{ width: `${pct ?? 0}%` }} />
+        </div>
+        <div className="peer-strip__foot">
+          <span>{pct === null ? '分位暂不适用' : `行业分位 ${pct}%`}</span>
+          <span>{peers === undefined ? '有效样本未保存' : `${label.startsWith('PE') ? 'PE' : 'PB'} 有效样本 ${peers} 家`}</span>
+        </div>
+      </div>
     )
   }
 
-  const peerMetric = (label: string, value: number | undefined, percentile: number | undefined, peers: number | undefined) => (
-    <div className="peer-comparison-card__metric" key={label}>
-      <div className="peer-comparison-card__metric-heading">
-        <Typography.Text type="secondary">{label}</Typography.Text>
-        <Tag color={percentile === undefined ? 'default' : percentile < 0.25 ? 'green' : percentile > 0.75 ? 'orange' : 'blue'}>
-          {peerRangeLabel(percentile)}
-        </Tag>
-      </div>
-      <Typography.Text className="peer-comparison-card__multiple">{displayValuationMultiple(value)}</Typography.Text>
-      <div className="peer-comparison-card__percentile">
-        {percentile === undefined ? '分位暂不适用' : `行业分位 ${Math.round(percentile * 100)}%`}
-      </div>
-      <Typography.Text type="secondary">
-        {peers === undefined ? '有效样本未保存' : `${label.startsWith('PE') ? 'PE' : 'PB'} 有效样本 ${peers} 家`}
-      </Typography.Text>
-    </div>
-  )
-
   return (
-    <Card className="workbench-detail-card peer-comparison-card" title="同业比较" extra={<Tag color="green">已验证数据</Tag>}>
-      <div className="peer-comparison-card__header">
-        <div>
-          <Typography.Text strong>同行估值分位</Typography.Text>
-          <Typography.Paragraph type="secondary">行业：{industryName}</Typography.Paragraph>
+    <Card
+      className="workbench-detail-card"
+      title="基本面与行业估值"
+      extra={hasPeerComparison ? <Button size="small" onClick={onOpenEvidence}>查看估值证据</Button> : null}
+    >
+      <div className="workbench-fundamental-columns">
+        {columns.map(([title, state, items]) => (
+          <div className="workbench-fundamental-col" key={title}>
+            <div className="workbench-fundamental-col__head">
+              <strong>{title}</strong>
+              <StatusBadge tone={stateTone(state)}>{presentState(state)}</StatusBadge>
+            </div>
+            <div className="workbench-factor-list">
+              {items.map(([label, value]) => (
+                <div key={label}>
+                  <span>{label}</span>
+                  <strong>{value}</strong>
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <Divider style={{ margin: '14px 0 12px' }} />
+
+      {hasPeerComparison ? (
+        <div className="peer-strip" aria-label="同业估值分位">
+          <div className="peer-strip__title-row">
+            <Space size={8}>
+              <Typography.Text strong>同行估值分位</Typography.Text>
+              <Typography.Text type="secondary">行业：{industryName}</Typography.Text>
+            </Space>
+            <Typography.Text type="secondary" className="peer-strip__source">
+              {formatDate(typeof valuation?.as_of === 'string' ? valuation.as_of : undefined)} · {peerSourceLabel(valuation?.valuation_method)}
+            </Typography.Text>
+          </div>
+          <div className="peer-strip__grid">
+            {renderPeerBar('PE(TTM)', peerPe, pePercentile, pePeers)}
+            {renderPeerBar('PB', peerPb, pbPercentile, pbPeers)}
+          </div>
         </div>
-        <Button size="small" onClick={onOpenEvidence}>查看估值证据</Button>
-      </div>
-      <div className="peer-comparison-card__metrics">
-        {peerMetric('PE(TTM)', pe, pePercentile, pePeers)}
-        {peerMetric('PB', pb, pbPercentile, pbPeers)}
-      </div>
-      <Typography.Paragraph className="peer-comparison-card__note">
-        {formatDate(typeof valuation?.as_of === 'string' ? valuation.as_of : undefined)} · {peerSourceLabel(valuation?.valuation_method)}
-      </Typography.Paragraph>
+      ) : (
+        <div className="peer-strip__empty">
+          <Typography.Text type="secondary">同业估值分位：未覆盖（尚未保存完整同行估值快照，不作估算补充）</Typography.Text>
+        </div>
+      )}
+    </Card>
+  )
+}
+
+const verdictMeta: Record<string, { label: string; color: string }> = {
+  bull: { label: '多头占优', color: 'volcano' },
+  bear: { label: '空头占优', color: 'green' },
+  draw: { label: '多空胶着', color: 'default' },
+  insufficient_evidence: { label: '证据待补', color: 'gold' },
+}
+
+const riskLevelMeta: Record<string, { label: string; color: string }> = {
+  low: { label: '低风险', color: 'green' },
+  medium: { label: '中风险', color: 'blue' },
+  high: { label: '高风险', color: 'orange' },
+  critical: { label: '严重风险', color: 'red' },
+}
+
+function RecentBriefsCard({
+  stockName,
+  briefs,
+}: {
+  stockName: string
+  briefs: WorkbenchRecentBrief[]
+}) {
+  return (
+    <Card
+      className="workbench-detail-card"
+      title="历史研究简报"
+      extra={
+        <Space size={8}>
+          <Tag style={{ marginInlineEnd: 0 }}>{briefs.length ? `${briefs.length} 份归档` : '暂无归档'}</Tag>
+          <Link to="/briefs" className="workbench-briefs__all-link">全部简报</Link>
+        </Space>
+      }
+    >
+      {briefs.length === 0 ? (
+        <div className="workbench-briefs__empty">
+          <FileTextOutlined className="workbench-briefs__empty-icon" />
+          <div>
+            <strong>暂无 {stockName} 的研究简报</strong>
+            <p>确认价格位置与风险边界后，点击右上角「生成深度研究简报」即可发起多智能体辩论分析并归档至此。</p>
+          </div>
+        </div>
+      ) : (
+        <div className="workbench-briefs__list">
+          {briefs.map((brief) => {
+            const verdict = brief.verdict_winner ? verdictMeta[brief.verdict_winner] : undefined
+            const risk = brief.risk_level ? riskLevelMeta[brief.risk_level] : undefined
+            return (
+              <Link
+                key={brief.run_id}
+                to={`/briefs/${encodeURIComponent(brief.run_id)}`}
+                className="workbench-briefs__item"
+              >
+                <div className="workbench-briefs__item-head">
+                  <Space size={6} wrap>
+                    {verdict ? <Tag color={verdict.color} style={{ marginInlineEnd: 0 }}>{verdict.label}</Tag> : null}
+                    {risk ? <Tag color={risk.color} style={{ marginInlineEnd: 0 }}>{risk.label}</Tag> : null}
+                    <span className="workbench-briefs__model">{brief.model_name}</span>
+                  </Space>
+                  <span className="workbench-briefs__time numeric">
+                    {formatDate(brief.created_at)} <RightOutlined />
+                  </span>
+                </div>
+                <p className="workbench-briefs__summary">{brief.final_summary || '已归档结构化研究简报，点击查看完整多空辩论与冻结证据。'}</p>
+              </Link>
+            )
+          })}
+        </div>
+      )}
     </Card>
   )
 }
@@ -358,7 +611,7 @@ function SubtleCacheRefreshButton({ tsCode }: { tsCode: string }) {
           queryClient.invalidateQueries({ queryKey: ['screener'] }),
         ])
       } else {
-        messageApi.warning(`刷新未完成（${outcome.error_code ?? outcome.status}）；保留原有缓存。`)
+        messageApi.warning(presentRefreshError(outcome.error_code))
       }
     },
     onError: () => messageApi.error('刷新请求失败；原有缓存未被替换。'),
@@ -385,12 +638,18 @@ function ActionControls({
   tsCode,
   name,
   inWatchlist,
+  isGenerating,
   onJobStarted,
+  onResearchImmediateSuccess,
+  onResearchFailure,
 }: {
   tsCode: string
   name: string
   inWatchlist: boolean
+  isGenerating: boolean
   onJobStarted: (jobId: string) => void
+  onResearchImmediateSuccess: (runId?: string) => void
+  onResearchFailure: (errorCode?: string | null) => void
 }) {
   const queryClient = useQueryClient()
   const [messageApi, contextHolder] = message.useMessage()
@@ -410,20 +669,24 @@ function ActionControls({
     onSuccess: async (outcome) => {
       if (outcome.status === 'queued' && typeof outcome.details?.job_id === 'string') {
         onJobStarted(outcome.details.job_id)
-        messageApi.success('深度研究简报已在后台启动，完成后自动提醒。')
       } else if (['success', 'succeeded', 'completed'].includes(outcome.status)) {
-        messageApi.success('研究简报已生成并归档。')
-        await queryClient.invalidateQueries({ queryKey: ['research-runs'] })
+        const runId = typeof outcome.details?.run_id === 'string' ? outcome.details.run_id : undefined
+        onResearchImmediateSuccess(runId)
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['research-runs'] }),
+          queryClient.invalidateQueries({ queryKey: ['notifications'] }),
+          queryClient.invalidateQueries({ queryKey: ['workbench', tsCode] }),
+        ])
       } else {
-        messageApi.warning(`研究简报未完成（${outcome.error_code ?? outcome.status}）；原有归档未被替换。`)
+        onResearchFailure(outcome.error_code ?? outcome.status)
       }
     },
-    onError: () => messageApi.error('生成研究简报失败；评分卡和缓存数据未被修改。'),
+    onError: () => onResearchFailure('llm_request_failed'),
   })
   const confirmResearch = () => {
     Modal.confirm({
       title: '生成深度研究简报？',
-      content: '将在后台补齐单股证据并调用大模型，提交后可自由浏览其他股票，完成后通过顶部通知提醒。',
+      content: '将在后台补齐单股证据并调用大模型，提交后可自由浏览其他股票，完成后通过通知提醒。',
       okText: '确认生成',
       cancelText: '取消',
       onOk: () => research.mutateAsync(),
@@ -440,8 +703,8 @@ function ActionControls({
         >
           {inWatchlist ? '已加自选' : '加入自选'}
         </Button>
-        <Button type="primary" onClick={confirmResearch} loading={research.isPending}>
-          生成深度研究简报
+        <Button type="primary" onClick={confirmResearch} loading={research.isPending || isGenerating}>
+          {isGenerating ? '正在生成简报…' : '生成深度研究简报'}
         </Button>
       </Space>
     </>
@@ -450,9 +713,13 @@ function ActionControls({
 
 function WorkbenchContent({ workbench }: { workbench: Workbench }) {
   const queryClient = useQueryClient()
+  const navigate = useNavigate()
+  const [notificationApi, notificationContextHolder] = notification.useNotification()
   const [evidenceOpen, setEvidenceOpen] = useState(false)
   const [eventsExpanded, setEventsExpanded] = useState(false)
   const [activeJobId, setActiveJobId] = useState<string | null>(null)
+  const notifiedJobsRef = useRef<Set<string>>(new Set())
+
   const jobQuery = useQuery({
     queryKey: ['research-job', activeJobId],
     queryFn: ({ signal }) => getResearchJob(activeJobId!, signal),
@@ -460,27 +727,139 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
     staleTime: 0,
     refetchInterval: (q) => (q.state.data && ['queued', 'running'].includes(q.state.data.status) ? 2_500 : false),
   })
+
+  const notifyResearchSuccess = (stockName: string, runId?: string, key?: string) => {
+    notificationApi.success({
+      key,
+      placement: 'topRight',
+      duration: 8,
+      showProgress: true,
+      pauseOnHover: true,
+      title: `${stockName} 研究简报已生成`,
+      description: '结构化研究简报与冻结证据已归档，可随时查看。',
+      actions: runId ? (
+        <Button
+          size="small"
+          type="primary"
+          onClick={() => {
+            if (key) notificationApi.destroy(key)
+            navigate(`/briefs/${encodeURIComponent(runId)}`)
+          }}
+        >
+          查看简报
+        </Button>
+      ) : undefined,
+    })
+  }
+
+  const notifyResearchFailure = (stockName: string, errorCode?: string | null, key?: string) => {
+    const detail = presentResearchError(errorCode)
+    notificationApi.warning({
+      key,
+      placement: 'topRight',
+      duration: 9,
+      showProgress: true,
+      pauseOnHover: true,
+      title: `${stockName} · ${detail.title}`,
+      description: detail.description,
+      actions: detail.actionTo ? (
+        <Button
+          size="small"
+          type="primary"
+          onClick={() => {
+            if (key) notificationApi.destroy(key)
+            navigate(detail.actionTo!)
+          }}
+        >
+          {detail.actionLabel ?? '前往查看'}
+        </Button>
+      ) : undefined,
+    })
+  }
+
   useEffect(() => {
-    if (jobQuery.data?.status === 'succeeded') {
+    const job = jobQuery.data
+    if (!job || !activeJobId || job.job_id !== activeJobId) return
+    if (job.status !== 'succeeded' && job.status !== 'failed') return
+    if (notifiedJobsRef.current.has(job.job_id)) return
+    notifiedJobsRef.current.add(job.job_id)
+
+    const stockName = job.name || workbench.identity.name
+    if (job.status === 'succeeded') {
       void Promise.all([
         queryClient.invalidateQueries({ queryKey: ['research-runs'] }),
         queryClient.invalidateQueries({ queryKey: ['notifications'] }),
-        queryClient.invalidateQueries({ queryKey: ['workbench', workbench.identity.ts_code] }),
+        queryClient.invalidateQueries({ queryKey: ['workbench', job.ts_code || workbench.identity.ts_code] }),
       ])
+      notificationApi.success({
+        key: job.job_id,
+        placement: 'topRight',
+        duration: 8,
+        showProgress: true,
+        pauseOnHover: true,
+        title: `${stockName} 研究简报已生成`,
+        description: '结构化研究简报与冻结证据已归档，可随时查看。',
+        actions: job.run_id ? (
+          <Button
+            size="small"
+            type="primary"
+            onClick={() => {
+              notificationApi.destroy(job.job_id)
+              navigate(`/briefs/${encodeURIComponent(job.run_id!)}`)
+            }}
+          >
+            查看简报
+          </Button>
+        ) : undefined,
+      })
+    } else {
+      void queryClient.invalidateQueries({ queryKey: ['notifications'] })
+      const detail = presentResearchError(job.error_code)
+      notificationApi.warning({
+        key: job.job_id,
+        placement: 'topRight',
+        duration: 9,
+        showProgress: true,
+        pauseOnHover: true,
+        title: `${stockName} · ${detail.title}`,
+        description: detail.description,
+        actions: detail.actionTo ? (
+          <Button
+            size="small"
+            type="primary"
+            onClick={() => {
+              notificationApi.destroy(job.job_id)
+              navigate(detail.actionTo!)
+            }}
+          >
+            {detail.actionLabel ?? '前往查看'}
+          </Button>
+        ) : undefined,
+      })
     }
-  }, [jobQuery.data?.status, queryClient, workbench.identity.ts_code])
+    setActiveJobId(null)
+  }, [activeJobId, jobQuery.data, navigate, notificationApi, queryClient, workbench.identity.name, workbench.identity.ts_code])
+
+  const isGeneratingCurrentStock = Boolean(
+    activeJobId
+    && (!jobQuery.data || (jobQuery.data.ts_code === workbench.identity.ts_code && ['queued', 'running'].includes(jobQuery.data.status))),
+  )
 
   const riskGaps = asTextList(workbench.risk.gaps)
+  const scorecardGaps = workbench.scorecard.gaps ?? []
+  const allAuditGaps = Array.from(new Set([...scorecardGaps, ...riskGaps].map(presentCandidateGap)))
   const qualifiedRisk = typeof workbench.risk.qualified_status === 'string' ? workbench.risk.qualified_status : null
   const softRiskCoverage = formatSoftRiskCoverage(workbench.risk.soft_risk_coverage)
-  const radar = workbench.risk.radar
   const sourceStatusByDomain = Object.fromEntries(workbench.source_statuses.items.flatMap((item) => (typeof item.domain === 'string' && typeof item.availability === 'string' ? [[item.domain, item.availability]] : [])))
   const sourceById = Object.fromEntries(workbench.sources.items.map((source) => [source.source_id, source]))
   const auditSummary = sourceAuditSummary(workbench.source_statuses.items)
   const industryName = typeof workbench.industry.data?.industry_name === 'string' ? workbench.industry.data.industry_name : null
+  const hasMissingProvenance = workbench.provenance.missing_source_ids.length > 0
+  const recentBriefs = workbench.recent_briefs ?? []
 
   return (
     <>
+      {notificationContextHolder}
       <section className="workbench-hero" aria-label="当前股票研究工作台">
         <div>
           <Space size={10} align="baseline">
@@ -491,42 +870,35 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
           <div className="workbench-hero__meta">
             <Typography.Text type="secondary">缓存 {formatDate(workbench.market.latest_data_at)}</Typography.Text>
             <SubtleCacheRefreshButton tsCode={workbench.identity.ts_code} />
+            <button
+              type="button"
+              className={`workbench-audit-pill ${hasMissingProvenance ? 'is-partial' : ''}`}
+              onClick={() => setEvidenceOpen(true)}
+            >
+              <AuditOutlined />
+              <span>来源审计 · {auditSummary}</span>
+            </button>
           </div>
         </div>
         <ActionControls
           tsCode={workbench.identity.ts_code}
           name={workbench.identity.name}
           inWatchlist={workbench.identity.enabled}
-          onJobStarted={(jobId) => setActiveJobId(jobId)}
+          isGenerating={isGeneratingCurrentStock}
+          onJobStarted={(jobId) => {
+            setActiveJobId(jobId)
+            notificationApi.info({
+              key: jobId,
+              placement: 'topRight',
+              duration: 4.5,
+              title: `正在后台生成 ${workbench.identity.name} 研究简报`,
+              description: '已提交多智能体深度分析，完成后将自动通知，期间可自由切换浏览其他股票。',
+            })
+          }}
+          onResearchImmediateSuccess={(runId) => notifyResearchSuccess(workbench.identity.name, runId)}
+          onResearchFailure={(errorCode) => notifyResearchFailure(workbench.identity.name, errorCode)}
         />
       </section>
-
-      {activeJobId && jobQuery.data ? (
-        <div className="workbench-job-banner">
-          {jobQuery.data.status === 'succeeded' ? (
-            <Alert
-              type="success"
-              showIcon
-              title={`${workbench.identity.name} 深度研究简报已生成并归档`}
-              action={jobQuery.data.run_id ? <Link to={`/briefs/${encodeURIComponent(jobQuery.data.run_id)}`}><Button size="small" type="primary">查看简报</Button></Link> : null}
-            />
-          ) : jobQuery.data.status === 'failed' ? (
-            <Alert
-              type="warning"
-              showIcon
-              closable
-              onClose={() => setActiveJobId(null)}
-              title={`简报未完成（${jobQuery.data.error_code ?? 'failed'}）；原有评分卡与缓存未被修改。`}
-            />
-          ) : (
-            <Alert
-              type="info"
-              showIcon
-              title={`正在后台生成 ${workbench.identity.name} 深度研究简报… 完成后自动提醒。`}
-            />
-          )}
-        </div>
-      ) : null}
 
       <div className="workbench-grid-main">
         <Card
@@ -536,38 +908,21 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
         >
           <StockKlineChart tsCode={workbench.identity.ts_code} />
         </Card>
-        <ScoreCard workbench={workbench} />
+        <ScoreCard
+          workbench={workbench}
+          gapCount={allAuditGaps.length}
+          onOpenEvidence={() => setEvidenceOpen(true)}
+        />
       </div>
 
       <div className="workbench-grid-mid">
-        <FinancialInsightPanel workbench={workbench} />
-        <Card
-          className="workbench-detail-card"
-          title="风险状态"
-          extra={<StatusBadge tone={stateTone(displayValue(workbench.risk.state))}>{displayValue(workbench.risk.state)}</StatusBadge>}
-        >
-          <Typography.Paragraph className="workbench-qualified-copy">
-            {qualifiedRisk ?? '风险核查未覆盖；数据缺失不代表无风险。'}
-          </Typography.Paragraph>
-          <Descriptions size="small" column={1}>
-            <Descriptions.Item label="已验证风险扣分">{displayValue(workbench.scorecard.data?.risk_penalty)}</Descriptions.Item>
-            <Descriptions.Item label="软风险核查范围">{softRiskCoverage}</Descriptions.Item>
-            <Descriptions.Item label="数据覆盖率">
-              {typeof workbench.scorecard.data?.coverage_rate === 'number' ? `${Math.round(workbench.scorecard.data.coverage_rate * 100)}%` : '未覆盖/数据不足'}
-            </Descriptions.Item>
-          </Descriptions>
-          {riskGaps.length ? <><Divider /><GapList gaps={riskGaps} /></> : null}
-        </Card>
+        <TradingBoundaryCard profile={workbench.trading_profile} />
+        <FundamentalAndPeerCard workbench={workbench} onOpenEvidence={() => setEvidenceOpen(true)} />
       </div>
 
       <div className="workbench-grid-half">
-        <Card className="workbench-detail-card" title="风险雷达">
-          <OptionalRadarChart data={radar} />
-        </Card>
-        <PeerComparisonCard workbench={workbench} onOpenEvidence={() => setEvidenceOpen(true)} />
-      </div>
+        <RecentBriefsCard stockName={workbench.identity.name} briefs={recentBriefs} />
 
-      <div className="workbench-grid-half">
         <Card
           className="workbench-detail-card"
           title="公告与新闻时间线"
@@ -608,24 +963,6 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
             <Typography.Text type="secondary">未保存已验证公告或新闻；不代表不存在事件风险。</Typography.Text>
           )}
         </Card>
-
-        <Card
-          className="workbench-detail-card"
-          title="数据状态与来源审计"
-          extra={<Button size="small" onClick={() => setEvidenceOpen(true)}>查看证据</Button>}
-        >
-          <Descriptions size="small" column={1}>
-            <Descriptions.Item label="数据更新">{formatDate(workbench.market.latest_data_at)}</Descriptions.Item>
-            <Descriptions.Item label="来源完整度">{provenanceAuditLabel(workbench.provenance.state)}</Descriptions.Item>
-            <Descriptions.Item label="本地缓存">{cacheAuditLabel(workbench.market.state)}</Descriptions.Item>
-            <Descriptions.Item label="来源核查">{auditSummary}</Descriptions.Item>
-          </Descriptions>
-          {workbench.provenance.missing_source_ids.length ? (
-            <Typography.Paragraph className="workbench-qualified-copy" style={{ marginTop: 10 }}>
-              来源快照不完整：{workbench.provenance.missing_source_ids.join('、')}；请在“查看证据”中核对。
-            </Typography.Paragraph>
-          ) : null}
-        </Card>
       </div>
 
       <EvidenceDrawer
@@ -634,6 +971,17 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
         sources={workbench.sources.items}
         missingSourceIds={workbench.provenance.missing_source_ids}
         sourceStatusByDomain={sourceStatusByDomain}
+        auditMeta={{
+          latestDataAt: workbench.market.latest_data_at,
+          provenanceLabel: provenanceAuditLabel(workbench.provenance.state),
+          cacheLabel: cacheAuditLabel(workbench.market.state),
+          sourceSummary: auditSummary,
+          riskState: displayValue(workbench.risk.state),
+          qualifiedRisk: qualifiedRisk ?? '风险核查未覆盖；数据缺失不代表无风险。',
+          riskPenalty: displayValue(workbench.scorecard.data?.risk_penalty),
+          softRiskCoverage,
+          gaps: allAuditGaps,
+        }}
       />
     </>
   )

@@ -1,4 +1,4 @@
-import type { ActionOutcome, ConnectionTestResult, Csi300RefreshRun, DailyBarRange, DailyBarSeries, Health, HotStockItem, HotStocksResult, IntradayBarSeries, IntradayPeriod, LLMProviderPreset, LatestCsi300RefreshResult, LatestScanResult, MarketRankingItem, MarketRankings, NotificationList, NotificationRead, Overview, ResearchJob, ResearchJobList, ResearchRunDeletion, ResearchRunDetail, ResearchRunListItem, RuntimeConfig, ScreenerItem, ScreenerPage, Source, StockList, WarmupStatus, Workbench } from '../types/api'
+import type { ActionOutcome, AgentStrategies, ConnectionTestResult, Csi300RefreshRun, DailyBarRange, DailyBarSeries, Health, HotStockItem, HotStocksResult, IntradayBarSeries, IntradayPeriod, LLMProviderPreset, LatestCsi300RefreshResult, LatestScanResult, MarketRankingItem, MarketRankings, NotificationList, NotificationRead, Overview, ResearchJob, ResearchJobList, ResearchRunDeletion, ResearchRunDetail, ResearchRunListItem, RuntimeConfig, ScoringStrategies, ScreenerItem, ScreenerPage, ShadowDiffResult, Source, StockList, WarmupStatus, Workbench } from '../types/api'
 
 type JsonRecord = Record<string, unknown>
 
@@ -82,10 +82,50 @@ export function isLatestCsi300RefreshResult(value: unknown): value is LatestCsi3
   return isRecord(value) && (value.latest_csi300_refresh === null || isCsi300RefreshRun(value.latest_csi300_refresh))
 }
 
+function isNullableBoolean(value: unknown): boolean { return value === null || isBoolean(value) }
+
+function isWorkbenchTradingProfile(value: unknown): boolean {
+  return value === null || (
+    isRecord(value)
+    && has(value, 'bar_count', isNumber)
+    && optional(value, 'latest_close', isNullableNumber)
+    && optional(value, 'avg_amount_20d_yuan', isNullableNumber)
+    && optional(value, 'low_liquidity_2e', isNullableBoolean)
+    && optional(value, 'chg_5d_pct', isNullableNumber)
+    && has(value, 'zone_window_bars', isNumber)
+    && optional(value, 'zone_120d', isNullableNumber)
+    && optional(value, 'chase_high_warning', isNullableBoolean)
+    && has(value, 'risk_window_bars', isNumber)
+    && optional(value, 'ann_vol_pct', isNullableNumber)
+    && optional(value, 'max_drawdown_pct', isNullableNumber)
+    && optional(value, 'worst_5d_pct', isNullableNumber)
+    && optional(value, 'worst_20d_pct', isNullableNumber)
+    && optional(value, 'next_limit_up', isNullableNumber)
+    && optional(value, 'next_limit_down', isNullableNumber)
+    && optional(value, 'limit_ratio', isNullableNumber)
+  )
+}
+
+function isWorkbenchRecentBrief(value: unknown): boolean {
+  return isRecord(value)
+    && has(value, 'run_id', isString)
+    && has(value, 'model_name', isString)
+    && has(value, 'prompt_version', isString)
+    && has(value, 'created_at', isString)
+    && has(value, 'snapshot_state', isString)
+    && optional(value, 'risk_level', isNullableString)
+    && has(value, 'final_summary', isString)
+    && optional(value, 'verdict_winner', isNullableString)
+    && optional(value, 'verdict_conviction', isNullableString)
+    && optional(value, 'debate_rounds_completed', isNullableNumber)
+}
+
 export function isWorkbench(value: unknown): value is Workbench {
   if (!isRecord(value) || !isRecord(value.identity) || !has(value.identity, 'ts_code', isString) || !has(value.identity, 'name', isString) || !has(value.identity, 'enabled', isBoolean) || !isRecord(value.market) || !has(value.market, 'state', isString) || !isNullableString(value.market.latest_data_at) || !Array.isArray(value.market.bars)) return false
   const barsValid = value.market.bars.every((bar) => isRecord(bar) && has(bar, 'traded_at', isString) && has(bar, 'open', isNumber) && has(bar, 'high', isNumber) && has(bar, 'low', isNumber) && has(bar, 'close', isNumber) && has(bar, 'volume', isNumber) && has(bar, 'source_id', isString) && [bar.ma5, bar.ma20, bar.ma60].every((item) => item === null || isNumber(item)))
   if (!barsValid || !isAvailability(value.scorecard) || !isRecord(value.risk) || !isAvailability(value.financial) || !isAvailability(value.industry) || !isAvailability(value.valuation) || !isRecord(value.verified_events) || !has(value.verified_events, 'state', isString) || !Array.isArray(value.verified_events.items) || !isRecord(value.source_statuses) || !has(value.source_statuses, 'state', isString) || !Array.isArray(value.source_statuses.items) || !isRecord(value.sources) || !has(value.sources, 'state', isString) || !Array.isArray(value.sources.items) || !isRecord(value.provenance) || !has(value.provenance, 'state', isString) || !has(value.provenance, 'missing_source_ids', isStringArray)) return false
+  if (!optional(value, 'trading_profile', isWorkbenchTradingProfile)) return false
+  if (!optional(value, 'recent_briefs', (items) => Array.isArray(items) && items.every(isWorkbenchRecentBrief))) return false
   return value.source_statuses.items.every((item) => isRecord(item) && has(item, 'ts_code', isString) && has(item, 'domain', isString) && has(item, 'availability', isString) && has(item, 'checked_at', isString) && isNullableString(item.as_of) && has(item, 'source_ids', isStringArray) && (item.error_code === null || isString(item.error_code))) && value.sources.items.every(isSource)
 }
 
@@ -222,6 +262,8 @@ export function isResearchJobList(value: unknown): value is ResearchJobList {
 
 const credentialSources = new Set(['saved', 'env', 'unset'])
 
+const thinkingModes = new Set(['auto', 'enabled', 'disabled'])
+
 function isLLMProviderPreset(value: unknown): value is LLMProviderPreset {
   return isRecord(value)
     && has(value, 'id', isString)
@@ -230,6 +272,7 @@ function isLLMProviderPreset(value: unknown): value is LLMProviderPreset {
     && has(value, 'default_model', isString)
     && Array.isArray(value.models)
     && value.models.every(isString)
+    && optional(value, 'reasoning_models', isStringArray)
 }
 
 export function isRuntimeConfig(value: unknown): value is RuntimeConfig {
@@ -242,6 +285,10 @@ export function isRuntimeConfig(value: unknown): value is RuntimeConfig {
     && has(value, 'llm_api_key_source', (s) => isString(s) && credentialSources.has(s))
     && has(value, 'llm_timeout_seconds', isNumber)
     && has(value, 'llm_max_tokens', isNumber)
+    && optional(value, 'llm_thinking_mode', (m) => isString(m) && thinkingModes.has(m))
+    && optional(value, 'llm_debate_rounds', isNumber)
+    && optional(value, 'agent_strategy_pack_id', isString)
+    && optional(value, 'scoring_strategy_id', isString)
     && has(value, 'has_tushare_token', isBoolean)
     && optional(value, 'tushare_token_masked', isNullableString)
     && has(value, 'tushare_token_source', (s) => isString(s) && credentialSources.has(s))
@@ -259,4 +306,33 @@ export function isConnectionTestResult(value: unknown): value is ConnectionTestR
     && has(value, 'latency_ms', isNumber)
     && has(value, 'message', isString)
     && optional(value, 'error_code', isNullableString)
+}
+
+export function isAgentStrategies(value: unknown): value is AgentStrategies {
+  return isRecord(value)
+    && has(value, 'active_pack_id', isString)
+    && has(value, 'active_version_tag', isString)
+    && isRecord(value.role_labels)
+    && isRecord(value.role_overrides)
+    && Array.isArray(value.packs)
+    && value.packs.every((pack) => isRecord(pack) && has(pack, 'pack_id', isString) && has(pack, 'display_name', isString) && isRecord(pack.roles))
+}
+
+export function isScoringStrategies(value: unknown): value is ScoringStrategies {
+  return isRecord(value)
+    && has(value, 'active_strategy_id', isString)
+    && has(value, 'active_policy_version', isString)
+    && has(value, 'active_fingerprint', isString)
+    && Array.isArray(value.registered_calculators)
+    && Array.isArray(value.strategies)
+    && value.strategies.every((s) => isRecord(s) && has(s, 'strategy_id', isString) && has(s, 'display_name', isString))
+}
+
+export function isShadowDiffResult(value: unknown): value is ShadowDiffResult {
+  return isRecord(value)
+    && has(value, 'baseline_strategy_id', isString)
+    && has(value, 'candidate_strategy_id', isString)
+    && has(value, 'total_evaluated', isNumber)
+    && Array.isArray(value.rating_distribution)
+    && Array.isArray(value.biggest_movers)
 }

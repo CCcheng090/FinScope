@@ -16,8 +16,10 @@ const initialConfig: RuntimeConfig = {
   has_llm_api_key: true,
   llm_api_key_masked: 'sk-d****9999',
   llm_api_key_source: 'env',
-  llm_timeout_seconds: 90,
-  llm_max_tokens: 4096,
+  llm_timeout_seconds: 180,
+  llm_max_tokens: 8192,
+  llm_thinking_mode: 'auto',
+  llm_debate_rounds: 2,
   has_tushare_token: true,
   tushare_token_masked: 'ts-e****1234',
   tushare_token_source: 'env',
@@ -26,6 +28,129 @@ const initialConfig: RuntimeConfig = {
     { id: 'deepseek', label: 'DeepSeek', base_url: 'https://api.deepseek.com', default_model: 'deepseek-flash', models: ['deepseek-flash', 'deepseek-v4-pro'] },
     { id: 'dashscope', label: '通义千问 (DashScope)', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', default_model: 'qwen-plus', models: ['qwen-plus', 'qwen-max'] },
     { id: 'custom', label: '自定义 OpenAI 兼容', base_url: '', default_model: '', models: [] },
+  ],
+}
+
+const initialAgentStrategies = {
+  active_pack_id: 'institutional_balanced',
+  active_version_tag: 'institutional_balanced@1.0.0:abc12345',
+  role_labels: {
+    technical_analyst: '技术面分析师',
+    fundamental_analyst: '基本面分析师',
+    news_event_analyst: '公告与新闻分析师',
+    bull_researcher: '多头研究员 (Bull)',
+    bear_researcher: '空头风控研究员 (Bear)',
+    research_manager: '综合裁判 (Manager)',
+  },
+  role_overrides: {},
+  packs: [
+    {
+      pack_id: 'institutional_balanced',
+      version: '1.0.0',
+      display_name: '机构均衡研报派',
+      description: '默认均衡框架。',
+      changelog: 'v1.0.0',
+      recommended_debate_rounds: 2,
+      builtin: true,
+      fingerprint: 'abc1234567890123',
+      version_tag: 'institutional_balanced@1.0.0:abc12345',
+      roles: {
+        technical_analyst: { role_name: 'technical_analyst', persona_title: '技术分析师', methodology: '分析均线与成交量。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+        fundamental_analyst: { role_name: 'fundamental_analyst', persona_title: '基本面分析师', methodology: '分析财报与估值。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+        news_event_analyst: { role_name: 'news_event_analyst', persona_title: '新闻分析师', methodology: '分析官方公告。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+        bull_researcher: { role_name: 'bull_researcher', persona_title: '多头研究员', methodology: '构建多头逻辑。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+        bear_researcher: { role_name: 'bear_researcher', persona_title: '空头研究员', methodology: '执行风控审查。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+        research_manager: { role_name: 'research_manager', persona_title: '综合裁判', methodology: '中立裁决分歧。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+      },
+    },
+    {
+      pack_id: 'momentum_catalyst',
+      version: '1.0.0',
+      display_name: '趋势动量催化派',
+      description: '偏重右侧趋势与事件催化。',
+      changelog: 'v1.0.0',
+      recommended_debate_rounds: 2,
+      builtin: true,
+      fingerprint: 'def1234567890123',
+      version_tag: 'momentum_catalyst@1.0.0:def12345',
+      roles: {
+        technical_analyst: { role_name: 'technical_analyst', persona_title: '动量分析师', methodology: '聚焦均线共振。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+        fundamental_analyst: { role_name: 'fundamental_analyst', persona_title: '底线核查员', methodology: '核查财报增速。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+        news_event_analyst: { role_name: 'news_event_analyst', persona_title: '催化研究员', methodology: '梳理催化公告。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+        bull_researcher: { role_name: 'bull_researcher', persona_title: '动量多头', methodology: '挖掘右侧共振。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+        bear_researcher: { role_name: 'bear_researcher', persona_title: '筹码风控', methodology: '排查放量滞涨。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+        research_manager: { role_name: 'research_manager', persona_title: '动量裁判', methodology: '评估趋势持续性。', checklist: [], debate_stance_rules: '', evidence_priorities: [], invalidation_focus: '' },
+      },
+    },
+  ],
+}
+
+const initialScoringStrategies = {
+  active_strategy_id: 'attention_v3_tv_balanced',
+  active_policy_version: 'attention-v3',
+  active_fingerprint: '1122334455667788',
+  registered_calculators: ['tv_26_v1', 'fundamental_nonfin_v1', 'valuation_exact_peer_v1', 'event_official_v1'],
+  strategies: [
+    {
+      strategy_id: 'attention_v3_tv_balanced',
+      version: '3.0.0',
+      policy_version: 'attention-v3',
+      display_name: '均衡综合 v3（默认）',
+      description: '技术 50% + 基本面 30% + 估值 20%。',
+      changelog: 'v3.0.0',
+      style: 'balanced',
+      builtin: true,
+      fingerprint: '1122334455667788',
+      weights: { technical: 50, fundamental: 30, valuation: 20 },
+      factors: [],
+      event_modifier: {},
+      neutral_anchor: 50,
+      rating_thresholds: { strong_bull: 75, bull: 55, neutral: 45, bear: 25 },
+      coverage_caps: {},
+      deep_research_threshold: 55,
+      risk_penalty_max: 25,
+      hard_risk_policy_version: 'hard-risk-v1',
+    },
+    {
+      strategy_id: 'attention_v3_trend_enhanced',
+      version: '3.1.0',
+      policy_version: 'attention-v3.1-trend',
+      display_name: '趋势增强 v3.1（升级候选）',
+      description: '提高均线权重与技术占比至 60%。',
+      changelog: 'v3.1.0',
+      style: 'balanced',
+      builtin: true,
+      fingerprint: '8877665544332211',
+      weights: { technical: 60, fundamental: 25, valuation: 15 },
+      factors: [],
+      event_modifier: {},
+      neutral_anchor: 50,
+      rating_thresholds: { strong_bull: 78, bull: 56, neutral: 45, bear: 25 },
+      coverage_caps: {},
+      deep_research_threshold: 56,
+      risk_penalty_max: 25,
+      hard_risk_policy_version: 'hard-risk-v1',
+    },
+    {
+      strategy_id: 'attention_v4_a_share_balanced',
+      version: '4.0.0',
+      policy_version: 'attention-v4-balanced',
+      display_name: 'A 股防追高均衡 v4',
+      description: '引入 15% 量位防线过滤低流动性陷阱与高位急涨。',
+      changelog: 'v4.0.0',
+      style: 'balanced',
+      builtin: true,
+      fingerprint: '4455667788990011',
+      weights: { technical: 40, liquidity_position: 15, fundamental: 25, valuation: 20 },
+      factors: [],
+      event_modifier: {},
+      neutral_anchor: 50,
+      rating_thresholds: { strong_bull: 76, bull: 56, neutral: 45, bear: 25 },
+      coverage_caps: {},
+      deep_research_threshold: 56,
+      risk_penalty_max: 25,
+      hard_risk_policy_version: 'hard-risk-v1',
+    },
   ],
 }
 
@@ -86,6 +211,51 @@ const server = setupServer(
       error: null,
     })
   }),
+  http.get(/\/api\/v1\/operations\/agent-strategies$/, ({ request }) => {
+    requests.push({ method: request.method, path: new URL(request.url).pathname })
+    return HttpResponse.json({ data: initialAgentStrategies, error: null })
+  }),
+  http.post(/\/api\/v1\/operations\/agent-strategies\/active$/, async ({ request }) => {
+    const body = await request.json() as Record<string, unknown>
+    requests.push({ method: request.method, path: new URL(request.url).pathname, body })
+    return HttpResponse.json({
+      data: { ...initialAgentStrategies, active_pack_id: String(body.pack_id ?? 'momentum_catalyst') },
+      error: null,
+    })
+  }),
+  http.get(/\/api\/v1\/operations\/scoring-strategies$/, ({ request }) => {
+    requests.push({ method: request.method, path: new URL(request.url).pathname })
+    return HttpResponse.json({ data: initialScoringStrategies, error: null })
+  }),
+  http.post(/\/api\/v1\/operations\/scoring-strategies\/preview-diff$/, async ({ request }) => {
+    const body = await request.json() as Record<string, unknown>
+    requests.push({ method: request.method, path: new URL(request.url).pathname, body })
+    return HttpResponse.json({
+      data: {
+        baseline_strategy_id: 'attention_v3_tv_balanced',
+        baseline_display_name: '均衡综合 v3（默认）',
+        candidate_strategy_id: 'attention_v3_trend_enhanced',
+        candidate_display_name: '趋势增强 v3.1（升级候选）',
+        total_evaluated: 5591,
+        rating_distribution: [
+          { rating: '强烈看多', baseline_count: 120, candidate_count: 98, delta: -22 },
+        ],
+        score_stats: { baseline_mean: 52.1, candidate_mean: 53.4, mean_delta: 1.3, max_up_delta: 8.5, max_down_delta: -6.2 },
+        top30_overlap_count: 24,
+        top30_entered: [],
+        top30_exited: [],
+        biggest_movers: [
+          {
+            ts_code: '000001.SZ', name: '示例科技', industry_name: '软件服务',
+            baseline_score: 65.0, candidate_score: 73.5, score_delta: 8.5,
+            baseline_rank: 42, candidate_rank: 12, rank_delta: 30,
+            baseline_rating: '看多', candidate_rating: '看多',
+          },
+        ],
+      },
+      error: null,
+    })
+  }),
 )
 
 const adapter: DataAdapter = {
@@ -127,6 +297,8 @@ describe('SettingsPage', () => {
     expect(screen.getByText(/sk-d\*\*\*\*9999/)).toBeVisible()
     expect(screen.getByText(/ts-e\*\*\*\*1234/)).toBeVisible()
     expect(screen.getByText('42')).toBeVisible()
+    expect(screen.queryByLabelText('最大输出 Token')).toBeNull()
+    expect(screen.getByText(/自动额度 8,192 tok/)).toBeVisible()
     expect(requests.every((r) => r.method === 'GET')).toBe(true)
   })
 
@@ -171,5 +343,29 @@ describe('SettingsPage', () => {
         body: expect.objectContaining({ tushare_token: 'ts-new-token-5678' }),
       }))
     })
+  })
+
+  it('switches Agent preset strategies and runs read-only scoring shadow diff preview', async () => {
+    renderPage()
+    expect(await screen.findByText('Agent 预设策略与角色配置')).toBeVisible()
+    expect(await screen.findByText('确定性评分策略引擎（可版本化升级）')).toBeVisible()
+    expect(screen.getByText('量位防线 15%')).toBeVisible()
+
+    // Switch Agent strategy pack to momentum_catalyst
+    fireEvent.click(screen.getByRole('button', { name: /趋势动量催化派/ }))
+    fireEvent.click(screen.getByRole('button', { name: '保存 Agent 策略' }))
+    await waitFor(() => {
+      expect(requests).toContainEqual(expect.objectContaining({
+        method: 'POST',
+        path: '/api/v1/operations/agent-strategies/active',
+        body: expect.objectContaining({ pack_id: 'momentum_catalyst' }),
+      }))
+    })
+
+    // Preview shadow diff for candidate scoring strategy
+    fireEvent.click(screen.getByRole('button', { name: /趋势增强 v3\.1/ }))
+    fireEvent.click(screen.getByRole('button', { name: '影子对比预览（不改线上）' }))
+    expect(await screen.findByText(/样本 5591 只/)).toBeVisible()
+    expect(screen.getByText(/示例科技 \(000001\.SZ\)/)).toBeVisible()
   })
 })

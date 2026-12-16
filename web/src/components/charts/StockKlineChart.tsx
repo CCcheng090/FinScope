@@ -6,7 +6,7 @@ import type { Time } from 'lightweight-charts'
 import { dataAdapter } from '../../app/dataBoundary'
 import type { CachedBar } from '../../types/api'
 import { IndicatorSettingsDrawer } from './IndicatorSettingsDrawer'
-import { IndicatorTooltip, type TooltipRow } from './IndicatorTooltip'
+import { IndicatorTooltip, type TooltipOhlc, type TooltipRow } from './IndicatorTooltip'
 import { normalizeIndicatorParameters, useChartPreferenceStore } from './chartPreferenceStore'
 import { aggregateBars, aShareCandleTone, selectLatestCalendarYear, type ChartInterval } from './chartTransforms'
 import { calculateBoll, calculateEma, calculateKdj, calculateMacd, calculateSma } from './technicalIndicators'
@@ -19,8 +19,11 @@ const intervalOptions: Array<{ label: string; value: ChartInterval }> = [
   { label: '季K', value: 'quarter' },
 ]
 const mainColors = ['#8cf8b0', '#7c8cff', '#f5b74f', '#ff7da8', '#66d9e8', '#c084fc', '#fb923c', '#94a3b8']
+const LONG_PRESS_DELAY_MS = 260
+const LONG_PRESS_MOVE_TOLERANCE_PX = 6
+
 type ChartBar = { traded_at: string; open: number; high: number; low: number; close: number; volume: number; ma5?: number | null; ma20?: number | null; ma60?: number | null }
-type TooltipState = { left: number; top: number; timestamp: string; rows: TooltipRow[] }
+type TooltipState = { left: number; top: number; timestamp: string; ohlc: TooltipOhlc; rows: TooltipRow[] }
 type MainIndicator = 'ma' | 'ema' | 'boll'
 
 function number(value: number) { return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(value) }
@@ -37,6 +40,7 @@ export function StockKlineChart({ tsCode }: { tsCode: string }) {
   const [paneIndicator, setPaneIndicator] = useState<'volume' | 'macd' | 'kdj'>('volume')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [tooltip, setTooltip] = useState<TooltipState | null>(null)
+  const [inspecting, setInspecting] = useState(false)
   const hostRef = useRef<HTMLDivElement>(null)
   const storedPreferences = useChartPreferenceStore((state) => {
     const preferences = state.preferences
@@ -59,13 +63,24 @@ export function StockKlineChart({ tsCode }: { tsCode: string }) {
       const chart = createChart(host, {
         width: host.clientWidth,
         height: host.clientHeight,
-        layout: { background: { type: ColorType.Solid, color: '#0b0f16' }, textColor: '#8d9bb0' },
+        layout: {
+          background: { type: ColorType.Solid, color: '#0b0f16' },
+          textColor: '#8d9bb0',
+          panes: {
+            separatorColor: 'rgba(255, 255, 255, 0.10)',
+            separatorHoverColor: 'rgba(140, 248, 176, 0.24)',
+            enableResize: true,
+          },
+        },
         grid: {
           vertLines: { color: 'rgba(255, 255, 255, 0.04)' },
           horzLines: { color: 'rgba(255, 255, 255, 0.055)' },
         },
         crosshair: { mode: CrosshairMode.Normal },
-        rightPriceScale: { borderColor: 'rgba(255, 255, 255, 0.085)' },
+        rightPriceScale: {
+          borderColor: 'rgba(255, 255, 255, 0.085)',
+          scaleMargins: { top: 0.08, bottom: 0.12 },
+        },
         timeScale: {
           borderColor: 'rgba(255, 255, 255, 0.085)',
           timeVisible: false,
@@ -78,11 +93,15 @@ export function StockKlineChart({ tsCode }: { tsCode: string }) {
         handleScale: true,
       })
       const time = (bar: ChartBar): Time => toChartDate(bar.traded_at)
+      const barIndexByDate = new Map<string, number>()
+      activeBars.forEach((bar, index) => barIndexByDate.set(bar.traded_at.slice(0, 10), index))
       const maValues = preferences.ma.map((period) => calculateSma(candleHistory, period).slice(indicatorOffset))
       const emaValues = preferences.ema.map((period) => calculateEma(candleHistory, period).slice(indicatorOffset))
       const bollValues = calculateBoll(candleHistory, preferences.boll).slice(indicatorOffset)
       const macd = calculateMacd(activeBars, preferences.macd)
       const kdj = calculateKdj(activeBars, preferences.kdj)
+      const macdStart = activeBars.length - macd.length
+      const kdjStart = activeBars.length - kdj.length
 
       const candle = chart.addSeries(CandlestickSeries, {
         upColor: '#f25a62',
@@ -90,7 +109,7 @@ export function StockKlineChart({ tsCode }: { tsCode: string }) {
         borderVisible: false,
         wickUpColor: '#f25a62',
         wickDownColor: '#2fc286',
-      })
+      }, 0)
       const candleTones = activeBars.map((bar, index) => aShareCandleTone(bar, activeBars[index - 1]))
       const candleColor = (tone: 'up' | 'down' | 'flat') => (tone === 'up' ? '#f25a62' : tone === 'down' ? '#2fc286' : '#8a96a8')
       candle.setData(activeBars.map((bar, index) => {
@@ -98,7 +117,7 @@ export function StockKlineChart({ tsCode }: { tsCode: string }) {
         return { time: time(bar), open: bar.open, high: bar.high, low: bar.low, close: bar.close, color, borderColor: color, wickColor: color }
       }))
       const addLines = (values: Array<number | null>, color: string) => {
-        const series = chart.addSeries(LineSeries, { color, lineWidth: 1, lastValueVisible: false, priceLineVisible: false })
+        const series = chart.addSeries(LineSeries, { color, lineWidth: 1, lastValueVisible: false, priceLineVisible: false }, 0)
         series.setData(activeBars.flatMap((bar, index) => (values[index] === null || values[index] === undefined ? [] : [{ time: time(bar), value: values[index] as number }])))
       }
       if (mainIndicators.includes('ma')) maValues.forEach((values, index) => addLines(values, mainColors[index]))
@@ -114,67 +133,257 @@ export function StockKlineChart({ tsCode }: { tsCode: string }) {
         addLines(bollValues.map((value) => value?.middle ?? null), '#f5b74f')
         addLines(bollValues.map((value) => value?.lower ?? null), '#7c8cff')
       }
+
+      let hasSubPane = false
       if (paneIndicator === 'volume') {
-        const volume = chart.addSeries(HistogramSeries, { priceFormat: { type: 'volume' }, priceScaleId: '' })
-        volume.priceScale().applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } })
+        hasSubPane = true
+        const volume = chart.addSeries(HistogramSeries, {
+          priceFormat: { type: 'volume' },
+          lastValueVisible: false,
+          priceLineVisible: false,
+        }, 1)
         volume.setData(activeBars.map((bar, index) => ({
           time: time(bar),
           value: bar.volume,
-          color: candleTones[index] === 'up' ? 'rgba(242, 90, 98, 0.36)' : candleTones[index] === 'down' ? 'rgba(47, 194, 134, 0.36)' : 'rgba(148, 163, 184, 0.28)',
+          color: candleTones[index] === 'up' ? 'rgba(242, 90, 98, 0.50)' : candleTones[index] === 'down' ? 'rgba(47, 194, 134, 0.50)' : 'rgba(148, 163, 184, 0.34)',
         })))
-      }
-      if (paneIndicator === 'macd' && macd.length) {
-        const start = activeBars.length - macd.length
-        const histogram = chart.addSeries(HistogramSeries, { priceScaleId: 'indicator', lastValueVisible: false, priceLineVisible: false })
-        const dif = chart.addSeries(LineSeries, { color: '#7c8cff', lineWidth: 1, priceScaleId: 'indicator', lastValueVisible: false, priceLineVisible: false })
-        const dea = chart.addSeries(LineSeries, { color: '#f5b74f', lineWidth: 1, priceScaleId: 'indicator', lastValueVisible: false, priceLineVisible: false })
-        histogram.priceScale().applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } })
-        histogram.setData(macd.map((item, index) => ({
-          time: time(activeBars[start + index]),
-          value: item.histogram,
-          color: item.histogram >= 0 ? 'rgba(242, 90, 98, 0.44)' : 'rgba(47, 194, 134, 0.44)',
-        })))
-        dif.setData(macd.map((item, index) => ({ time: time(activeBars[start + index]), value: item.dif })))
-        dea.setData(macd.map((item, index) => ({ time: time(activeBars[start + index]), value: item.dea })))
-      }
-      if (paneIndicator === 'kdj' && kdj.length) {
-        const start = activeBars.length - kdj.length
-        const kdjLines = [['#7c8cff', 'k'], ['#f5b74f', 'd'], ['#f25a62', 'j']] as const
-        kdjLines.forEach(([color, key]) => {
-          const series = chart.addSeries(LineSeries, { color, lineWidth: 1, priceScaleId: 'indicator', lastValueVisible: false, priceLineVisible: false })
-          series.priceScale().applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } })
-          series.setData(kdj.map((item, index) => ({ time: time(activeBars[start + index]), value: item[key] })))
+        chart.priceScale('right', 1).applyOptions({
+          borderColor: 'rgba(255, 255, 255, 0.085)',
+          scaleMargins: { top: 0.18, bottom: 0.04 },
         })
       }
+      if (paneIndicator === 'macd' && macd.length) {
+        hasSubPane = true
+        const histogram = chart.addSeries(HistogramSeries, { lastValueVisible: false, priceLineVisible: false }, 1)
+        const dif = chart.addSeries(LineSeries, { color: '#7c8cff', lineWidth: 1, lastValueVisible: false, priceLineVisible: false }, 1)
+        const dea = chart.addSeries(LineSeries, { color: '#f5b74f', lineWidth: 1, lastValueVisible: false, priceLineVisible: false }, 1)
+        histogram.setData(macd.map((item, index) => ({
+          time: time(activeBars[macdStart + index]),
+          value: item.histogram,
+          color: item.histogram >= 0 ? 'rgba(242, 90, 98, 0.50)' : 'rgba(47, 194, 134, 0.50)',
+        })))
+        dif.setData(macd.map((item, index) => ({ time: time(activeBars[macdStart + index]), value: item.dif })))
+        dea.setData(macd.map((item, index) => ({ time: time(activeBars[macdStart + index]), value: item.dea })))
+        chart.priceScale('right', 1).applyOptions({
+          borderColor: 'rgba(255, 255, 255, 0.085)',
+          scaleMargins: { top: 0.14, bottom: 0.10 },
+        })
+      }
+      if (paneIndicator === 'kdj' && kdj.length) {
+        hasSubPane = true
+        const kdjLines = [['#7c8cff', 'k'], ['#f5b74f', 'd'], ['#f25a62', 'j']] as const
+        kdjLines.forEach(([color, key]) => {
+          const series = chart.addSeries(LineSeries, { color, lineWidth: 1, lastValueVisible: false, priceLineVisible: false }, 1)
+          series.setData(kdj.map((item, index) => ({ time: time(activeBars[kdjStart + index]), value: item[key] })))
+        })
+        chart.priceScale('right', 1).applyOptions({
+          borderColor: 'rgba(255, 255, 255, 0.085)',
+          scaleMargins: { top: 0.14, bottom: 0.10 },
+        })
+      }
+      if (hasSubPane) {
+        const panes = chart.panes()
+        if (panes.length >= 2) {
+          panes[0].setStretchFactor(0.73)
+          panes[1].setStretchFactor(0.27)
+        }
+      }
 
-      chart.subscribeCrosshairMove((event) => {
-        if (!event.time || !event.point) { setTooltip(null); return }
-        const label = typeof event.time === 'string' ? event.time : ''
-        const index = activeBars.findIndex((bar) => bar.traded_at.slice(0, 10) === label)
-        if (index < 0) { setTooltip(null); return }
+      const buildTooltip = (index: number, anchorX: number, anchorY: number): TooltipState | null => {
         const bar = activeBars[index]
+        if (!bar) return null
+        const prevBar = index > 0 ? activeBars[index - 1] : undefined
+        const pct = prevBar && prevBar.close > 0 ? ((bar.close - prevBar.close) / prevBar.close) * 100 : null
+        const tone = candleTones[index]
+        const ohlc: TooltipOhlc = {
+          open: number(bar.open),
+          high: number(bar.high),
+          low: number(bar.low),
+          close: number(bar.close),
+          changePct: pct === null ? undefined : `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`,
+          tone,
+        }
         const rows: TooltipRow[] = [
-          { label: '开 / 高 / 低 / 收', value: `${number(bar.open)} / ${number(bar.high)} / ${number(bar.low)} / ${number(bar.close)}` },
-          { label: '成交量', value: formatVolume(bar.volume), color: '#8d9bb0' },
+          { label: '成交量', value: formatVolume(bar.volume), color: '#8d9bb0', wide: true },
         ]
+        if (mainIndicators.includes('ma')) {
+          preferences.ma.forEach((period, itemIndex) => {
+            const value = maValues[itemIndex][index]
+            rows.push({
+              label: `MA${period}`,
+              value: candleHistory.length < period || value === null || value === undefined ? '不足' : number(value),
+              color: mainColors[itemIndex],
+            })
+          })
+        }
         if (mainIndicators.includes('ema')) {
           preferences.ema.forEach((period, itemIndex) => {
             const value = emaValues[itemIndex][index]
-            rows.push({ label: `EMA${period}`, value: candleHistory.length < period || value === undefined ? '历史不足' : number(value), color: mainColors[itemIndex] })
+            rows.push({
+              label: `EMA${period}`,
+              value: candleHistory.length < period || value === null || value === undefined ? '不足' : number(value),
+              color: mainColors[itemIndex],
+            })
           })
         }
         if (mainIndicators.includes('boll')) {
           const value = bollValues[index]
-          rows.push({ label: 'BOLL', value: value ? `${number(value.lower)} / ${number(value.middle)} / ${number(value.upper)}` : '历史不足', color: '#f5b74f' })
+          rows.push({
+            label: 'BOLL',
+            value: value ? `${number(value.lower)} / ${number(value.middle)} / ${number(value.upper)}` : '历史不足',
+            color: '#f5b74f',
+            wide: true,
+          })
         }
-        setTooltip({ left: Math.max(8, Math.min(event.point.x + 12, host.clientWidth - 220)), top: Math.max(8, Math.min(event.point.y + 12, 280)), timestamp: bar.traded_at, rows })
+        if (paneIndicator === 'macd' && index >= macdStart) {
+          const item = macd[index - macdStart]
+          if (item) {
+            rows.push(
+              { label: 'DIF', value: number(item.dif), color: '#7c8cff' },
+              { label: 'DEA', value: number(item.dea), color: '#f5b74f' },
+              { label: 'MACD', value: number(item.histogram), color: item.histogram >= 0 ? '#f25a62' : '#2fc286' },
+            )
+          }
+        }
+        if (paneIndicator === 'kdj' && index >= kdjStart) {
+          const item = kdj[index - kdjStart]
+          if (item) {
+            rows.push(
+              { label: 'K', value: number(item.k), color: '#7c8cff' },
+              { label: 'D', value: number(item.d), color: '#f5b74f' },
+              { label: 'J', value: number(item.j), color: '#f25a62' },
+            )
+          }
+        }
+        return { left: anchorX, top: anchorY, timestamp: bar.traded_at, ohlc, rows }
+      }
+
+      const resolveBarIndexAtX = (localX: number): number => {
+        const hoveredTime = chart.timeScale().coordinateToTime(localX)
+        if (typeof hoveredTime === 'string') {
+          const found = barIndexByDate.get(hoveredTime)
+          if (found !== undefined) return found
+        }
+        const logical = chart.timeScale().coordinateToLogical(localX)
+        if (logical !== null && Number.isFinite(logical)) {
+          return Math.max(0, Math.min(activeBars.length - 1, Math.round(logical)))
+        }
+        return -1
+      }
+
+      let longPressTimer: number | null = null
+      let longPressActive = false
+      let pressStart = { x: 0, y: 0 }
+      let lastPointerLocal = { x: 0, y: 0 }
+      let lastCrosshairIndex = -1
+
+      const cancelTimer = () => {
+        if (longPressTimer !== null) {
+          window.clearTimeout(longPressTimer)
+          longPressTimer = null
+        }
+      }
+
+      const showAtPointer = (localX: number, localY: number) => {
+        const resolved = resolveBarIndexAtX(localX)
+        const index = resolved >= 0 ? resolved : lastCrosshairIndex
+        if (index < 0) return
+        const bar = activeBars[index]
+        chart.setCrosshairPosition(bar.close, time(bar), candle)
+        setTooltip(buildTooltip(index, localX, localY))
+      }
+
+      const endLongPress = () => {
+        cancelTimer()
+        if (longPressActive) {
+          longPressActive = false
+          setInspecting(false)
+          setTooltip(null)
+          chart.clearCrosshairPosition()
+          chart.applyOptions({ handleScroll: true })
+        }
+      }
+
+      const handlePointerDown = (event: PointerEvent) => {
+        if (event.pointerType === 'mouse' && event.button !== 0) return
+        const rect = host.getBoundingClientRect()
+        const localX = event.clientX - rect.left
+        const localY = event.clientY - rect.top
+        pressStart = { x: event.clientX, y: event.clientY }
+        lastPointerLocal = { x: localX, y: localY }
+        cancelTimer()
+        longPressTimer = window.setTimeout(() => {
+          longPressTimer = null
+          longPressActive = true
+          setInspecting(true)
+          chart.applyOptions({ handleScroll: false })
+          showAtPointer(lastPointerLocal.x, lastPointerLocal.y)
+        }, LONG_PRESS_DELAY_MS)
+      }
+
+      const handlePointerMove = (event: PointerEvent) => {
+        const rect = host.getBoundingClientRect()
+        const localX = event.clientX - rect.left
+        const localY = event.clientY - rect.top
+        lastPointerLocal = { x: localX, y: localY }
+        if (longPressActive) {
+          showAtPointer(localX, localY)
+          return
+        }
+        if (longPressTimer !== null) {
+          const dx = event.clientX - pressStart.x
+          const dy = event.clientY - pressStart.y
+          if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_TOLERANCE_PX) {
+            cancelTimer()
+          }
+        }
+      }
+
+      const handleContextMenu = (event: MouseEvent) => {
+        if (longPressActive) event.preventDefault()
+      }
+
+      host.addEventListener('pointerdown', handlePointerDown)
+      host.addEventListener('pointermove', handlePointerMove)
+      host.addEventListener('contextmenu', handleContextMenu)
+      window.addEventListener('pointerup', endLongPress)
+      window.addEventListener('pointercancel', endLongPress)
+      window.addEventListener('blur', endLongPress)
+
+      chart.subscribeCrosshairMove((event) => {
+        if (!event.time) {
+          lastCrosshairIndex = -1
+          return
+        }
+        const label = typeof event.time === 'string' ? event.time : ''
+        const index = barIndexByDate.get(label) ?? -1
+        lastCrosshairIndex = index
+        if (longPressActive && index >= 0) {
+          setTooltip(buildTooltip(index, lastPointerLocal.x, lastPointerLocal.y))
+        }
       })
+
       chart.timeScale().fitContent()
       const observer = new ResizeObserver(() => chart.applyOptions({ width: host.clientWidth, height: host.clientHeight }))
       observer.observe(host)
-      cleanup = () => { observer.disconnect(); chart.remove() }
+      cleanup = () => {
+        endLongPress()
+        host.removeEventListener('pointerdown', handlePointerDown)
+        host.removeEventListener('pointermove', handlePointerMove)
+        host.removeEventListener('contextmenu', handleContextMenu)
+        window.removeEventListener('pointerup', endLongPress)
+        window.removeEventListener('pointercancel', endLongPress)
+        window.removeEventListener('blur', endLongPress)
+        observer.disconnect()
+        chart.remove()
+      }
     })
-    return () => { disposed = true; cleanup?.() }
+    return () => {
+      disposed = true
+      setTooltip(null)
+      setInspecting(false)
+      cleanup?.()
+    }
   }, [activeBars, candleHistory, indicatorOffset, mainIndicators, paneIndicator, preferences])
 
   const latest = dailyBars.at(-1)
@@ -241,7 +450,11 @@ export function StockKlineChart({ tsCode }: { tsCode: string }) {
         </Space>
       </div>
 
-      <div className="stock-kline-chart__host" ref={hostRef} data-testid="stock-kline-chart">
+      <div
+        className={`stock-kline-chart__host ${inspecting ? 'is-inspecting' : ''}`}
+        ref={hostRef}
+        data-testid="stock-kline-chart"
+      >
         {tooltip ? <IndicatorTooltip {...tooltip} mode="daily" /> : null}
       </div>
       <IndicatorSettingsDrawer tsCode={tsCode} open={settingsOpen} onClose={() => setSettingsOpen(false)} />

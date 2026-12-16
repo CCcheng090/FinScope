@@ -1673,6 +1673,18 @@ class FastMarketSyncService:
         events_by_code = self.repository.list_all_verified_events_recent(score_as_of - timedelta(days=35))
         penalties_by_code = self.repository.list_all_verified_risk_penalties()
 
+        from finscope.services.strategy_shadow_diff import ScoringStrategyService
+
+        active_strategy = None
+        getter = getattr(self.repository, "get_runtime_settings", None)
+        if callable(getter):
+            try:
+                overrides, _ = getter()
+                if overrides.get("scoring_strategy_id", "").strip():
+                    active_strategy = ScoringStrategyService(self.repository).resolve_active()
+            except Exception:
+                active_strategy = None
+
         all_codes = sorted(set(securities_by_code) | set(bars_by_code))
         scorecards: list[ResearchScorecard] = []
         for code in all_codes:
@@ -1720,6 +1732,7 @@ class FastMarketSyncService:
                 valuation_snapshot=valuation,
                 verified_events=events,
                 verified_risk_penalties=penalties,
+                strategy=active_strategy,
             )
             scorecards.append(card)
 

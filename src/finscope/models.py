@@ -69,13 +69,23 @@ class ClaimEvidence(BaseModel):
     upstream_claim_ids: list[Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{2,63}$")]] = Field(
         default_factory=list
     )
+    debate_round: int | None = Field(default=None, ge=1, le=5)
+    relation: Literal["open", "rebut", "defend", "concede", "synthesize"] | None = None
+    target_claim_ids: list[Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{2,63}$")]] = Field(
+        default_factory=list
+    )
+    invalidation_condition: str | None = None
 
     @model_validator(mode="after")
     def lineage_must_be_acyclic_at_claim(self) -> "ClaimEvidence":
         if len(self.upstream_claim_ids) != len(set(self.upstream_claim_ids)):
             raise ValueError("duplicate upstream claim IDs are not allowed")
+        if len(self.target_claim_ids) != len(set(self.target_claim_ids)):
+            raise ValueError("duplicate target claim IDs are not allowed")
         if self.claim_id is not None and self.claim_id in self.upstream_claim_ids:
             raise ValueError("a claim cannot reference itself")
+        if self.claim_id is not None and self.claim_id in self.target_claim_ids:
+            raise ValueError("a claim cannot target itself")
         return self
 
 
@@ -90,6 +100,9 @@ class AgentAssessment(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
     uncertainties: list[str] = Field(default_factory=list)
     confidence: float = Field(ge=0, le=1)
+    debate_round: int | None = Field(default=None, ge=1, le=5)
+    debate_stage: Literal["opening", "rebuttal", "adjudication"] | None = None
+    strategy_version: str | None = None
 
     @model_validator(mode="after")
     def claim_evidence_must_reference_declared_claims(self) -> "AgentAssessment":
@@ -100,6 +113,31 @@ class AgentAssessment(BaseModel):
         if unmapped_claims:
             raise ValueError("claim_evidence contains claims absent from claims")
         return self
+
+
+class DebateIssueVerdict(BaseModel):
+    """Structured per-issue adjudication produced by the research manager."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    topic: str = Field(min_length=1)
+    bull_claim_ids: list[str] = Field(default_factory=list)
+    bear_claim_ids: list[str] = Field(default_factory=list)
+    evidence_assessment: str = Field(min_length=1)
+    verdict: Literal["bull_stronger", "bear_stronger", "balanced", "insufficient_evidence"]
+    resolution_condition: str = Field(min_length=1)
+
+
+class DebateVerdict(BaseModel):
+    """Summary of multi-round adversarial debate convergence and issue rulings."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    rounds_completed: int = Field(ge=1, le=5)
+    stopped_reason: Literal["max_rounds", "converged", "insufficient_upstream"] = "max_rounds"
+    consensus_points: list[str] = Field(default_factory=list)
+    issues: list[DebateIssueVerdict] = Field(default_factory=list)
+    key_watch_triggers: list[str] = Field(default_factory=list)
 
 
 class ResearchBrief(BaseModel):
@@ -114,6 +152,7 @@ class ResearchBrief(BaseModel):
     action: Literal["monitor", "review", "ignore"] = "monitor"
     generated_at: datetime = Field(default_factory=datetime.now)
     disclaimer: str = "仅用于研究辅助，不构成任何投资建议。"
+    debate_verdict: DebateVerdict | None = None
 
     @model_validator(mode="after")
     def evidence_cannot_exceed_claim_coverage(self) -> "ResearchBrief":

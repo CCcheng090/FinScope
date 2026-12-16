@@ -254,3 +254,89 @@ def test_workbench_exposes_compact_tv_votes_in_scorecard_factor_details(api_clie
     assert tech["tv_total"] == tech["ma_total"] + tech["osc_total"]
     assert tech["tv_rating"] in {"强烈看多", "看多", "中立", "看空", "强烈看空"}
 
+    profile = response.json()["data"]["trading_profile"]
+    assert profile["bar_count"] == 60
+    assert profile["zone_120d"] is not None
+    assert profile["avg_amount_20d_yuan"] is not None
+    assert profile["ann_vol_pct"] is not None
+    assert profile["max_drawdown_pct"] is not None
+    assert profile["next_limit_up"] is not None
+    assert profile["next_limit_down"] is not None
+    assert profile["limit_ratio"] == 0.1
+    assert response.json()["data"]["recent_briefs"] == []
+
+
+def test_workbench_includes_stock_recent_briefs_read_only(api_client, api_repository) -> None:
+    from finscope.models import AgentAssessment, DebateIssueVerdict, DebateVerdict, ResearchBrief, RiskLevel, StockEvent
+
+    api_repository.upsert_securities([
+        Security(ts_code=CODE, name="贵州茅台"),
+        Security(ts_code="000858.SZ", name="五粮液"),
+    ])
+    event_a = StockEvent(
+        event_id="evt-a", ts_code=CODE, name="贵州茅台",
+        event_type="scorecard_research", occurred_at=AS_OF, detected_at=AS_OF,
+        trigger_reason="测试", trigger_value=72.0, source_ids=["src-a"],
+    )
+    assessment = AgentAssessment(
+        agent_name="research_manager", stance="neutral",
+        summary="汇总结论", claims=["核心结论"], evidence_ids=["src-a"],
+        uncertainties=[], confidence=0.7,
+    )
+    brief_a = ResearchBrief(
+        brief_id="brief-mt-1",
+        event=event_a,
+        risk_level=RiskLevel.MEDIUM,
+        evidence_completeness=0.85,
+        assessments=[assessment],
+        final_summary="贵州茅台多空辩论后偏向多头观察。",
+        action="review",
+        generated_at=AS_OF,
+        debate_verdict=DebateVerdict(
+            rounds_completed=2,
+            stopped_reason="max_rounds",
+            issues=[
+                DebateIssueVerdict(
+                    topic="盈利韧性与估值匹配度",
+                    evidence_assessment="多头证据更充分",
+                    verdict="bull_stronger",
+                    resolution_condition="关注下季报营收增速是否低于预期",
+                ),
+            ],
+        ),
+    )
+    event_b = StockEvent(
+        event_id="evt-b", ts_code="000858.SZ", name="五粮液",
+        event_type="scorecard_research", occurred_at=AS_OF, detected_at=AS_OF,
+        trigger_reason="测试", trigger_value=60.0, source_ids=["src-b"],
+    )
+    brief_b = ResearchBrief(
+        brief_id="brief-wly-1",
+        event=event_b,
+        risk_level=RiskLevel.LOW,
+        evidence_completeness=0.9,
+        assessments=[assessment],
+        final_summary="五粮液结论不应出现在茅台工作台。",
+        action="review",
+        generated_at=AS_OF,
+    )
+    run_mt = api_repository.save_research_run(
+        brief_a,
+        model_name="deepseek-flash",
+        prompt_version="debate-v3-r2@institutional_balanced@1.1.0",
+    )
+    api_repository.save_research_run(
+        brief_b,
+        model_name="deepseek-flash",
+        prompt_version="debate-v3-r2@institutional_balanced@1.1.0",
+    )
+
+    response = api_client.get(f"/api/v1/stocks/{CODE}/workbench")
+    assert response.status_code == 200
+    recent = response.json()["data"]["recent_briefs"]
+    assert len(recent) == 1
+    assert recent[0]["run_id"] == run_mt
+    assert recent[0]["verdict_winner"] == "bull"
+    assert recent[0]["risk_level"] == "medium"
+    assert "贵州茅台" in recent[0]["final_summary"]
+

@@ -44,6 +44,36 @@ const workbenchPayload = {
     ] },
     sources: { state: 'available', items: [{ source_id: 'market-1', source_type: 'market', title: '冻结行情', published_at: '2026-07-25T15:00:00', excerpt: '缓存日线' }] },
     provenance: { state: 'partial', missing_source_ids: ['notice-1'] },
+    trading_profile: {
+      bar_count: 120,
+      latest_close: 1425,
+      avg_amount_20d_yuan: 4_850_000_000,
+      low_liquidity_2e: false,
+      chg_5d_pct: 3.42,
+      zone_window_bars: 120,
+      zone_120d: 0.62,
+      chase_high_warning: false,
+      risk_window_bars: 120,
+      ann_vol_pct: 21.4,
+      max_drawdown_pct: -12.8,
+      worst_5d_pct: -5.6,
+      worst_20d_pct: -9.4,
+      next_limit_up: 1567.5,
+      next_limit_down: 1282.5,
+      limit_ratio: 0.1,
+    },
+    recent_briefs: [{
+      run_id: 'run-1',
+      model_name: 'deepseek-v4-pro',
+      prompt_version: 'debate-v3-r2@institutional_balanced@1.1.0',
+      created_at: '2026-07-25T18:00:00',
+      snapshot_state: 'valid',
+      risk_level: 'medium',
+      final_summary: '多空辩论后偏向关注，核心观察业绩兑现与渠道动销。',
+      verdict_winner: 'bull',
+      verdict_conviction: 'medium',
+      debate_rounds_completed: 2,
+    }],
   }, error: null,
 }
 
@@ -95,13 +125,37 @@ describe('WorkbenchPage', () => {
     ])
   })
 
-  it('renders backend risk semantics verbatim with explicit gaps from its cached read model', async () => {
+  it('renders compact risk sentinel inline and moves detailed gaps and provenance into the audit drawer', async () => {
     renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
     expect(await screen.findByText('贵州茅台')).toBeVisible()
     expect(screen.getAllByText('未发现已验证硬风险熔断，不代表全部风险已核查。')).not.toHaveLength(0)
-    expect(screen.getByText('质押未覆盖')).toBeVisible()
-    expect(screen.getByText('估值来源不可用')).toBeVisible()
-    expect(screen.getByText('来源快照不完整：notice-1；请在“查看证据”中核对。')).toBeVisible()
+    expect(screen.queryByText('风险雷达')).not.toBeInTheDocument()
+    expect(screen.queryByText('数据状态与来源审计')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /来源审计/ }))
+    expect(await screen.findByText('证据来源与引用关系')).toBeVisible()
+    const auditSection = await screen.findByRole('region', { name: '风控与数据来源审计' })
+    expect(within(auditSection).getByText('质押未覆盖')).toBeVisible()
+    expect(within(auditSection).getByText('估值来源不可用')).toBeVisible()
+    expect(within(auditSection).getByText('行业分类：来源暂不可用')).toBeVisible()
+    expect(screen.getByText(/来源快照不完整：notice-1/)).toBeVisible()
+  })
+
+  it('renders deterministic trading boundaries, historical drawdowns, and archived briefs for the current stock', async () => {
+    renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
+    await screen.findByText('贵州茅台')
+
+    expect(screen.getByText('交易边界与历史风控')).toBeVisible()
+    expect(screen.getByText('62% · 中枢区间')).toBeVisible()
+    expect(screen.getByText('48.50亿')).toBeVisible()
+    expect(screen.getByText('1567.50')).toBeVisible()
+    expect(screen.getByText('1282.50')).toBeVisible()
+    expect(screen.getByText('21.4%')).toBeVisible()
+    expect(screen.getByText('-12.8%')).toBeVisible()
+
+    expect(screen.getByText('历史研究简报')).toBeVisible()
+    expect(screen.getByText('多头占优')).toBeVisible()
+    expect(screen.getByText(/多空辩论后偏向关注/)).toBeVisible()
   })
 
   it('renders the 5-tier A-share rating gauge and compact technical vote summary without a 26-row table', async () => {
@@ -113,6 +167,13 @@ describe('WorkbenchPage', () => {
     expect(screen.getByLabelText('强烈看空，0–24 分')).toBeVisible()
     expect(screen.getByLabelText('看多，55–74 分')).toBeVisible()
     expect(screen.getByLabelText('强烈看多，75–100 分')).toBeVisible()
+    const needle = document.querySelector('.attention-rating-gauge__needle')
+    expect(needle).not.toBeNull()
+    expect(needle?.getAttribute('transform')).toBeNull()
+    expect((needle as SVGGElement).style.transform).toBe('rotate(36deg)')
+    const pivot = document.querySelector('.attention-rating-gauge__pivot-outer')
+    expect(pivot?.getAttribute('cx')).toBe('100')
+    expect(pivot?.getAttribute('cy')).toBe('90')
     expect(screen.getByLabelText('技术指标投票汇总')).toBeVisible()
     expect(screen.getByText('震荡指标')).toBeVisible()
     expect(screen.getByText('移动平均线')).toBeVisible()
@@ -145,10 +206,10 @@ describe('WorkbenchPage', () => {
     expect(gauge.compareDocumentPosition(scoreMode) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
-  it('renders source availability fields and a Lightweight Charts mount from the cached DTO', async () => {
+  it('renders source availability summary in the header audit pill and mounts Lightweight Charts from the cached DTO', async () => {
     renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
     await screen.findByText('贵州茅台')
-    expect(screen.getByText('1 项来源可用，1 项来源暂不可用')).toBeVisible()
+    expect(screen.getByRole('button', { name: /来源审计 · 1 项来源可用，1 项来源暂不可用/ })).toBeVisible()
     expect(screen.queryByText('news · unavailable')).not.toBeInTheDocument()
     expect(screen.queryByText('错误代码：source_unavailable')).not.toBeInTheDocument()
     expect(await screen.findByTestId('stock-kline-chart')).toBeVisible()
@@ -173,7 +234,6 @@ describe('WorkbenchPage', () => {
     expect(screen.getByText('KDJ')).toBeVisible()
     expect(screen.getByRole('button', { name: '指标设置' })).toBeVisible()
     expect(screen.getByText('技术面')).toBeVisible()
-    expect(screen.getByText('行业分类：来源暂不可用')).toBeVisible()
     expect(screen.queryByText('industry/AKShare/stock_individual_info_em：unavailable')).not.toBeInTheDocument()
   })
 
@@ -236,6 +296,47 @@ describe('WorkbenchPage', () => {
     server.use(http.get(/\/api\/v1\/stocks\/600519\.SH\/workbench$/, () => HttpResponse.json({ data: { ...workbenchPayload.data, source_statuses: { state: 'available', items: [{ domain: 'market', availability: 42 }] } }, error: null })))
     renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
     expect(await screen.findByText('工作台暂时无法加载')).toBeVisible()
+  })
+
+  it('shows granular Chinese toast notification on research failure without rendering an inline banner', async () => {
+    server.use(
+      http.post(/\/api\/v1\/stocks\/600519\.SH\/research-runs$/, () => HttpResponse.json({
+        data: { operation: 'research', status: 'queued', error_code: null, details: { job_id: 'job-balance-402', ts_code: '600519.SH', name: '贵州茅台' } },
+        error: null,
+      })),
+      http.get(/\/api\/v1\/research-runs\/jobs\/job-balance-402$/, () => HttpResponse.json({
+        data: {
+          job_id: 'job-balance-402',
+          ts_code: '600519.SH',
+          name: '贵州茅台',
+          status: 'failed',
+          stage: 'failed',
+          run_id: null,
+          notification_id: 'notice-balance-402',
+          error_code: 'llm_insufficient_balance',
+          created_at: '2026-12-16T12:40:00',
+          started_at: '2026-12-16T12:40:00',
+          completed_at: '2026-12-16T12:40:05',
+          updated_at: '2026-12-16T12:40:05',
+        },
+        error: null,
+      })),
+    )
+
+    renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
+    await screen.findByText('贵州茅台')
+
+    fireEvent.click(screen.getByRole('button', { name: '生成深度研究简报' }))
+    const confirmBtn = await screen.findByRole('button', { name: /确\s*认\s*生\s*成/ })
+    fireEvent.click(confirmBtn)
+
+    expect(await screen.findByText('贵州茅台 · 模型账号余额不足')).toBeVisible()
+    expect(screen.getByText(/HTTP 402/)).toBeVisible()
+    expect(screen.getByRole('button', { name: '前往系统设置' })).toBeVisible()
+    expect(document.querySelector('.ant-notification-notice')).not.toBeNull()
+    expect(document.querySelector('.workbench-job-banner')).toBeNull()
+    expect(document.querySelector('.ant-alert-warning')).toBeNull()
+    expect(screen.queryByText(/简报未完成/)).not.toBeInTheDocument()
   })
 })
 

@@ -7,7 +7,7 @@ investment signal by accident.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from enum import StrEnum
 from statistics import fmean
@@ -176,7 +176,7 @@ class ResearchScorecard(BaseModel):
     coverage_rate: float = Field(ge=0, le=1)
     factor_scores: dict[str, float | None]
     factor_statuses: dict[str, FactorStatus] = Field(default_factory=dict)
-    factor_details: dict[str, dict[str, float | int | str | tuple[str, ...] | None]] = Field(default_factory=dict)
+    factor_details: dict[str, dict[str, float | int | bool | str | tuple[str, ...] | None]] = Field(default_factory=dict)
     base_score: float = Field(default=0, ge=0, le=100)
     risk_penalty: float = Field(default=0, ge=0, le=25)
     risk_penalty_source_ids: tuple[str, ...] = ()
@@ -246,16 +246,98 @@ def _technical_score(
     return result, [], [item.source_id for item in ordered]
 
 
-def _rating_from_score(score: float) -> AttentionRating:
-    if score >= 75.0:
+def _rating_from_score(
+    score: float,
+    *,
+    strong_bull: float = 75.0,
+    bull: float = 55.0,
+    neutral: float = 45.0,
+    bear: float = 25.0,
+) -> AttentionRating:
+    if score >= strong_bull:
         return AttentionRating.STRONG_BULL
-    if score >= 55.0:
+    if score >= bull:
         return AttentionRating.BULL
-    if score >= 45.0:
+    if score >= neutral:
         return AttentionRating.NEUTRAL
-    if score >= 25.0:
+    if score >= bear:
         return AttentionRating.BEAR
     return AttentionRating.STRONG_BEAR
+
+
+def compute_score_with_spec(
+    *,
+    spec: Any,
+    technical_score: float | None,
+    fundamental_score: float | None,
+    valuation_score: float | None,
+    extra_factor_scores: Mapping[str, float | None] | None = None,
+    event_delta: float = 0.0,
+    risk_penalty: float = 0.0,
+    hard_risk_triggered: bool = False,
+) -> tuple[float, float, float, AttentionRating, bool]:
+    """Evaluate combined score & 5-tier rating using a versioned ScoringStrategySpec."""
+
+    weights = spec.weight_map()
+    core: dict[str, float | None] = {
+        "technical": technical_score,
+        "fundamental": fundamental_score,
+        "valuation": valuation_score,
+    }
+    if extra_factor_scores:
+        for name, value in extra_factor_scores.items():
+            if name in weights and name not in core:
+                core[name] = value
+    for name in weights:
+        core.setdefault(name, None)
+    available_weight = sum(weights[name] for name, value in core.items() if value is not None)
+    coverage_rate = round(available_weight / 100.0, 4)
+
+    max_delta = float(spec.event_modifier.max_abs_delta)
+    clamped_delta = max(-max_delta, min(max_delta, float(event_delta)))
+    anchor = float(spec.neutral_anchor)
+    if available_weight == 0:
+        base_score = 0.0
+    else:
+        weighted = (
+            sum(
+                weights[name] * (float(value) if value is not None else anchor)
+                for name, value in core.items()
+            )
+            / 100.0
+        )
+        base_score = _clamp(weighted + clamped_delta)
+
+    capped_penalty = min(max(0.0, float(risk_penalty)), float(spec.risk_penalty_max))
+    score = _clamp(base_score - capped_penalty)
+
+    thresholds = spec.rating_thresholds
+    caps = spec.coverage_caps
+    if hard_risk_triggered:
+        rating = AttentionRating.STRONG_BEAR
+    elif available_weight == 0:
+        rating = AttentionRating.NEUTRAL
+    else:
+        rating = _rating_from_score(
+            score,
+            strong_bull=thresholds.strong_bull,
+            bull=thresholds.bull,
+            neutral=thresholds.neutral,
+            bear=thresholds.bear,
+        )
+        if caps.require_technical_for_above_neutral and technical_score is None:
+            rating = _cap_rating(rating, AttentionRating.NEUTRAL)
+        if coverage_rate < caps.min_for_above_neutral:
+            rating = _cap_rating(rating, AttentionRating.NEUTRAL)
+        elif coverage_rate < caps.min_for_strong_bull:
+            rating = _cap_rating(rating, AttentionRating.BULL)
+
+    deep_research_eligible = (
+        not hard_risk_triggered
+        and score >= float(spec.deep_research_threshold)
+        and rating in {AttentionRating.STRONG_BULL, AttentionRating.BULL}
+    )
+    return base_score, score, coverage_rate, rating, deep_research_eligible
 
 
 def _cap_rating(rating: AttentionRating, maximum: AttentionRating) -> AttentionRating:
@@ -356,13 +438,34 @@ def build_scorecard(
     verified_events: list[object] | tuple[object, ...] = (),
     verified_risk_penalties: Sequence[object] = (),
     risk_penalty: float = 0,
+    strategy: object | None = None,
 ) -> ResearchScorecard:
     """Build a scorecard without silently filling missing facts.
 
     Financial industries are deliberately capped until a separately validated
     template exists.  Uncovered risks are disclosed rather than interpreted as
-    absent risks.
+    absent risks.  When ``strategy`` (a ``ScoringStrategySpec``) is provided,
+    factor calculation and aggregation run through the pluggable FactorRegistry.
     """
+
+    if strategy is not None:
+        return _build_scorecard_with_strategy(
+            strategy=strategy,
+            ts_code=ts_code,
+            as_of=as_of,
+            industry_kind=industry_kind,
+            bars=bars,
+            financial_snapshot=financial_snapshot,
+            valuation_score=valuation_score,
+            event_score=event_score,
+            hard_risks=hard_risks,
+            additional_source_ids=additional_source_ids,
+            additional_data_gaps=additional_data_gaps,
+            uncovered_risks=uncovered_risks,
+            valuation_snapshot=valuation_snapshot,
+            verified_events=verified_events,
+            verified_risk_penalties=verified_risk_penalties,
+        )
 
     policy = policy or ScorePolicy()
     gaps: list[str] = []
@@ -581,5 +684,192 @@ def build_scorecard(
         hard_risk_flags=risks, data_gaps=tuple(dict.fromkeys(gaps)),
         risk_not_covered=tuple(risk_not_covered), source_ids=sources,
         policy_version=policy.version,
+        deep_research_eligible=deep_research_eligible,
+    )
+
+
+def _build_scorecard_with_strategy(
+    *,
+    strategy: Any,
+    ts_code: str,
+    as_of: datetime,
+    industry_kind: IndustryKind,
+    bars: list[DailyBar],
+    financial_snapshot: FinancialSnapshot | None,
+    valuation_score: float | None,
+    event_score: float | None,
+    hard_risks: list[HardRiskFlag] | None,
+    additional_source_ids: list[str] | tuple[str, ...],
+    additional_data_gaps: list[str] | tuple[str, ...],
+    uncovered_risks: list[str] | tuple[str, ...] | None,
+    valuation_snapshot: object | None,
+    verified_events: list[object] | tuple[object, ...],
+    verified_risk_penalties: Sequence[object],
+) -> ResearchScorecard:
+    from finscope.research.factors import DEFAULT_FACTOR_REGISTRY, FactorContext
+    from .facts import VerifiedRiskPenalty
+
+    gaps: list[str] = []
+    risk_not_covered = list(uncovered_risks) if uncovered_risks is not None else ["质押", "减持", "立案调查", "解禁"]
+    if valuation_score is not None:
+        gaps.append("已忽略未审计的估值裸分数")
+    if event_score is not None:
+        gaps.append("已忽略未审计的事件裸分数")
+
+    outputs = {}
+    for slot in strategy.factors:
+        calc = DEFAULT_FACTOR_REGISTRY.get(slot.calculator_id)
+        ctx = FactorContext(
+            ts_code=ts_code,
+            as_of=as_of,
+            industry_kind=industry_kind,
+            bars=bars,
+            financial_snapshot=financial_snapshot,
+            valuation_snapshot=valuation_snapshot,
+            verified_events=verified_events,
+            max_age_days=slot.max_age_days,
+            params=dict(slot.params),
+        )
+        out = calc(ctx)
+        outputs[slot.factor_name] = out
+        gaps.extend(out.gaps)
+
+    gaps.extend(additional_data_gaps)
+
+    event_spec = strategy.event_modifier
+    event_calc = DEFAULT_FACTOR_REGISTRY.get(event_spec.calculator_id)
+    event_out = event_calc(
+        FactorContext(
+            ts_code=ts_code,
+            as_of=as_of,
+            industry_kind=industry_kind,
+            bars=bars,
+            financial_snapshot=financial_snapshot,
+            valuation_snapshot=valuation_snapshot,
+            verified_events=verified_events,
+            max_age_days=event_spec.max_age_days,
+            params={
+                "step_delta": event_spec.step_delta,
+                "max_abs_delta": event_spec.max_abs_delta,
+                "neutral_anchor": strategy.neutral_anchor,
+            },
+        )
+    )
+    gaps.extend(event_out.gaps)
+
+    risks = tuple(item for item in (hard_risks or []) if item.verified and item.severe)
+    hard_risk_codes = {item.code for item in risks}
+    hard_risk_sources = {item.source_id for item in risks}
+    accepted_penalties: list[VerifiedRiskPenalty] = []
+    seen_penalty_keys: set[tuple[str, str]] = set()
+    for item in verified_risk_penalties:
+        if not isinstance(item, VerifiedRiskPenalty):
+            continue
+        if item.code in hard_risk_codes or item.source_id in hard_risk_sources:
+            continue
+        identity = (item.code, item.source_id)
+        if identity in seen_penalty_keys:
+            continue
+        seen_penalty_keys.add(identity)
+        accepted_penalties.append(item)
+    applied_penalty = min(
+        sum(item.points for item in accepted_penalties), float(strategy.risk_penalty_max),
+    )
+    penalty_sources = tuple(dict.fromkeys(item.source_id for item in accepted_penalties))
+
+    core_names = [slot.factor_name for slot in strategy.factors]
+    ordered_names = [
+        *(name for name in ("fundamental", "valuation", "technical") if name in outputs),
+        *(name for name in core_names if name not in {"fundamental", "valuation", "technical"}),
+    ]
+    factor_scores = {
+        **{name: outputs[name].score for name in ordered_names},
+        "event": event_out.score,
+    }
+    factor_statuses = {
+        **{name: FactorStatus(outputs[name].status) for name in ordered_names},
+        "event": FactorStatus(event_out.status),
+    }
+    extra_scores = {
+        name: outputs[name].score
+        for name in ordered_names
+        if name not in {"fundamental", "valuation", "technical"}
+    }
+
+    base_score, score, coverage_rate, rating, deep_research_eligible = compute_score_with_spec(
+        spec=strategy,
+        technical_score=factor_scores["technical"],
+        fundamental_score=factor_scores["fundamental"],
+        valuation_score=factor_scores["valuation"],
+        extra_factor_scores=extra_scores or None,
+        event_delta=event_out.event_delta,
+        risk_penalty=applied_penalty,
+        hard_risk_triggered=bool(risks),
+    )
+
+    weights = strategy.weight_map()
+    factor_details: dict[str, dict[str, float | int | bool | str | tuple[str, ...] | None]] = {}
+    for name in ordered_names:
+        out = outputs[name]
+        val = out.score
+        entry: dict[str, float | int | bool | str | tuple[str, ...] | None] = {
+            "score": val,
+            "weight": float(weights[name]),
+            "status": factor_statuses[name].value,
+            "contribution": round(weights[name] * val / 100.0, 2) if val is not None else None,
+            "source_ids": out.source_ids if val is not None else (),
+        }
+        if out.extra_details:
+            entry.update(out.extra_details)
+        factor_details[name] = entry
+    factor_details["event"] = {
+        "score": event_out.score,
+        "weight": 0.0,
+        "delta": event_out.event_delta if event_out.score is not None else None,
+        "status": factor_statuses["event"].value,
+        "contribution": event_out.event_delta if event_out.score is not None else None,
+        "source_ids": event_out.source_ids if event_out.score is not None else (),
+    }
+
+    extra_sources = [
+        source_id
+        for name in ordered_names
+        if name not in {"technical", "fundamental", "valuation"}
+        for source_id in outputs[name].source_ids
+    ]
+    sources = tuple(
+        dict.fromkeys(
+            [
+                *outputs["technical"].source_ids,
+                *extra_sources,
+                *outputs["fundamental"].source_ids,
+                *additional_source_ids,
+                *outputs["valuation"].source_ids,
+                *event_out.source_ids,
+                *(item.source_id for item in risks),
+                *penalty_sources,
+            ]
+        )
+    )
+    return ResearchScorecard(
+        ts_code=ts_code,
+        as_of=as_of,
+        style=ResearchStyle(strategy.style),
+        industry_kind=industry_kind,
+        score=score,
+        rating=rating,
+        coverage_rate=coverage_rate,
+        factor_scores=factor_scores,
+        hard_risk_triggered=bool(risks),
+        factor_statuses=factor_statuses,
+        factor_details=factor_details,
+        base_score=_clamp(base_score),
+        risk_penalty=applied_penalty,
+        risk_penalty_source_ids=penalty_sources,
+        hard_risk_flags=risks,
+        data_gaps=tuple(dict.fromkeys(gaps)),
+        risk_not_covered=tuple(risk_not_covered),
+        source_ids=sources,
+        policy_version=strategy.policy_version,
         deep_research_eligible=deep_research_eligible,
     )

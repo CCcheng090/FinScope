@@ -144,6 +144,38 @@ export interface IntradayBarSeries {
   bars: CachedIntradayBar[]
 }
 
+export interface WorkbenchTradingProfile {
+  bar_count: number
+  latest_close: number | null
+  avg_amount_20d_yuan: number | null
+  low_liquidity_2e: boolean | null
+  chg_5d_pct: number | null
+  zone_window_bars: number
+  zone_120d: number | null
+  chase_high_warning: boolean | null
+  risk_window_bars: number
+  ann_vol_pct: number | null
+  max_drawdown_pct: number | null
+  worst_5d_pct: number | null
+  worst_20d_pct: number | null
+  next_limit_up: number | null
+  next_limit_down: number | null
+  limit_ratio: number | null
+}
+
+export interface WorkbenchRecentBrief {
+  run_id: string
+  model_name: string
+  prompt_version: string
+  created_at: string
+  snapshot_state: string
+  risk_level: string | null
+  final_summary: string
+  verdict_winner: string | null
+  verdict_conviction: string | null
+  debate_rounds_completed: number | null
+}
+
 export interface Workbench {
   identity: { ts_code: string; name: string; enabled: boolean }
   market: { state: string; latest_data_at: string | null; bars: CachedBar[] }
@@ -156,6 +188,8 @@ export interface Workbench {
   source_statuses: { state: string; items: JsonRecord[] }
   sources: { state: string; items: Source[] }
   provenance: { state: string; missing_source_ids: string[] }
+  trading_profile?: WorkbenchTradingProfile | null
+  recent_briefs?: WorkbenchRecentBrief[]
 }
 
 export interface Source {
@@ -292,6 +326,9 @@ export interface ResearchJobList {
   items: ResearchJob[]
 }
 
+export type DebateRelation = 'open' | 'rebut' | 'defend' | 'concede' | 'synthesize'
+export type DebateVerdictOutcome = 'bull_stronger' | 'bear_stronger' | 'balanced' | 'insufficient_evidence'
+
 export interface Assessment {
   agent_name: string
   stance: string
@@ -301,6 +338,9 @@ export interface Assessment {
   evidence_ids: string[]
   uncertainties: string[]
   confidence: number
+  debate_round?: number | null
+  debate_stage?: 'opening' | 'rebuttal' | 'adjudication' | null
+  strategy_version?: string | null
 }
 
 export interface ClaimEvidence {
@@ -308,6 +348,27 @@ export interface ClaimEvidence {
   claim: string
   evidence_ids: string[]
   upstream_claim_ids?: string[]
+  debate_round?: number | null
+  relation?: DebateRelation | null
+  target_claim_ids?: string[]
+  invalidation_condition?: string | null
+}
+
+export interface DebateIssueVerdict {
+  topic: string
+  bull_claim_ids: string[]
+  bear_claim_ids: string[]
+  evidence_assessment: string
+  verdict: DebateVerdictOutcome
+  resolution_condition: string
+}
+
+export interface DebateVerdict {
+  rounds_completed: number
+  stopped_reason: 'max_rounds' | 'converged' | 'insufficient_upstream'
+  consensus_points: string[]
+  issues: DebateIssueVerdict[]
+  key_watch_triggers: string[]
 }
 
 export interface FrozenSnapshot {
@@ -331,11 +392,14 @@ export interface ResearchRunDetail extends ResearchRunListItem {
     disclaimer: string
     event: JsonRecord
     assessments: Assessment[]
+    debate_verdict?: DebateVerdict | null
   }
   snapshot: FrozenSnapshot | null
 }
 
 export type CredentialSource = 'saved' | 'env' | 'unset'
+
+export type ThinkingMode = 'auto' | 'enabled' | 'disabled'
 
 export interface LLMProviderPreset {
   id: string
@@ -343,6 +407,7 @@ export interface LLMProviderPreset {
   base_url: string
   default_model: string
   models: string[]
+  reasoning_models?: string[]
 }
 
 export interface RuntimeConfig {
@@ -354,6 +419,10 @@ export interface RuntimeConfig {
   llm_api_key_source: CredentialSource
   llm_timeout_seconds: number
   llm_max_tokens: number
+  llm_thinking_mode?: ThinkingMode
+  llm_debate_rounds?: number
+  agent_strategy_pack_id?: string
+  scoring_strategy_id?: string
   has_tushare_token: boolean
   tushare_token_masked: string | null
   tushare_token_source: CredentialSource
@@ -369,6 +438,8 @@ export interface RuntimeConfigUpdate {
   clear_llm_api_key?: boolean
   llm_timeout_seconds?: number
   llm_max_tokens?: number
+  llm_thinking_mode?: ThinkingMode
+  llm_debate_rounds?: number
   tushare_token?: string
   clear_tushare_token?: boolean
 }
@@ -392,4 +463,124 @@ export interface ConnectionTestResult {
   latency_ms: number
   message: string
   error_code: string | null
+}
+
+export interface AgentRoleStrategy {
+  role_name: string
+  persona_title: string
+  methodology: string
+  checklist: string[]
+  debate_stance_rules: string
+  evidence_priorities: string[]
+  invalidation_focus: string
+  optional_model_override?: string | null
+}
+
+export interface AgentRoleOverride {
+  custom_note: string
+  optional_model_override?: string | null
+}
+
+export interface AgentStrategyPack {
+  pack_id: string
+  version: string
+  display_name: string
+  description: string
+  changelog: string
+  recommended_debate_rounds: number
+  builtin: boolean
+  fingerprint: string
+  version_tag: string
+  roles: Record<string, AgentRoleStrategy>
+}
+
+export interface AgentStrategies {
+  active_pack_id: string
+  active_version_tag: string
+  role_labels: Record<string, string>
+  role_overrides: Record<string, AgentRoleOverride>
+  packs: AgentStrategyPack[]
+}
+
+export interface AgentStrategyActivatePayload {
+  pack_id?: string
+  role_overrides?: Record<string, AgentRoleOverride>
+}
+
+export interface AgentStrategyImportPayload {
+  pack: JsonRecord
+  activate?: boolean
+}
+
+export interface ScoringFactorSlot {
+  factor_name: string
+  calculator_id: string
+  weight: number
+  max_age_days: number
+  params: Record<string, number | string | boolean>
+}
+
+export interface ScoringStrategy {
+  strategy_id: string
+  version: string
+  policy_version: string
+  display_name: string
+  description: string
+  changelog: string
+  style: string
+  builtin: boolean
+  fingerprint: string
+  weights: Record<string, number>
+  factors: ScoringFactorSlot[]
+  event_modifier: JsonRecord
+  neutral_anchor: number
+  rating_thresholds: Record<string, number>
+  coverage_caps: JsonRecord
+  deep_research_threshold: number
+  risk_penalty_max: number
+  hard_risk_policy_version: string
+}
+
+export interface ScoringStrategies {
+  active_strategy_id: string
+  active_policy_version: string
+  active_fingerprint: string
+  registered_calculators: string[]
+  strategies: ScoringStrategy[]
+  recomputed_count?: number | null
+}
+
+export interface RatingDistributionDelta {
+  rating: string
+  baseline_count: number
+  candidate_count: number
+  delta: number
+}
+
+export interface ShadowDiffMover {
+  ts_code: string
+  name: string
+  industry_name: string | null
+  baseline_score: number
+  candidate_score: number
+  score_delta: number
+  baseline_rank: number
+  candidate_rank: number
+  rank_delta: number
+  baseline_rating: string
+  candidate_rating: string
+}
+
+export interface ShadowDiffResult {
+  baseline_strategy_id: string
+  baseline_display_name: string
+  candidate_strategy_id: string
+  candidate_display_name: string
+  total_evaluated: number
+  rating_distribution: RatingDistributionDelta[]
+  score_stats: Record<string, number>
+  top30_overlap_count: number
+  top30_entered: ShadowDiffMover[]
+  top30_exited: ShadowDiffMover[]
+  biggest_movers: ShadowDiffMover[]
 }

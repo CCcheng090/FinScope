@@ -567,6 +567,73 @@ def workbench(repository: SQLiteRepository, ts_code: str) -> dict[str, object]:
         ),
         "items": [point.as_dict() for point in radar_points],
     }
+    from finscope.research.a_share_rules import compute_bar_risk_and_position_metrics
+
+    trading_metrics = compute_bar_risk_and_position_metrics(
+        bars,
+        ts_code=ts_code,
+        security_name=security.name,
+    )
+    trading_profile: dict[str, object] = {
+        "bar_count": trading_metrics.bar_count,
+        "latest_close": trading_metrics.latest_close,
+        "avg_amount_20d_yuan": trading_metrics.avg_amount_20d_yuan,
+        "low_liquidity_2e": trading_metrics.low_liquidity_2e,
+        "chg_5d_pct": trading_metrics.chg_5d_pct,
+        "zone_window_bars": trading_metrics.zone_window_bars,
+        "zone_120d": trading_metrics.zone_120d,
+        "chase_high_warning": trading_metrics.chase_high_warning,
+        "risk_window_bars": trading_metrics.risk_window_bars,
+        "ann_vol_pct": trading_metrics.ann_vol_pct,
+        "max_drawdown_pct": trading_metrics.max_drawdown_pct,
+        "worst_5d_pct": trading_metrics.worst_5d_pct,
+        "worst_20d_pct": trading_metrics.worst_20d_pct,
+        "next_limit_up": trading_metrics.next_limit_up,
+        "next_limit_down": trading_metrics.next_limit_down,
+        "limit_ratio": trading_metrics.limit_ratio,
+    }
+    recent_briefs: list[dict[str, object]] = []
+    if hasattr(repository, "list_scorecard_research_runs"):
+        try:
+            archived_runs = repository.list_scorecard_research_runs(ts_code=ts_code, limit=5)
+        except Exception:
+            archived_runs = ()
+        for item in archived_runs:
+            verdict = getattr(item.brief, "debate_verdict", None)
+            verdict_winner: str | None = None
+            if verdict is not None:
+                issues = list(getattr(verdict, "issues", ()) or ())
+                if issues:
+                    bull_wins = sum(1 for iss in issues if getattr(iss, "verdict", None) == "bull_stronger")
+                    bear_wins = sum(1 for iss in issues if getattr(iss, "verdict", None) == "bear_stronger")
+                    insuff = sum(1 for iss in issues if getattr(iss, "verdict", None) == "insufficient_evidence")
+                    if insuff == len(issues):
+                        verdict_winner = "insufficient_evidence"
+                    elif bull_wins > bear_wins:
+                        verdict_winner = "bull"
+                    elif bear_wins > bull_wins:
+                        verdict_winner = "bear"
+                    else:
+                        verdict_winner = "draw"
+            risk_level_obj = getattr(item.brief, "risk_level", None)
+            risk_level_str = (
+                risk_level_obj.value
+                if hasattr(risk_level_obj, "value")
+                else (str(risk_level_obj) if risk_level_obj is not None else None)
+            )
+            recent_briefs.append({
+                "run_id": item.run_id,
+                "model_name": item.model_name,
+                "prompt_version": item.prompt_version,
+                "created_at": _timestamp(item.created_at),
+                "snapshot_state": item.snapshot_state,
+                "risk_level": risk_level_str,
+                "final_summary": str(getattr(item.brief, "final_summary", "") or ""),
+                "verdict_winner": verdict_winner,
+                "verdict_conviction": None,
+                "debate_rounds_completed": getattr(verdict, "rounds_completed", None) if verdict is not None else None,
+            })
+
     return {
         "identity": {"ts_code": ts_code, "name": security.name, "enabled": is_enabled},
         "market": {"bars": market_bars, "latest_data_at": _timestamp(bars[-1].traded_at) if bars else None,
@@ -587,6 +654,8 @@ def workbench(repository: SQLiteRepository, ts_code: str) -> dict[str, object]:
             "state": "partial" if missing_source_ids else "complete",
             "missing_source_ids": missing_source_ids,
         },
+        "trading_profile": trading_profile,
+        "recent_briefs": recent_briefs,
     }
 
 
@@ -606,13 +675,45 @@ def archived_run_summary(run: ArchivedResearchRun) -> dict[str, object]:
     }
 
 
+def _safe_claim_evidence(claim) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "claim_id": claim.claim_id,
+        "claim": claim.claim,
+        "evidence_ids": list(claim.evidence_ids),
+        "upstream_claim_ids": list(claim.upstream_claim_ids),
+    }
+    if getattr(claim, "debate_round", None) is not None:
+        payload["debate_round"] = claim.debate_round
+    if getattr(claim, "relation", None) is not None:
+        payload["relation"] = claim.relation
+    if getattr(claim, "target_claim_ids", None):
+        payload["target_claim_ids"] = list(claim.target_claim_ids)
+    if getattr(claim, "invalidation_condition", None):
+        payload["invalidation_condition"] = claim.invalidation_condition
+    return payload
+
+
 def _safe_assessments(assessments: Iterable) -> list[dict[str, object]]:
-    return [{
-        "agent_name": item.agent_name, "stance": item.stance, "summary": item.summary,
-        "claims": list(item.claims), "claim_evidence": [claim.model_dump(mode="json") for claim in item.claim_evidence],
-        "evidence_ids": list(item.evidence_ids), "uncertainties": list(item.uncertainties),
-        "confidence": item.confidence,
-    } for item in assessments]
+    items: list[dict[str, object]] = []
+    for item in assessments:
+        entry: dict[str, object] = {
+            "agent_name": item.agent_name,
+            "stance": item.stance,
+            "summary": item.summary,
+            "claims": list(item.claims),
+            "claim_evidence": [_safe_claim_evidence(claim) for claim in item.claim_evidence],
+            "evidence_ids": list(item.evidence_ids),
+            "uncertainties": list(item.uncertainties),
+            "confidence": item.confidence,
+        }
+        if getattr(item, "debate_round", None) is not None:
+            entry["debate_round"] = item.debate_round
+        if getattr(item, "debate_stage", None) is not None:
+            entry["debate_stage"] = item.debate_stage
+        if getattr(item, "strategy_version", None) is not None:
+            entry["strategy_version"] = item.strategy_version
+        items.append(entry)
+    return items
 
 
 def archived_run_detail(run: ArchivedResearchRun) -> dict[str, object]:
@@ -627,6 +728,7 @@ def archived_run_detail(run: ArchivedResearchRun) -> dict[str, object]:
         "resolved_source_ids": list(snapshot.resolved_source_ids),
         "unresolved_source_ids": list(snapshot.unresolved_source_ids), "data_gaps": list(snapshot.data_gaps),
     }
+    verdict = getattr(brief, "debate_verdict", None)
     return {
         **archived_run_summary(run), "scorecard_id": run.scorecard_id,
         "brief": {
@@ -634,6 +736,7 @@ def archived_run_detail(run: ArchivedResearchRun) -> dict[str, object]:
             "assessments": _safe_assessments(brief.assessments), "final_summary": brief.final_summary,
             "risk_level": brief.risk_level.value, "evidence_completeness": brief.evidence_completeness,
             "action": brief.action, "generated_at": _timestamp(brief.generated_at), "disclaimer": brief.disclaimer,
+            "debate_verdict": verdict.model_dump(mode="json") if verdict is not None else None,
         }, "snapshot": snapshot_dto,
     }
 

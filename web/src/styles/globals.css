@@ -1268,12 +1268,36 @@ small,
   }
 }
 
-.workbench-action-controls {
-  justify-content: flex-end;
+.workbench-audit-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(244, 247, 250, 0.68);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
-.workbench-job-banner {
-  margin-bottom: 16px;
+.workbench-audit-pill.is-partial {
+  border-color: rgba(245, 183, 79, 0.34);
+  color: #f6c96f;
+}
+
+@media (hover: hover) {
+  .workbench-audit-pill:hover {
+    background: rgba(255, 255, 255, 0.09);
+    border-color: rgba(140, 248, 176, 0.36);
+    color: #ffffff;
+  }
+}
+
+.workbench-action-controls {
+  justify-content: flex-end;
 }
 
 /* Locked Desktop 2-Column Grids for Workbench (Zero Reflow) */
@@ -1286,7 +1310,7 @@ small,
 
 .workbench-grid-mid {
   display: grid;
-  grid-template-columns: 16fr 8fr;
+  grid-template-columns: 10fr 14fr;
   gap: 16px;
   margin-top: 16px;
   align-items: stretch;
@@ -1300,28 +1324,400 @@ small,
   align-items: stretch;
 }
 
-.workbench-fundamental-grid {
+/* Compact Risk Sentinel Strip inside ScoreCard */
+.workbench-risk-sentinel {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.workbench-risk-sentinel.is-triggered {
+  border-color: rgba(242, 99, 104, 0.42);
+  background: rgba(242, 99, 104, 0.10);
+}
+
+.workbench-risk-sentinel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.workbench-risk-sentinel__gaps {
+  color: rgba(245, 183, 79, 0.88);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.workbench-risk-sentinel__action {
+  padding: 0 4px !important;
+  height: auto !important;
+  font-size: 11.5px !important;
+}
+
+.workbench-risk-sentinel__copy {
+  margin: 6px 0 0;
+  color: rgba(244, 247, 250, 0.56);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* Row 2 Left: Trading Boundary & Historical Risk */
+.trading-boundary__zone {
+  display: grid;
+  gap: 8px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.trading-boundary__zone-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: rgba(244, 247, 250, 0.62);
+}
+
+.trading-boundary__zone-badge {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.trading-boundary__zone-badge.is-cool {
+  color: #4ee0a3;
+}
+
+.trading-boundary__zone-badge.is-mid {
+  color: #cbd5e1;
+}
+
+.trading-boundary__zone-badge.is-hot {
+  color: #ff7880;
+}
+
+.trading-boundary__chg5 {
+  font-size: 11.5px;
+  color: rgba(244, 247, 250, 0.52);
+}
+
+.trading-boundary__chg5 strong {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.trading-boundary__track {
+  position: relative;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.trading-boundary__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2fc286 0%, #7c8cff 60%, #f26368 100%);
+  opacity: 0.72;
+}
+
+.trading-boundary__fill.is-hot {
+  opacity: 0.95;
+}
+
+.trading-boundary__dot {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid #0b0f16;
+  background: #f4f7fa;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 10px rgba(255, 255, 255, 0.45);
+}
+
+.trading-boundary__dot.is-cool {
+  background: #4ee0a3;
+}
+
+.trading-boundary__dot.is-hot {
+  background: #ff7880;
+}
+
+.trading-boundary__kpi-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.trading-boundary__kpi {
+  display: grid;
+  gap: 4px;
+  padding: 11px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.trading-boundary__kpi > span {
+  font-size: 11px;
+  color: rgba(244, 247, 250, 0.50);
+}
+
+.trading-boundary__kpi > strong {
+  color: #ffffff;
+  font-family: var(--font-num);
+  font-size: 18px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+
+.trading-boundary__kpi > strong.is-warn {
+  color: #f5b74f;
+}
+
+.trading-boundary__kpi > small {
+  font-size: 10.5px;
+  color: rgba(244, 247, 250, 0.40);
+}
+
+.trading-boundary__risk-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.trading-boundary__risk-cell {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.trading-boundary__risk-cell > span {
+  font-size: 10.5px;
+  color: rgba(244, 247, 250, 0.46);
+  white-space: nowrap;
+}
+
+.trading-boundary__risk-cell > strong {
+  color: #f4f7fa;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Row 2 Right: Flat 3-Column Fundamentals + Inline Peer Valuation Strip */
+.workbench-fundamental-columns {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0;
+}
+
+.workbench-fundamental-col {
+  padding: 0 14px;
+  border-right: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.workbench-fundamental-col:first-child {
+  padding-left: 0;
+}
+
+.workbench-fundamental-col:last-child {
+  padding-right: 0;
+  border-right: 0;
+}
+
+.workbench-fundamental-col__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.workbench-fundamental-col__head strong {
+  color: #f4f7fa;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.peer-strip {
+  display: grid;
+  gap: 10px;
+}
+
+.peer-strip__title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.peer-strip__source {
+  font-size: 11.5px;
+}
+
+.peer-strip__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
 
-.workbench-subcard {
+.peer-strip__item {
+  display: grid;
+  gap: 7px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.028);
+}
+
+.peer-strip__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: rgba(244, 247, 250, 0.68);
+}
+
+.peer-strip__head strong {
+  margin-left: 4px;
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.peer-strip__track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.peer-strip__fill {
   height: 100%;
-  background: rgba(255, 255, 255, 0.03) !important;
-  border: 1px solid rgba(255, 255, 255, 0.075) !important;
-  border-radius: 16px !important;
-  box-shadow: none !important;
-  backdrop-filter: none !important;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #4ee0a3 0%, #7c8cff 60%, #f5b74f 100%);
 }
 
-.workbench-subcard .ant-card-head {
-  min-height: 44px;
-  padding: 0 14px;
+.peer-strip__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: rgba(244, 247, 250, 0.48);
 }
 
-.workbench-subcard .ant-card-body {
+.peer-strip__empty {
+  padding: 4px 0 0;
+  font-size: 12px;
+}
+
+/* Row 3 Left: Stock Recent Archived Briefs */
+.workbench-briefs__all-link {
+  font-size: 12px;
+  color: var(--accent-mint);
+}
+
+.workbench-briefs__empty {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
   padding: 14px;
+  border: 1px dashed rgba(255, 255, 255, 0.11);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.workbench-briefs__empty-icon {
+  margin-top: 2px;
+  color: rgba(140, 248, 176, 0.65);
+  font-size: 18px;
+}
+
+.workbench-briefs__empty strong {
+  display: block;
+  color: #f4f7fa;
+  font-size: 13px;
+  margin-bottom: 4px;
+}
+
+.workbench-briefs__empty p {
+  margin: 0;
+  color: rgba(244, 247, 250, 0.54);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.workbench-briefs__list {
+  display: grid;
+  gap: 10px;
+}
+
+.workbench-briefs__item {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.03);
+  text-decoration: none;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+@media (hover: hover) {
+  .workbench-briefs__item:hover {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(140, 248, 176, 0.34);
+  }
+}
+
+.workbench-briefs__item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.workbench-briefs__model {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: rgba(244, 247, 250, 0.56);
+}
+
+.workbench-briefs__time {
+  font-size: 11px;
+  color: rgba(244, 247, 250, 0.48);
+  white-space: nowrap;
+}
+
+.workbench-briefs__summary {
+  margin: 0;
+  color: rgba(244, 247, 250, 0.80);
+  font-size: 12.5px;
+  line-height: 1.55;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .workbench-market-card,
@@ -1344,11 +1740,17 @@ small,
 
 .stock-kline-chart__host {
   position: relative;
-  height: 420px;
+  height: 460px;
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.075);
   border-radius: 14px;
   background: #0b0f16;
+  user-select: none;
+  touch-action: none;
+}
+
+.stock-kline-chart__host.is-inspecting {
+  cursor: crosshair;
 }
 
 .stock-kline-chart__tooltip {
@@ -1681,6 +2083,228 @@ small,
   color: rgba(244, 247, 250, 0.74);
 }
 
+/* Adversarial Debate Theater (v3) */
+.debate-theater {
+  display: grid;
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.debate-verdict-card {
+  border: 1px solid rgba(122, 168, 255, 0.24) !important;
+  background: linear-gradient(155deg, rgba(20, 26, 40, 0.84) 0%, rgba(12, 16, 24, 0.88) 100%) !important;
+}
+
+.debate-verdict-section {
+  margin-bottom: 14px;
+}
+
+.debate-verdict-section:last-child {
+  margin-bottom: 0;
+}
+
+.debate-verdict-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: rgba(244, 247, 250, 0.82);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.debate-issues-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 12px 0 14px;
+}
+
+.debate-issue-card {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.debate-issue-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.debate-issue-card__topic {
+  color: #ffffff;
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+.debate-issue-card__assessment {
+  margin: 0 !important;
+  color: rgba(244, 247, 250, 0.8) !important;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.debate-issue-card__cond {
+  font-size: 12px;
+  color: #f6c96f !important;
+}
+
+.debate-issue-card__refs {
+  margin-top: 2px;
+}
+
+.debate-rounds-stack {
+  display: grid;
+  gap: 16px;
+}
+
+.debate-round-block .research-brief__grid-2 {
+  margin-top: 0;
+}
+
+.debate-side-card {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.debate-side-card--bull {
+  border-color: rgba(255, 102, 102, 0.24);
+  background: linear-gradient(180deg, rgba(255, 92, 92, 0.05) 0%, rgba(255, 255, 255, 0.02) 100%);
+}
+
+.debate-side-card--bear {
+  border-color: rgba(82, 222, 151, 0.24);
+  background: linear-gradient(180deg, rgba(82, 222, 151, 0.05) 0%, rgba(255, 255, 255, 0.02) 100%);
+}
+
+.debate-side-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.debate-side-card__summary {
+  margin: 0 !important;
+  color: rgba(244, 247, 250, 0.88) !important;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.debate-claim-list {
+  display: grid;
+  gap: 10px;
+}
+
+.debate-claim-card {
+  display: grid;
+  gap: 6px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  background: rgba(8, 11, 16, 0.45);
+}
+
+.debate-claim-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.debate-target-preview {
+  display: grid;
+  gap: 2px;
+  padding: 6px 9px;
+  border-left: 2px solid rgba(167, 139, 250, 0.65);
+  background: rgba(167, 139, 250, 0.07);
+  border-radius: 0 8px 8px 0;
+}
+
+.debate-target-preview__line {
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.debate-claim-card__body {
+  margin: 0 !important;
+  color: rgba(244, 247, 250, 0.9) !important;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.debate-invalidation {
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(246, 201, 111, 0.08);
+  font-size: 11.5px;
+}
+
+.debate-side-card__gaps {
+  margin: 2px 0 0 !important;
+  font-size: 12px;
+  color: rgba(244, 247, 250, 0.56) !important;
+}
+
+/* Strategy Preset Cards (Phase 3 & 4) */
+.strategy-pack-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.strategy-pack-tile {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.03);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.strategy-pack-tile:hover {
+  border-color: rgba(140, 248, 176, 0.36);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.strategy-pack-tile.is-active {
+  border-color: rgba(140, 248, 176, 0.62);
+  background: rgba(140, 248, 176, 0.09);
+}
+
+.strategy-roles-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.strategy-role-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(8, 11, 16, 0.42);
+}
+
+.shadow-diff-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
 /* ============================================================================
    10. SETTINGS & OPERATIONS PAGES
    ============================================================================ */
@@ -1843,6 +2467,26 @@ small,
   margin: 18px 0 0;
   color: rgba(244, 247, 250, 0.48);
   font-size: 12px;
+}
+
+/* Obsidian Glass Floating Notifications */
+.ant-notification-notice {
+  background: rgba(18, 23, 34, 0.88) !important;
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+}
+
+.ant-notification-notice-title {
+  color: #f4f7fa !important;
+  font-weight: 600 !important;
+}
+
+.ant-notification-notice-description {
+  color: rgba(244, 247, 250, 0.72) !important;
+  font-size: 13px !important;
+  line-height: 1.55 !important;
 }
 
 /* ============================================================================

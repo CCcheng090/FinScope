@@ -271,5 +271,6 @@ def research_brief_node(state: WorkflowState) -> NodeUpdate:
         risk_level=risk_level,
         evidence_completeness=state.get("evidence_completeness", 0.0),
         action=action,
+        debate_verdict=state.get("debate_verdict"),
     )
     return {"brief": brief}

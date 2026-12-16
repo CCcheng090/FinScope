@@ -85,7 +85,7 @@ def test_post_runtime_config_persists_hot_reloads_preserves_and_clears_secrets(t
     assert saved["tushare_token_masked"] == "ts-n****9999"
     assert saved["tushare_token_source"] == "saved"
     assert saved["llm_timeout_seconds"] == 60.0
-    assert saved["llm_max_tokens"] == 2048
+    assert saved["llm_max_tokens"] == 8192
 
     # Verify in-memory app.state.settings hot-reloaded immediately
     assert app.state.settings.llm_enabled is True
@@ -232,3 +232,51 @@ def test_connection_test_endpoints_support_draft_and_saved_credentials_without_l
     assert r3.json()["data"]["ok"] is True
     assert seen_ts == ["ts-draft-token-55556666"]
     assert "ts-draft-token-55556666" not in r3.text
+
+
+def test_llm_error_classification_propagates_specific_workflow_codes() -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from finscope.agents.llm_nodes import _invoke_chat_completion
+    from finscope.graph.errors import LLMRequestError
+    from finscope.services.actions import ActionService
+    from finscope.services.runtime_settings import (
+        classify_llm_error,
+        classify_llm_workflow_error_code,
+        describe_research_error,
+    )
+
+    class _StatusErr(Exception):
+        def __init__(self, message: str, status_code: int | None = None) -> None:
+            super().__init__(message)
+            self.status_code = status_code
+
+    err_402 = _StatusErr("Error code: 402 - insufficient_balance_error", status_code=402)
+    assert classify_llm_error(err_402)[0] == "insufficient_balance"
+    assert classify_llm_workflow_error_code(err_402) == "llm_insufficient_balance"
+    assert "余额不足" in describe_research_error("llm_insufficient_balance")[0]
+
+    assert classify_llm_workflow_error_code(_StatusErr("unauthorized", status_code=401)) == "llm_auth_failed"
+    assert classify_llm_workflow_error_code(_StatusErr("model not found", status_code=404)) == "llm_model_not_found"
+    assert classify_llm_workflow_error_code(_StatusErr("rate limit", status_code=429)) == "llm_rate_limited"
+    assert classify_llm_workflow_error_code(TimeoutError("request timed out")) == "llm_timeout"
+    assert classify_llm_workflow_error_code(ConnectionError("connection reset")) == "llm_connection_failed"
+    assert classify_llm_workflow_error_code(_StatusErr("bad gateway", status_code=502)) == "llm_provider_unavailable"
+
+    class _FailingClient:
+        chat = SimpleNamespace(
+            completions=SimpleNamespace(
+                create=lambda **_kwargs: (_ for _ in ()).throw(err_402),
+            ),
+        )
+
+    with pytest.raises(LLMRequestError) as exc_info:
+        _invoke_chat_completion(
+            _FailingClient(),
+            {"model": "deepseek-flash", "messages": [{"role": "user", "content": "hi"}]},
+            stage="technical_analyst",
+        )
+    assert exc_info.value.error_code == "llm_insufficient_balance"
+    assert ActionService._research_error_code(exc_info.value) == "llm_insufficient_balance"

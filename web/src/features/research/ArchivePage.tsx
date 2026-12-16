@@ -7,6 +7,7 @@ import { dataAdapter } from '../../app/dataBoundary'
 import { markResearchCompletionNotificationRead } from '../../api/notifications'
 import { EvidenceDrawer } from '../../components/research/EvidenceDrawer'
 import { ClaimLineage } from '../../components/research/ClaimLineage'
+import { DebateTheater } from '../../components/research/DebateTheater'
 import { AppShell } from '../../components/layout/AppShell'
 import { DataState } from '../../components/ui/DataState'
 import type { Assessment, FrozenSnapshot, JsonRecord, ResearchRunDetail, ResearchRunListItem, Source } from '../../types/api'
@@ -19,7 +20,7 @@ import { normalizeRatingLabel } from './attentionRatingPresentation'
 type AgentName = 'manager' | 'bull' | 'bear' | 'technical' | 'fundamental' | 'news'
 
 const agentAliases: Record<string, AgentName> = {
-  manager: 'manager', llm_synthesizer: 'manager',
+  manager: 'manager', llm_synthesizer: 'manager', research_manager: 'manager',
   bull: 'bull', bull_researcher: 'bull',
   bear: 'bear', bear_researcher: 'bear',
   technical: 'technical', technical_analyst: 'technical',
@@ -58,6 +59,7 @@ function presentBriefText(value: string): string {
     )
     .replace(/stage=research_manager; reason_code=structured_output_invalid; attempts=2/g, '综合 Agent 连续两次未通过结构化校验。')
     .replace(/final_reason_code=schema_invalid/g, '最终失败原因：返回字段不符合格式。')
+    .replace(/final_reason_code=token_truncated/g, '最终失败原因：模型输出超出单次长度上限被截断（系统已按推理模式与辩论轮次自动匹配上限，请重新生成）。')
     .replace(/final_reason_code=json_invalid/g, '最终失败原因：返回内容不是有效 JSON。')
     .replace(/final_reason_code=source_reference_invalid/g, '最终失败原因：来源引用不符合要求。')
     .replace(/final_reason_code=claim_reference_invalid/g, '最终失败原因：前序结论引用不符合要求。')
@@ -139,6 +141,14 @@ export function ResearchBrief({ run }: { run: ResearchRunDetail }) {
   const sourceStatusByDomain = useMemo(() => Object.fromEntries(sources.map((source) => [source.source_type, '归档资料（原始状态未保存）'])), [sources])
   const scoreItems = snapshot ? frozenScoreItems(snapshot) : []
   const status = useMemo(() => briefStatusPresentation(run.brief.risk_level, run.brief.evidence_completeness, groups.manager), [groups.manager, run.brief.evidence_completeness, run.brief.risk_level])
+  const hasAdversarialDebate = useMemo(
+    () =>
+      Boolean(run.brief.debate_verdict)
+      || run.brief.assessments.some(
+        (item) => typeof item.debate_round === 'number' && item.debate_round >= 1,
+      ),
+    [run.brief.assessments, run.brief.debate_verdict],
+  )
 
   return (
     <section className="research-brief" aria-label="结构化研究简报">
@@ -187,12 +197,20 @@ export function ResearchBrief({ run }: { run: ResearchRunDetail }) {
         </Card>
       </div>
 
-      <div className="research-brief__grid-2">
-        <Card title="Bull 研究论据"><AssessmentGroup name="bull" assessments={groups.bull} /></Card>
-        <Card title="Bear 风险审阅"><AssessmentGroup name="bear" assessments={groups.bear} /></Card>
-      </div>
+      {hasAdversarialDebate ? (
+        <DebateTheater assessments={run.brief.assessments} verdict={run.brief.debate_verdict} />
+      ) : (
+        <div className="research-brief__grid-2">
+          <Card title="Bull 研究论据"><AssessmentGroup name="bull" assessments={groups.bull} /></Card>
+          <Card title="Bear 风险审阅"><AssessmentGroup name="bear" assessments={groups.bear} /></Card>
+        </div>
+      )}
 
-      <Card title="正反论据链路" className="research-brief__row" extra={<Tag color="blue">领域结论 → Bull → Bear</Tag>}>
+      <Card
+        title="正反论据链路"
+        className="research-brief__row"
+        extra={<Tag color="blue">{hasAdversarialDebate ? '领域结论 → 独立立论 → 交叉反驳' : '领域结论 → Bull → Bear'}</Tag>}
+      >
         <ClaimLineage assessments={run.brief.assessments} />
       </Card>
 

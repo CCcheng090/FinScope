@@ -1,0 +1,45 @@
+{
+  "strategy_id": "attention_v3_tv_balanced",
+  "version": "3.0.0",
+  "policy_version": "attention-v3",
+  "display_name": "均衡综合 v3（默认）",
+  "description": "TradingView 26 指标技术面（50%）+ 非金融财务质量（30%）+ 同行精确估值分位（20%），官方公告作 [-15, +15] 确定性冲量修正。",
+  "changelog": "v3.0.0：基准五档方向评级（强烈看多 / 看多 / 中立 / 看空 / 强烈看空），与现有系统 100% 数值对齐。",
+  "style": "balanced",
+  "builtin": true,
+  "factors": [
+    {
+      "factor_name": "technical",
+      "calculator_id": "tv_26_v1",
+      "weight": 50,
+      "max_age_days": 10,
+      "params": { "ma_weight": 0.5, "osc_weight": 0.5 }
+    },
+    {
+      "factor_name": "fundamental",
+      "calculator_id": "fundamental_nonfin_v1",
+      "weight": 30,
+      "max_age_days": 180,
+      "params": {}
+    },
+    {
+      "factor_name": "valuation",
+      "calculator_id": "valuation_exact_peer_v1",
+      "weight": 20,
+      "max_age_days": 10,
+      "params": { "min_effective_peers": 10 }
+    }
+  ],
+  "event_modifier": {
+    "calculator_id": "event_official_v1",
+    "step_delta": 8.0,
+    "max_abs_delta": 15.0,
+    "max_age_days": 30
+  },
+  "neutral_anchor": 50.0,
+  "rating_thresholds": { "strong_bull": 75.0, "bull": 55.0, "neutral": 45.0, "bear": 25.0 },
+  "coverage_caps": { "min_for_above_neutral": 0.5, "min_for_strong_bull": 0.75, "require_technical_for_above_neutral": true },
+  "deep_research_threshold": 55.0,
+  "risk_penalty_max": 25.0,
+  "hard_risk_policy_version": "hard-risk-v1"
+}

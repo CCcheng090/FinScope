@@ -1,4 +1,4 @@
-import type { Assessment } from '../../types/api'
+import type { Assessment, DebateRelation } from '../../types/api'
 
 const agentNames: Record<string, string> = {
   technical_analyst: '技术结论',
@@ -15,6 +15,9 @@ export interface ClaimLineageNode {
   agentName: string
   agentLabel: string
   evidenceCount: number
+  debateRound?: number | null
+  relation?: DebateRelation | null
+  targetClaimIds?: string[]
   parents: ClaimLineageNode[]
 }
 
@@ -32,13 +35,18 @@ export function buildClaimLineage(assessments: Assessment[]): ClaimLineageViewMo
       if (!finding.claim_id) continue
       const number = (counters.get(assessment.agent_name) ?? 0) + 1
       counters.set(assessment.agent_name, number)
+      const round = finding.debate_round ?? assessment.debate_round ?? null
+      const roundPrefix = round ? `R${round} ` : ''
       drafts.push({
         claimId: finding.claim_id,
         claim: finding.claim,
         agentName: assessment.agent_name,
-        agentLabel: `${agentNames[assessment.agent_name] ?? '研究结论'} ${number}`,
+        agentLabel: `${roundPrefix}${agentNames[assessment.agent_name] ?? '研究结论'} ${number}`,
         evidenceCount: finding.evidence_ids.length,
-        upstreamClaimIds: finding.upstream_claim_ids ?? [],
+        debateRound: round,
+        relation: finding.relation ?? null,
+        targetClaimIds: finding.target_claim_ids ?? [],
+        upstreamClaimIds: Array.from(new Set([...(finding.upstream_claim_ids ?? []), ...(finding.target_claim_ids ?? [])])),
       })
     }
   }

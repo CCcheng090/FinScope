@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from finscope.api.deps import get_repository, get_settings
 from finscope.api.schemas.common import ApiEnvelope
 from finscope.api.schemas.operations import (
+    AgentStrategiesDTO,
+    AgentStrategyActivateRequest,
+    AgentStrategyImportRequest,
     ConnectionTestResultDTO,
     HealthDTO,
     LLMConnectionTestRequest,
@@ -14,9 +17,16 @@ from finscope.api.schemas.operations import (
     LatestScanDTO,
     RuntimeConfigDTO,
     RuntimeConfigUpdateRequest,
+    ScoringShadowDiffRequest,
+    ScoringStrategiesDTO,
+    ScoringStrategyActivateRequest,
+    ScoringStrategyImportRequest,
+    ShadowDiffResultDTO,
     TushareConnectionTestRequest,
     WarmupStatusDTO,
 )
+from finscope.services.agent_strategies import AgentStrategyService
+from finscope.services.strategy_shadow_diff import ScoringStrategyService
 from finscope.services.read_models import latest_scan
 from finscope.services.runtime_settings import (
     build_runtime_config_projection,
@@ -192,8 +202,12 @@ def update_runtime_config(
         updates["llm_model"] = payload.llm_model
     if payload.llm_timeout_seconds is not None:
         updates["llm_timeout_seconds"] = str(payload.llm_timeout_seconds)
-    if payload.llm_max_tokens is not None:
-        updates["llm_max_tokens"] = str(payload.llm_max_tokens)
+    # Token limits are auto-matched to (model, thinking_mode, debate_rounds); clear any legacy cap.
+    updates["llm_max_tokens"] = None
+    if payload.llm_thinking_mode is not None:
+        updates["llm_thinking_mode"] = payload.llm_thinking_mode
+    if payload.llm_debate_rounds is not None:
+        updates["llm_debate_rounds"] = str(payload.llm_debate_rounds)
 
     if payload.clear_llm_api_key:
         updates["llm_api_key"] = ""
@@ -279,3 +293,157 @@ def probe_tushare_connection(
     tester = getattr(request.app.state, "tushare_connection_tester", test_tushare_connection)
     result = tester(token=token)
     return ApiEnvelope[ConnectionTestResultDTO](data=result)
+
+
+@router.get("/agent-strategies", response_model=ApiEnvelope[AgentStrategiesDTO])
+def get_agent_strategies(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[AgentStrategiesDTO]:
+    """Read-only projection of built-in and local Agent preset strategy packs."""
+
+    base_settings = getattr(request.app.state, "base_env_settings", settings)
+    effective, _, _ = resolve_effective_settings(base_settings, repository)
+    service = AgentStrategyService(repository)
+    return ApiEnvelope[AgentStrategiesDTO](
+        data=service.build_projection(fallback_pack_id=effective.agent_strategy_pack_id)
+    )
+
+
+@router.post("/agent-strategies/active", response_model=ApiEnvelope[AgentStrategiesDTO])
+def activate_agent_strategy(
+    payload: AgentStrategyActivateRequest,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[AgentStrategiesDTO]:
+    """Switch active Agent strategy pack and/or persist per-role notes and model overrides."""
+
+    service = AgentStrategyService(repository)
+    try:
+        data = service.save_active_selection(
+            pack_id=payload.pack_id,
+            role_overrides=(
+                {k: v.model_dump() for k, v in payload.role_overrides.items()}
+                if payload.role_overrides is not None
+                else None
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    base_settings = getattr(request.app.state, "base_env_settings", settings)
+    effective, _, _ = resolve_effective_settings(base_settings, repository)
+    request.app.state.settings = effective
+    return ApiEnvelope[AgentStrategiesDTO](data=data)
+
+
+@router.post("/agent-strategies/import", response_model=ApiEnvelope[AgentStrategiesDTO])
+def import_agent_strategy(
+    payload: AgentStrategyImportRequest,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[AgentStrategiesDTO]:
+    """Validate and persist a portable credential-free JSON Agent strategy pack."""
+
+    service = AgentStrategyService(repository)
+    try:
+        data = service.import_pack(payload.pack, activate=payload.activate)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    base_settings = getattr(request.app.state, "base_env_settings", settings)
+    effective, _, _ = resolve_effective_settings(base_settings, repository)
+    request.app.state.settings = effective
+    return ApiEnvelope[AgentStrategiesDTO](data=data)
+
+
+@router.post("/agent-strategies/reset", response_model=ApiEnvelope[AgentStrategiesDTO])
+def reset_agent_strategy(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[AgentStrategiesDTO]:
+    """Restore repository default Agent strategy pack and clear local overrides."""
+
+    service = AgentStrategyService(repository)
+    data = service.reset_to_default()
+    base_settings = getattr(request.app.state, "base_env_settings", settings)
+    effective, _, _ = resolve_effective_settings(base_settings, repository)
+    request.app.state.settings = effective
+    return ApiEnvelope[AgentStrategiesDTO](data=data)
+
+
+@router.get("/scoring-strategies", response_model=ApiEnvelope[ScoringStrategiesDTO])
+def get_scoring_strategies(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[ScoringStrategiesDTO]:
+    """Read-only projection of registered deterministic scoring strategies."""
+
+    base_settings = getattr(request.app.state, "base_env_settings", settings)
+    effective, _, _ = resolve_effective_settings(base_settings, repository)
+    service = ScoringStrategyService(repository)
+    return ApiEnvelope[ScoringStrategiesDTO](
+        data=service.build_projection(fallback_strategy_id=effective.scoring_strategy_id)
+    )
+
+
+@router.post("/scoring-strategies/preview-diff", response_model=ApiEnvelope[ShadowDiffResultDTO])
+def preview_scoring_strategy_diff(
+    payload: ScoringShadowDiffRequest,
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[ShadowDiffResultDTO]:
+    """Read-only full-market shadow comparison on local SQLite cache; never mutates scores."""
+
+    service = ScoringStrategyService(repository)
+    try:
+        result = service.preview_shadow_diff(
+            candidate_strategy_id=payload.candidate_strategy_id,
+            candidate_spec_payload=payload.candidate_spec,
+            baseline_strategy_id=payload.baseline_strategy_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ApiEnvelope[ShadowDiffResultDTO](data=result)
+
+
+@router.post("/scoring-strategies/activate", response_model=ApiEnvelope[ScoringStrategiesDTO])
+def activate_scoring_strategy(
+    payload: ScoringStrategyActivateRequest,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[ScoringStrategiesDTO]:
+    """Activate one scoring strategy and locally recompute cached screener snapshots."""
+
+    service = ScoringStrategyService(repository)
+    try:
+        data = service.activate_strategy(payload.strategy_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    base_settings = getattr(request.app.state, "base_env_settings", settings)
+    effective, _, _ = resolve_effective_settings(base_settings, repository)
+    request.app.state.settings = effective
+    return ApiEnvelope[ScoringStrategiesDTO](data=data)
+
+
+@router.post("/scoring-strategies/import", response_model=ApiEnvelope[ScoringStrategiesDTO])
+def import_scoring_strategy(
+    payload: ScoringStrategyImportRequest,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    repository: SQLiteRepository = Depends(get_repository),
+) -> ApiEnvelope[ScoringStrategiesDTO]:
+    """Validate and persist a custom JSON scoring strategy specification."""
+
+    service = ScoringStrategyService(repository)
+    try:
+        data = service.import_strategy(payload.strategy, activate=payload.activate)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    base_settings = getattr(request.app.state, "base_env_settings", settings)
+    effective, _, _ = resolve_effective_settings(base_settings, repository)
+    request.app.state.settings = effective
+    return ApiEnvelope[ScoringStrategiesDTO](data=data)

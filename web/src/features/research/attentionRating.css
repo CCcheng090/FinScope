@@ -112,37 +112,41 @@
   fill: none;
   cursor: help;
   outline: none;
-  stroke-linecap: round;
+  stroke-linecap: butt;
   stroke-width: 13;
   transition: opacity 160ms ease, stroke-width 160ms ease;
 }
 
 .attention-rating-gauge__segment:not(.is-current) {
-  opacity: 0.45;
+  opacity: 0.42;
 }
 
 .attention-rating-gauge__segment:hover,
 .attention-rating-gauge__segment:focus,
 .attention-rating-gauge__segment.is-current {
   opacity: 1;
-  stroke-width: 16;
+  stroke-width: 15.5;
 }
 
 .attention-rating-gauge__needle {
-  transition: transform 540ms cubic-bezier(0.2, 0, 0, 1);
+  transform-box: view-box;
   transform-origin: 100px 90px;
+  transition: transform 540ms cubic-bezier(0.2, 0, 0, 1);
 }
 
-.attention-rating-gauge__needle line {
-  stroke: #f5f7fa;
-  stroke-linecap: round;
-  stroke-width: 2.8;
+.attention-rating-gauge__needle-arm {
+  fill: #f5f7fa;
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.55));
 }
 
-.attention-rating-gauge__needle circle {
-  fill: #0b0e14;
+.attention-rating-gauge__pivot-outer {
+  fill: #0d121b;
   stroke: #f5f7fa;
-  stroke-width: 2.8;
+  stroke-width: 2.5;
+}
+
+.attention-rating-gauge__pivot-inner {
+  fill: var(--rating-color, #8cf8b0);
 }
 
 .attention-rating-gauge figcaption {

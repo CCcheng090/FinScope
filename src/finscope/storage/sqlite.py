@@ -4194,6 +4194,18 @@ class SQLiteRepository:
             updated_at=cls._parse_timestamp(row["updated_at"]),
         )
 
+    def list_all_screener_snapshots(self) -> list[ScreenerSnapshotRow]:
+        """Return all persisted screener snapshot rows strictly read-only."""
+
+        with self._connection() as connection:
+            try:
+                rows = connection.execute(
+                    "SELECT * FROM stock_screener_snapshot ORDER BY ts_code ASC"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [self._screener_row_from_db(row) for row in rows]
+
     def get_runtime_settings(self) -> tuple[dict[str, str], datetime | None]:
         """Read persisted runtime setting overrides without mutating schema."""
 

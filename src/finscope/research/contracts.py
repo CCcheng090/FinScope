@@ -208,7 +208,7 @@ class ScorecardResearchBoundary(BaseModel):
             }
 
         if agent_name == "technical_analyst":
-            allowed = factor_sources("technical") | set(
+            allowed = factor_sources("technical", "liquidity_position", "risk_lowvol") | set(
                 self.supplemental_source_ids_by_agent.get(agent_name, ())
             )
         elif agent_name == "fundamental_analyst":
