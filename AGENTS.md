@@ -1,4 +1,4 @@
-# AGENTS.md — FinScope (v0.4.0)
+# AGENTS.md — FinScope (v1.0.0)
 
 ## 项目定位
 

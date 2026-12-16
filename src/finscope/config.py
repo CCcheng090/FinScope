@@ -34,7 +34,7 @@ class Settings:
     master_encryption_key: str | None = None
     allowed_origins: tuple[str, ...] = DEFAULT_ALLOWED_ORIGINS
     max_concurrent_jobs_per_user: int = 2
-    app_version: str = "0.5.0"
+    app_version: str = "1.0.0"
     tushare_token: str | None = None
     llm_api_key: str | None = None
     llm_base_url: str = "https://api.deepseek.com"
@@ -133,7 +133,7 @@ class Settings:
             max_concurrent_jobs_per_user=int(
                 os.getenv("FINSCOPE_MAX_CONCURRENT_JOBS_PER_USER", "2")
             ),
-            app_version=os.getenv("FINSCOPE_APP_VERSION", "0.5.0"),
+            app_version=os.getenv("FINSCOPE_APP_VERSION", "1.0.0"),
             tushare_token=os.getenv("TUSHARE_TOKEN") or None,
             llm_api_key=os.getenv("LLM_API_KEY") or None,
             llm_base_url=os.getenv("LLM_BASE_URL", "https://api.deepseek.com"),
