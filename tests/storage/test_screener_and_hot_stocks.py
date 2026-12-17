@@ -174,49 +174,55 @@ def test_screener_supports_dynamic_three_style_switching_without_db_mutation(tmp
     repo = SQLiteRepository(tmp_path / "styles.sqlite3")
     now = datetime(2026, 12, 9, 15, 0)
     rows = [
-        # Momentum leader: strong technical (90), weak fundamental (30), expensive valuation (20)
+        # Short-term momentum leader: strong technical (90), healthy liquidity/position (82)
         ScreenerSnapshotRow(
             ts_code="002268.SZ", name="卫士通", industry_name="软件",
             latest_price=22.5, change_percent=9.9, turnover_rate=8.0, volume=100000.0, amount=2e9,
             pe_ttm=80.0, pb=6.0, hot_rank=1, is_csi300=False, in_watchlist=False,
-            score=58.0, rating="看多", coverage_rate=1.0, hard_risk_triggered=False,
+            score=59.8, rating="看多", coverage_rate=1.0, hard_risk_triggered=False,
             risk_penalty=0.0, risk_label="未发现已验证硬风险熔断", risk_tone="uncovered",
             risk_qualified_wording="未发现已验证熔断项。",
             reason="技术强", data_gaps=(), as_of=now, updated_at=now,
             technical_score=90.0, fundamental_score=30.0, valuation_score=20.0,
             event_delta=0.0, technical_rating="强烈看多",
+            liquidity_position_score=82.0, risk_lowvol_score=30.0,
         ),
-        # Value leader: weak technical (20), strong fundamental (92), cheap valuation (90)
+        # Long-term value leader: strong fundamental (92), cheap valuation (90), calm low-vol (92)
         ScreenerSnapshotRow(
             ts_code="600519.SH", name="贵州茅台", industry_name="白酒",
             latest_price=1500.0, change_percent=-1.2, turnover_rate=0.4, volume=20000.0, amount=3e9,
             pe_ttm=16.0, pb=5.0, hot_rank=5, is_csi300=True, in_watchlist=True,
-            score=55.6, rating="看多", coverage_rate=1.0, hard_risk_triggered=False,
+            score=59.5, rating="看多", coverage_rate=1.0, hard_risk_triggered=False,
             risk_penalty=0.0, risk_label="未发现已验证硬风险熔断", risk_tone="uncovered",
             risk_qualified_wording="未发现已验证熔断项。",
             reason="基本面强", data_gaps=(), as_of=now, updated_at=now,
             technical_score=20.0, fundamental_score=92.0, valuation_score=90.0,
             event_delta=0.0, technical_rating="强烈看空",
+            liquidity_position_score=70.0, risk_lowvol_score=92.0,
         ),
     ]
     repo.bulk_upsert_screener_snapshots(rows)
 
     mom_page = repo.query_screener(style="momentum", sort="score_desc")
     assert [r.ts_code for r in mom_page.items] == ["002268.SZ", "600519.SH"]
-    # 0.75*90 + 0.15*30 + 0.10*20 = 74.0 (看多), 0.75*20 + 0.15*92 + 0.10*90 = 37.8 (看空)
-    assert mom_page.items[0].score == 74.0
+    # attention_v4_short_momentum (55/25/10/10):
+    # 002268.SZ = 0.55*90 + 0.25*82 + 0.10*30 + 0.10*20 = 75.0 (看多)
+    # 600519.SH = 0.55*20 + 0.25*70 + 0.10*92 + 0.10*90 = 46.7 (中立)
+    assert mom_page.items[0].score == 75.0
     assert mom_page.items[0].rating == "看多"
-    assert mom_page.items[1].score == 37.8
-    assert mom_page.items[1].rating == "看空"
+    assert mom_page.items[1].score == 46.7
+    assert mom_page.items[1].rating == "中立"
     assert mom_page.items[0].technical_rating == "强烈看多"
     assert mom_page.summary["eligible_count"] == 1
 
     val_page = repo.query_screener(style="value", sort="score_desc")
     assert [r.ts_code for r in val_page.items] == ["600519.SH", "002268.SZ"]
-    # 0.25*20 + 0.45*92 + 0.30*90 = 73.4 (看多), 0.25*90 + 0.45*30 + 0.30*20 = 42.0 (看空)
-    assert val_page.items[0].score == 73.4
-    assert val_page.items[0].rating == "看多"
-    assert val_page.items[1].score == 42.0
+    # attention_v4_value_lowvol (15/35/25/25):
+    # 600519.SH = 0.15*20 + 0.35*92 + 0.25*90 + 0.25*92 = 80.7 (强烈看多)
+    # 002268.SZ = 0.15*90 + 0.35*30 + 0.25*20 + 0.25*30 = 36.5 (看空)
+    assert val_page.items[0].score == 80.7
+    assert val_page.items[0].rating == "强烈看多"
+    assert val_page.items[1].score == 36.5
     assert val_page.items[1].rating == "看空"
     assert val_page.summary["eligible_count"] == 1
 

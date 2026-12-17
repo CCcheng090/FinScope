@@ -182,7 +182,9 @@ describe('Multi-tenant AuthGate, Login, Register, 401 refresh, and RBAC Settings
     expect(await screen.findByText('大模型与 API Key 配置')).toBeVisible()
     expect(screen.queryByText(/Tushare Token/)).toBeNull()
     expect(screen.queryByText(/内测邀请码管理/)).toBeNull()
-    expect(screen.queryByRole('button', { name: '激活策略并重算全市场' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '导入新策略 JSON' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /影子对比预览/ })).toBeNull()
+    expect(screen.getByRole('button', { name: '切换为此策略' })).toBeInTheDocument()
   })
 
   it('shows InviteCodesCard for admins in multi-tenant mode and allows creating an invite code', async () => {

@@ -549,38 +549,3 @@ export interface ScoringStrategies {
   strategies: ScoringStrategy[]
   recomputed_count?: number | null
 }
-
-export interface RatingDistributionDelta {
-  rating: string
-  baseline_count: number
-  candidate_count: number
-  delta: number
-}
-
-export interface ShadowDiffMover {
-  ts_code: string
-  name: string
-  industry_name: string | null
-  baseline_score: number
-  candidate_score: number
-  score_delta: number
-  baseline_rank: number
-  candidate_rank: number
-  rank_delta: number
-  baseline_rating: string
-  candidate_rating: string
-}
-
-export interface ShadowDiffResult {
-  baseline_strategy_id: string
-  baseline_display_name: string
-  candidate_strategy_id: string
-  candidate_display_name: string
-  total_evaluated: number
-  rating_distribution: RatingDistributionDelta[]
-  score_stats: Record<string, number>
-  top30_overlap_count: number
-  top30_entered: ShadowDiffMover[]
-  top30_exited: ShadowDiffMover[]
-  biggest_movers: ShadowDiffMover[]
-}

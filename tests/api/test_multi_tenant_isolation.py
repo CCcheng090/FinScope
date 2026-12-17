@@ -325,14 +325,14 @@ def test_multi_tenant_auth_isolation_byok_encryption_rbac_and_idor(tmp_path) -> 
             ("POST", "/api/v1/operations/runtime-config", {"tushare_token": "hijack"}),
             ("POST", "/api/v1/operations/runtime-config/test-tushare", {}),
             ("POST", "/api/v1/operations/warmup", None),
-            ("POST", "/api/v1/operations/scoring-strategies/activate", {"strategy_id": "attention_v3_tv_balanced"}),
+            ("POST", "/api/v1/operations/scoring-strategies/import", {"strategy": {}, "activate": False}),
             ("POST", "/api/v1/scans/cache", None),
         ):
             r = client_a.request(method, path, headers=_auth_header(token_a), json=body)
             assert r.status_code == 403, f"{method} {path} -> {r.status_code}"
             assert r.json()["error"]["code"] == "admin_required"
 
-        # 7. Agent strategy pack is isolated per user
+        # 7. Agent strategy pack & scoring strategy selection are isolated per user
         assert client_a.post(
             "/api/v1/operations/agent-strategies/active",
             headers=_auth_header(token_a),
@@ -340,6 +340,14 @@ def test_multi_tenant_auth_isolation_byok_encryption_rbac_and_idor(tmp_path) -> 
         ).status_code == 200
         assert client_a.get("/api/v1/operations/agent-strategies", headers=_auth_header(token_a)).json()["data"]["active_pack_id"] == "momentum_catalyst"
         assert client_b.get("/api/v1/operations/agent-strategies", headers=_auth_header(token_b)).json()["data"]["active_pack_id"] == "institutional_balanced"
+
+        assert client_a.post(
+            "/api/v1/operations/scoring-strategies/activate",
+            headers=_auth_header(token_a),
+            json={"strategy_id": "attention_v4_short_momentum"},
+        ).status_code == 200
+        assert client_a.get("/api/v1/operations/scoring-strategies", headers=_auth_header(token_a)).json()["data"]["active_strategy_id"] == "attention_v4_short_momentum"
+        assert client_b.get("/api/v1/operations/scoring-strategies", headers=_auth_header(token_b)).json()["data"]["active_strategy_id"] == "attention_v4_a_share_balanced"
 
         # 8. IDOR isolation on briefs, jobs, SSE stream, and notifications
         run_a = _seed_brief_for_user(repo, user_id=user_a_id, ts_code="600519.SH", name="贵州茅台")

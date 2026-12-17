@@ -65,6 +65,7 @@ export const finScopeTheme: ThemeConfig = {
       itemHoverBg: 'rgba(255, 255, 255, 0.06)',
       borderRadius: 999,
       borderRadiusSM: 999,
+      borderRadiusXS: 999,
     },
     Input: {
       colorBgContainer: 'rgba(255, 255, 255, 0.05)',

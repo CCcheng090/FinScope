@@ -562,6 +562,21 @@ small,
 .ant-segmented {
   border: 1px solid rgba(255, 255, 255, 0.085);
   padding: 3px;
+  border-radius: 999px !important;
+}
+
+.ant-segmented .ant-segmented-group {
+  gap: 2px;
+}
+
+.ant-segmented .ant-segmented-item,
+.ant-segmented .ant-segmented-item-selected,
+.ant-segmented .ant-segmented-thumb {
+  border-radius: 999px !important;
+}
+
+.ant-segmented.ant-segmented-sm .ant-segmented-item-label {
+  padding: 0 12px;
 }
 
 .ant-alert {
@@ -1077,12 +1092,6 @@ small,
   padding: 11px 22px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.065);
   background: rgba(255, 255, 255, 0.02);
-}
-
-.screener-style-bar__hint {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: rgba(244, 247, 250, 0.48) !important;
 }
 
 .screener-toolbar {

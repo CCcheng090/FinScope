@@ -53,16 +53,10 @@ const RATING_OPTIONS = [
 ]
 
 const STYLE_OPTIONS: Array<{ value: ScreenerStyle; label: string }> = [
-  { value: 'balanced', label: '均衡综合' },
-  { value: 'momentum', label: '趋势动量' },
-  { value: 'value', label: '基本面价值' },
+  { value: 'momentum', label: '短线动量' },
+  { value: 'balanced', label: '中线均衡' },
+  { value: 'value', label: '长线价值低波' },
 ]
-
-const STYLE_WEIGHT_HINTS: Record<ScreenerStyle, string> = {
-  balanced: '技 50 · 基 30 · 估 20',
-  momentum: '技 75 · 基 15 · 估 10',
-  value: '技 25 · 基 45 · 估 30',
-}
 
 const SORT_OPTIONS: Array<{ value: ScreenerSort; label: string }> = [
   { value: 'score_desc', label: '综合分降序' },
@@ -229,9 +223,6 @@ export function StockScreenerTable({
             options={STYLE_OPTIONS}
             onChange={(style) => onFiltersChange({ style, page: 1 })}
           />
-          <Typography.Text type="secondary" className="screener-style-bar__hint">
-            {STYLE_WEIGHT_HINTS[filters.style]}
-          </Typography.Text>
         </Space>
       </div>
 

@@ -59,14 +59,15 @@ const factorLabels: Record<string, string> = {
 }
 
 const policyLabels: Record<string, string> = {
-  'attention-v4-balanced': 'A股量位均衡（技40/量15/基25/估20）',
-  'attention-v4-value-lowvol': '长线红利低波（基35/估25/波25/技15）',
+  'attention-v4-short-momentum': '短线动量防追高（技55/量25/基10/估10）',
+  'attention-v4-balanced': '中线防追高均衡（技40/量15/基25/估20）',
+  'attention-v4-value-lowvol': '长线价值低波防守（基35/估25/波25/技15）',
 }
 
 const styleLabels: Record<string, string> = {
-  balanced: '均衡综合（技50/基30/估20）',
-  momentum: '趋势动量（技75/基15/估10）',
-  value: '基本面价值（技25/基45/估30）',
+  momentum: '短线动量防追高（技55/量25/基10/估10）',
+  balanced: '中线防追高均衡（技40/量15/基25/估20）',
+  value: '长线价值低波防守（基35/估25/波25/技15）',
 }
 
 interface TechnicalVoteSummary {

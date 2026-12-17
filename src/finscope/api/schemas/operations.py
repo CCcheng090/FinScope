@@ -81,7 +81,7 @@ class RuntimeConfigDTO(BaseModel):
     llm_thinking_mode: Literal["auto", "enabled", "disabled"] = "auto"
     llm_debate_rounds: int = 2
     agent_strategy_pack_id: str = "institutional_balanced"
-    scoring_strategy_id: str = "attention_v3_tv_balanced"
+    scoring_strategy_id: str = "attention_v4_a_share_balanced"
     has_tushare_token: bool
     tushare_token_masked: str | None = None
     tushare_token_source: Literal["saved", "env", "unset"]
@@ -292,52 +292,3 @@ class ScoringStrategyImportRequest(BaseModel):
 
     strategy: dict[str, object]
     activate: bool = False
-
-
-class ScoringShadowDiffRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    candidate_strategy_id: str | None = None
-    candidate_spec: dict[str, object] | None = None
-    baseline_strategy_id: str | None = None
-
-
-class RatingDistributionDeltaDTO(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    rating: str
-    baseline_count: int
-    candidate_count: int
-    delta: int
-
-
-class ShadowDiffMoverDTO(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    ts_code: str
-    name: str
-    industry_name: str | None = None
-    baseline_score: float
-    candidate_score: float
-    score_delta: float
-    baseline_rank: int
-    candidate_rank: int
-    rank_delta: int
-    baseline_rating: str
-    candidate_rating: str
-
-
-class ShadowDiffResultDTO(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    baseline_strategy_id: str
-    baseline_display_name: str
-    candidate_strategy_id: str
-    candidate_display_name: str
-    total_evaluated: int
-    rating_distribution: list[RatingDistributionDeltaDTO] = Field(default_factory=list)
-    score_stats: dict[str, float] = Field(default_factory=dict)
-    top30_overlap_count: int
-    top30_entered: list[ShadowDiffMoverDTO] = Field(default_factory=list)
-    top30_exited: list[ShadowDiffMoverDTO] = Field(default_factory=list)
-    biggest_movers: list[ShadowDiffMoverDTO] = Field(default_factory=list)

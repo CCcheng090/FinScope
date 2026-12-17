@@ -2,12 +2,25 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Card, Statistic, message } from 'antd'
 import { triggerWarmup } from '../../api/actions'
-import { getWarmupStatus } from '../../api/operations'
+import { activateScoringStrategy, getScoringStrategies, getWarmupStatus } from '../../api/operations'
 import { addWatchlistStock, getHotStocks, getStockScreener, removeWatchlistStock } from '../../api/stocks'
 import { AppShell } from '../../components/layout/AppShell'
+import type { ScreenerStyle } from '../../types/api'
 import { HotStocksStrip } from './HotStocksStrip'
 import { StockScreenerTable, type ScreenerFilters } from './StockScreenerTable'
 import { WarmupStatusBar } from './WarmupStatusBar'
+
+const STRATEGY_ID_BY_STYLE: Record<ScreenerStyle, string> = {
+  momentum: 'attention_v4_short_momentum',
+  balanced: 'attention_v4_a_share_balanced',
+  value: 'attention_v4_value_lowvol',
+}
+
+const STYLE_BY_STRATEGY_ID: Record<string, ScreenerStyle> = {
+  attention_v4_short_momentum: 'momentum',
+  attention_v4_a_share_balanced: 'balanced',
+  attention_v4_value_lowvol: 'value',
+}
 
 function useDebouncedValue<T>(value: T, delayMs: number): T {
   const [debounced, setDebounced] = useState(value)
@@ -21,9 +34,8 @@ function useDebouncedValue<T>(value: T, delayMs: number): T {
 function OverviewContent() {
   const queryClient = useQueryClient()
   const [messageApi, messageContext] = message.useMessage()
-  const [filters, setFilters] = useState<ScreenerFilters>({
+  const [filters, setFilters] = useState<Omit<ScreenerFilters, 'style'>>({
     scope: 'all',
-    style: 'balanced',
     search: '',
     industry: undefined,
     rating: undefined,
@@ -32,8 +44,28 @@ function OverviewContent() {
     page: 1,
     pageSize: 50,
   })
+  const [localStyle, setLocalStyle] = useState<ScreenerStyle | null>(null)
   const [togglingCode, setTogglingCode] = useState<string | null>(null)
   const debouncedSearch = useDebouncedValue(filters.search, 180)
+
+  const scoringQuery = useQuery({
+    queryKey: ['scoring-strategies'],
+    queryFn: ({ signal }) => getScoringStrategies(signal),
+    staleTime: 30_000,
+    retry: false,
+  })
+
+  const activeStyle: ScreenerStyle =
+    localStyle ?? STYLE_BY_STRATEGY_ID[scoringQuery.data?.active_strategy_id ?? ''] ?? 'balanced'
+
+  const stylePersistMutation = useMutation({
+    mutationFn: activateScoringStrategy,
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['scoring-strategies'], updated)
+      setLocalStyle(null)
+      void queryClient.invalidateQueries({ queryKey: ['runtime-config'] })
+    },
+  })
 
   const warmupQuery = useQuery({
     queryKey: ['warmup-status'],
@@ -61,7 +93,7 @@ function OverviewContent() {
     queryKey: [
       'screener',
       filters.scope,
-      filters.style,
+      activeStyle,
       debouncedSearch,
       filters.industry ?? '',
       filters.rating ?? '',
@@ -74,7 +106,7 @@ function OverviewContent() {
       getStockScreener(
         {
           scope: filters.scope,
-          style: filters.style,
+          style: activeStyle,
           q: debouncedSearch,
           industry: filters.industry,
           rating: filters.rating,
@@ -129,7 +161,14 @@ function OverviewContent() {
   })
 
   const updateFilters = (patch: Partial<ScreenerFilters>) => {
-    setFilters((prev) => ({ ...prev, ...patch }))
+    const { style: nextStyle, ...rest } = patch
+    if (nextStyle && nextStyle !== activeStyle) {
+      setLocalStyle(nextStyle)
+      stylePersistMutation.mutate(STRATEGY_ID_BY_STYLE[nextStyle])
+    }
+    if (Object.keys(rest).length > 0) {
+      setFilters((prev) => ({ ...prev, ...rest }))
+    }
   }
 
   const summary = screenerQuery.data?.summary
@@ -173,7 +212,7 @@ function OverviewContent() {
         >
           <Statistic title="看多候选" value={summary?.eligible_count ?? 0} styles={{ content: { color: '#ff7880' } }} />
           <div className="metric-card__meta">
-            <span>≥ 55 分</span>
+            <span>看多 / 强烈看多</span>
           </div>
         </Card>
 
@@ -183,7 +222,7 @@ function OverviewContent() {
         >
           <Statistic title="强烈看多" value={summary?.strong_count ?? 0} styles={{ content: { color: '#ff5a62' } }} />
           <div className="metric-card__meta">
-            <span>≥ 75 分</span>
+            <span>高确信看多</span>
           </div>
         </Card>
 
@@ -210,7 +249,7 @@ function OverviewContent() {
         isLoading={screenerQuery.isLoading}
         isFetching={screenerQuery.isFetching}
         isError={screenerQuery.isError}
-        filters={filters}
+        filters={{ ...filters, style: activeStyle }}
         onFiltersChange={updateFilters}
         onToggleWatchlist={handleToggleWatchlist}
         togglingCode={togglingCode}

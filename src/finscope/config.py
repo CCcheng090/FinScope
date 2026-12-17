@@ -45,7 +45,7 @@ class Settings:
     llm_thinking_mode: str = "auto"
     llm_debate_rounds: int = 2
     agent_strategy_pack_id: str = "institutional_balanced"
-    scoring_strategy_id: str = "attention_v3_tv_balanced"
+    scoring_strategy_id: str = "attention_v4_a_share_balanced"
     scheduled_scan_cache_max_age_days: int = 10
     scheduled_scan_stale_lease_minutes: int = 30
     auto_warmup: bool = False
@@ -149,9 +149,9 @@ class Settings:
             ).strip()
             or "institutional_balanced",
             scoring_strategy_id=os.getenv(
-                "SCORING_STRATEGY_ID", "attention_v3_tv_balanced"
+                "SCORING_STRATEGY_ID", "attention_v4_a_share_balanced"
             ).strip()
-            or "attention_v3_tv_balanced",
+            or "attention_v4_a_share_balanced",
             scheduled_scan_cache_max_age_days=int(
                 os.getenv("SCHEDULED_SCAN_CACHE_MAX_AGE_DAYS", "10")
             ),

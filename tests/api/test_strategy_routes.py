@@ -50,9 +50,9 @@ def test_strategy_get_routes_are_strictly_read_only_and_reject_invalid_post_inpu
     ).status_code == 422
     assert client.post(
         "/api/v1/operations/scoring-strategies/preview-diff",
-        json={"candidate_strategy_id": "nonexistent_strategy"},
-    ).status_code == 422
+        json={"candidate_strategy_id": "attention_v4_short_momentum"},
+    ).status_code == 404
     assert client.post(
         "/api/v1/operations/scoring-strategies/activate",
-        json={"strategy_id": "attention_v3_tv_balanced", "extra_field": 1},
+        json={"strategy_id": "attention_v4_a_share_balanced", "extra_field": 1},
     ).status_code == 422

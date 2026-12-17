@@ -1,14 +1,13 @@
 import { useState } from 'react'
-import { CheckCircleOutlined, DiffOutlined, DownloadOutlined, SlidersOutlined, UploadOutlined } from '@ant-design/icons'
+import { CheckCircleOutlined, DownloadOutlined, SlidersOutlined, UploadOutlined } from '@ant-design/icons'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Button, Card, Input, Modal, Space, Statistic, Table, Tag, Typography, message } from 'antd'
+import { Button, Card, Input, Modal, Space, Tag, Typography, message } from 'antd'
 
 import {
   activateScoringStrategy,
   importScoringStrategy,
-  previewScoringShadowDiff,
 } from '../../api/operations'
-import type { ScoringStrategies, ScoringStrategy, ShadowDiffMover, ShadowDiffResult } from '../../types/api'
+import type { ScoringStrategies, ScoringStrategy } from '../../types/api'
 
 function downloadScoringJson(strategy: ScoringStrategy) {
   const clean = {
@@ -41,37 +40,27 @@ export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringS
   const queryClient = useQueryClient()
   const [messageApi, contextHolder] = message.useMessage()
   const [selectedId, setSelectedId] = useState(data.active_strategy_id)
-  const [diffResult, setDiffResult] = useState<ShadowDiffResult | null>(null)
   const [importOpen, setImportOpen] = useState(false)
   const [importJson, setImportJson] = useState('')
 
   const selected = data.strategies.find((s) => s.strategy_id === selectedId) ?? data.strategies[0]
-
-  const diffMutation = useMutation({
-    mutationFn: previewScoringShadowDiff,
-    onSuccess: (result) => {
-      setDiffResult(result)
-      messageApi.success(`影子对比完成（覆盖 ${result.total_evaluated} 只本地缓存股，未改动线上评分）`)
-    },
-    onError: () => {
-      messageApi.error('影子对比失败，请检查策略配置')
-    },
-  })
+  const canActivateSelected = Boolean(selected && (selected.builtin || canMutate))
 
   const activateMutation = useMutation({
     mutationFn: activateScoringStrategy,
     onSuccess: async (updated) => {
       queryClient.setQueryData(['scoring-strategies'], updated)
       setSelectedId(updated.active_strategy_id)
-      const countText = typeof updated.recomputed_count === 'number'
-        ? `（本地重算 ${updated.recomputed_count} 只缓存股）`
-        : ''
-      messageApi.success(`评分策略已升级生效${countText}`)
-      await queryClient.invalidateQueries({ queryKey: ['scoring-strategies'] })
-      await queryClient.invalidateQueries({ queryKey: ['screener'] })
+      const activeSpec = updated.strategies.find((s) => s.strategy_id === updated.active_strategy_id)
+      messageApi.success(activeSpec ? `已切换为「${activeSpec.display_name}」` : '评分策略已切换生效')
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['scoring-strategies'] }),
+        queryClient.invalidateQueries({ queryKey: ['screener'] }),
+        queryClient.invalidateQueries({ queryKey: ['runtime-config'] }),
+      ])
     },
     onError: () => {
-      messageApi.error('激活策略失败，请稍后重试')
+      messageApi.error('切换策略失败，请稍后重试')
     },
   })
 
@@ -81,7 +70,7 @@ export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringS
       queryClient.setQueryData(['scoring-strategies'], updated)
       setImportOpen(false)
       setImportJson('')
-      messageApi.success('新评分策略包已导入，可先点击「影子对比预览」验收')
+      messageApi.success('新评分策略包已导入')
       await queryClient.invalidateQueries({ queryKey: ['scoring-strategies'] })
     },
     onError: () => {
@@ -101,7 +90,7 @@ export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringS
   return (
     <Card
       className="content-panel settings-config-card"
-      title={<Space><SlidersOutlined /><span>确定性评分策略引擎（可版本化升级）</span></Space>}
+      title={<Space><SlidersOutlined /><span>确定性评分策略</span></Space>}
       extra={
         <Space size={6}>
           <Tag color="green">{data.active_policy_version}</Tag>
@@ -120,10 +109,7 @@ export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringS
                 key={strategy.strategy_id}
                 type="button"
                 className={`strategy-pack-tile${active ? ' is-active' : ''}`}
-                onClick={() => {
-                  setSelectedId(strategy.strategy_id)
-                  setDiffResult(null)
-                }}
+                onClick={() => setSelectedId(strategy.strategy_id)}
               >
                 <Space style={{ justifyContent: 'space-between', width: '100%' }}>
                   <Typography.Text strong>{strategy.display_name}</Typography.Text>
@@ -154,28 +140,16 @@ export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringS
         <div className="settings-actions">
           <Space wrap>
             <Button
-              icon={<DiffOutlined aria-hidden="true" />}
-              loading={diffMutation.isPending}
-              disabled={!selected}
+              type="primary"
+              icon={<CheckCircleOutlined aria-hidden="true" />}
+              loading={activateMutation.isPending}
+              disabled={!canActivateSelected || !selected || selected.strategy_id === data.active_strategy_id}
               onClick={() => {
-                if (selected) diffMutation.mutate({ candidate_strategy_id: selected.strategy_id })
+                if (selected) activateMutation.mutate(selected.strategy_id)
               }}
             >
-              影子对比预览（不改线上）
+              切换为此策略
             </Button>
-            {canMutate ? (
-              <Button
-                type="primary"
-                icon={<CheckCircleOutlined aria-hidden="true" />}
-                loading={activateMutation.isPending}
-                disabled={!selected || selected.strategy_id === data.active_strategy_id}
-                onClick={() => {
-                  if (selected) activateMutation.mutate(selected.strategy_id)
-                }}
-              >
-                激活策略并重算全市场
-              </Button>
-            ) : null}
             {selected ? (
               <Button
                 icon={<DownloadOutlined aria-hidden="true" />}
@@ -194,55 +168,6 @@ export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringS
             ) : null}
           </Space>
         </div>
-
-        {diffResult ? (
-          <Card
-            size="small"
-            title={`影子对比：${diffResult.baseline_display_name} → ${diffResult.candidate_display_name}`}
-            extra={<Tag color="blue" className="numeric">样本 {diffResult.total_evaluated} 只 · Top30 重合 {diffResult.top30_overlap_count}/30</Tag>}
-          >
-            <div className="shadow-diff-summary" style={{ marginBottom: 12 }}>
-              <Statistic title="基线均分" value={diffResult.score_stats.baseline_mean ?? 0} precision={2} />
-              <Statistic title="候选均分" value={diffResult.score_stats.candidate_mean ?? 0} precision={2} />
-              <Statistic title="均分变化" value={diffResult.score_stats.mean_delta ?? 0} precision={2} />
-              <Statistic title="最大变动幅度" value={diffResult.score_stats.max_up_delta ?? 0} precision={2} prefix="+" />
-            </div>
-
-            <Space wrap size={8} style={{ marginBottom: 12 }}>
-              {diffResult.rating_distribution.map((item) => (
-                <Tag key={item.rating} className="numeric">
-                  {item.rating}：{item.baseline_count} → {item.candidate_count}（{item.delta >= 0 ? `+${item.delta}` : item.delta}）
-                </Tag>
-              ))}
-            </Space>
-
-            {diffResult.biggest_movers.length > 0 ? (
-              <Table<ShadowDiffMover>
-                rowKey="ts_code"
-                size="small"
-                pagination={false}
-                dataSource={diffResult.biggest_movers}
-                columns={[
-                  { title: '标的', dataIndex: 'name', render: (name: string, row) => `${name} (${row.ts_code})` },
-                  { title: '基线分', dataIndex: 'baseline_score', className: 'numeric' },
-                  { title: '候选分', dataIndex: 'candidate_score', className: 'numeric' },
-                  {
-                    title: '分差',
-                    dataIndex: 'score_delta',
-                    className: 'numeric',
-                    render: (v: number) => (
-                      <Tag color={v > 0 ? 'red' : v < 0 ? 'green' : 'default'}>
-                        {v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)}
-                      </Tag>
-                    ),
-                  },
-                  { title: '评级变化', render: (_, row) => `${row.baseline_rating} → ${row.candidate_rating}` },
-                  { title: '排名变化', render: (_, row) => `#${row.baseline_rank} → #${row.candidate_rank}` },
-                ]}
-              />
-            ) : null}
-          </Card>
-        ) : null}
       </div>
 
       <Modal

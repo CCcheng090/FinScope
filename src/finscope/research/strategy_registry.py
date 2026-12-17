@@ -8,6 +8,7 @@ Hard risk circuit-breakers and low-coverage caps remain immutable safety floors.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -19,7 +20,12 @@ from finscope.research.factors import DEFAULT_FACTOR_REGISTRY
 
 
 STRATEGIES_DIR = Path(__file__).resolve().parent / "strategies"
-DEFAULT_SCORING_STRATEGY_ID = "attention_v3_tv_balanced"
+DEFAULT_SCORING_STRATEGY_ID = "attention_v4_a_share_balanced"
+BUILTIN_STYLE_STRATEGY_IDS: dict[str, str] = {
+    "momentum": "attention_v4_short_momentum",
+    "balanced": "attention_v4_a_share_balanced",
+    "value": "attention_v4_value_lowvol",
+}
 
 CoreFactorName = Literal[
     "technical",
@@ -159,3 +165,18 @@ def load_builtin_scoring_strategies() -> dict[str, ScoringStrategySpec]:
         spec = ScoringStrategySpec.model_validate(raw)
         specs[spec.strategy_id] = spec
     return specs
+
+
+@lru_cache(maxsize=1)
+def _cached_builtin_scoring_strategies() -> dict[str, ScoringStrategySpec]:
+    return load_builtin_scoring_strategies()
+
+
+def get_builtin_strategy_for_style(style: str) -> ScoringStrategySpec:
+    """Resolve the single backtest-validated v4 strategy for short/medium/long style."""
+
+    specs = _cached_builtin_scoring_strategies()
+    strategy_id = BUILTIN_STYLE_STRATEGY_IDS.get(style, DEFAULT_SCORING_STRATEGY_ID)
+    if strategy_id in specs:
+        return specs[strategy_id]
+    return specs[DEFAULT_SCORING_STRATEGY_ID]

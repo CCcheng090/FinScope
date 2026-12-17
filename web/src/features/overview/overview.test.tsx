@@ -185,6 +185,35 @@ const server = setupServer(
     requests.push({ method: request.method, path: url.pathname, search: url.search })
     return HttpResponse.json(warmupReadyPayload)
   }),
+  http.get(/\/api\/v1\/operations\/scoring-strategies$/, ({ request }) => {
+    const url = new URL(request.url)
+    requests.push({ method: request.method, path: url.pathname, search: url.search })
+    return HttpResponse.json({
+      data: {
+        active_strategy_id: 'attention_v4_a_share_balanced',
+        active_policy_version: 'attention-v4-balanced',
+        active_fingerprint: '4455667788990011',
+        registered_calculators: ['tv_26_v1'],
+        strategies: [],
+      },
+      error: null,
+    })
+  }),
+  http.post(/\/api\/v1\/operations\/scoring-strategies\/activate$/, async ({ request }) => {
+    const url = new URL(request.url)
+    const body = await request.json() as { strategy_id: string }
+    requests.push({ method: request.method, path: url.pathname, search: url.search })
+    return HttpResponse.json({
+      data: {
+        active_strategy_id: body.strategy_id,
+        active_policy_version: 'attention-v4-balanced',
+        active_fingerprint: '4455667788990011',
+        registered_calculators: ['tv_26_v1'],
+        strategies: [],
+      },
+      error: null,
+    })
+  }),
   http.get(/\/api\/v1\/stocks\/screener$/, ({ request }) => {
     const url = new URL(request.url)
     requests.push({ method: request.method, path: url.pathname, search: url.search })
@@ -268,20 +297,25 @@ describe('OverviewPage (Full-market zero-button screener)', () => {
     expect(links[0]).toHaveAttribute('href', '/workbench/300750.SZ')
   })
 
-  it('switches between the three scoring strategies via read-only GET query parameter', async () => {
+  it('switches between the three server-cached scoring strategies and persists user selection', async () => {
     renderOverview()
     await screen.findByRole('heading', { name: '全市场个股筛选' })
 
-    fireEvent.click(screen.getByText('趋势动量'))
+    expect(screen.queryByText(/技 40/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/v4/)).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByText('短线动量'))
     await waitFor(() =>
       expect(requests.some((r) => r.method === 'GET' && r.path === '/api/v1/stocks/screener' && r.search.includes('style=momentum'))).toBe(true),
     )
+    await waitFor(() =>
+      expect(requests.some((r) => r.method === 'POST' && r.path === '/api/v1/operations/scoring-strategies/activate')).toBe(true),
+    )
 
-    fireEvent.click(screen.getByText('基本面价值'))
+    fireEvent.click(screen.getByText('长线价值低波'))
     await waitFor(() =>
       expect(requests.some((r) => r.method === 'GET' && r.path === '/api/v1/stocks/screener' && r.search.includes('style=value'))).toBe(true),
     )
-    expect(requests.every((r) => r.method === 'GET')).toBe(true)
   })
 
   it('displays live warmup progress bar while backend startup sync is running', async () => {

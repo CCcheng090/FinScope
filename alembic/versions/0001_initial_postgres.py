@@ -427,7 +427,18 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         fundamental_score DOUBLE PRECISION,
         valuation_score DOUBLE PRECISION,
         event_delta DOUBLE PRECISION NOT NULL DEFAULT 0,
-        technical_rating TEXT
+        technical_rating TEXT,
+        liquidity_position_score DOUBLE PRECISION,
+        risk_lowvol_score DOUBLE PRECISION,
+        momentum_score DOUBLE PRECISION,
+        momentum_rating TEXT,
+        momentum_coverage DOUBLE PRECISION,
+        balanced_score DOUBLE PRECISION,
+        balanced_rating TEXT,
+        balanced_coverage DOUBLE PRECISION,
+        value_score DOUBLE PRECISION,
+        value_rating TEXT,
+        value_coverage DOUBLE PRECISION
     )
     """,
     """

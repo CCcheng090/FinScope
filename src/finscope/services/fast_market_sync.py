@@ -39,6 +39,11 @@ from finscope.research.facts import (
     ValuationSnapshot,
     VerifiedEvent,
 )
+from finscope.research.factors import (
+    FactorContext,
+    calc_liquidity_position_v1,
+    calc_risk_lowvol_v1,
+)
 from finscope.research.risk_checks import VerifiedSecurityName, build_hard_risk_snapshot
 from finscope.research.scoring import (
     FinancialSnapshot,
@@ -314,6 +319,7 @@ def rebuild_screener_from_cache(
     spot_quotes: dict[str, _SpotQuote] | None = None,
     hot_ranks: dict[str, int] | None = None,
     now: datetime | None = None,
+    bars_by_code: dict[str, list[DailyBar]] | None = None,
 ) -> tuple[int, int]:
     """Rebuild stock_screener_snapshot + high_score hot list purely from SQLite.
 
@@ -370,6 +376,27 @@ def rebuild_screener_from_cache(
             or (val.as_of if val is not None else None)
             or (current if quote is not None else None)
         )
+        liq_score = card.factor_scores.get("liquidity_position") if card is not None else None
+        lowvol_score = card.factor_scores.get("risk_lowvol") if card is not None else None
+        if card is not None and bars_by_code is not None and (liq_score is None or lowvol_score is None):
+            stock_bars = bars_by_code.get(ts_code, [])
+            if stock_bars:
+                base_ctx = FactorContext(
+                    ts_code=ts_code,
+                    as_of=card.as_of,
+                    industry_kind=card.industry_kind,
+                    bars=stock_bars,
+                    financial_snapshot=None,
+                    valuation_snapshot=None,
+                    verified_events=(),
+                    max_age_days=10,
+                    params={},
+                )
+                if liq_score is None:
+                    liq_score = calc_liquidity_position_v1(base_ctx).score
+                if lowvol_score is None:
+                    lowvol_score = calc_risk_lowvol_v1(base_ctx).score
+
         rows.append(
             ScreenerSnapshotRow(
                 ts_code=ts_code,
@@ -418,6 +445,8 @@ def rebuild_screener_from_cache(
                     if card is not None and card.factor_details.get("technical", {}).get("tv_rating") is not None
                     else None
                 ),
+                liquidity_position_score=liq_score,
+                risk_lowvol_score=lowvol_score,
             )
         )
 
@@ -1664,8 +1693,8 @@ class FastMarketSyncService:
         policy = ScorePolicy()
         score_as_of = market_as_of if (market_as_of is not None and market_as_of <= now) else now
 
-        # 6 bulk queries for the entire 5,300-stock market!
-        bars_by_code = self.repository.get_recent_daily_bars_bulk(score_as_of - timedelta(days=150))
+        # 6 bulk queries for the entire 5,300-stock market (380d covers full 250-bar low-vol window)
+        bars_by_code = self.repository.get_recent_daily_bars_bulk(score_as_of - timedelta(days=380))
         industries = self.repository.list_all_industry_profiles()
         financials = self.repository.list_all_financial_snapshots()
         valuations = self.repository.list_all_valuation_snapshots()
@@ -1673,17 +1702,12 @@ class FastMarketSyncService:
         events_by_code = self.repository.list_all_verified_events_recent(score_as_of - timedelta(days=35))
         penalties_by_code = self.repository.list_all_verified_risk_penalties()
 
-        from finscope.services.strategy_shadow_diff import ScoringStrategyService
+        from finscope.research.strategy_registry import get_builtin_strategy_for_style
 
-        active_strategy = None
-        getter = getattr(self.repository, "get_runtime_settings", None)
-        if callable(getter):
-            try:
-                overrides, _ = getter()
-                if overrides.get("scoring_strategy_id", "").strip():
-                    active_strategy = ScoringStrategyService(self.repository).resolve_active()
-            except Exception:
-                active_strategy = None
+        try:
+            active_strategy = get_builtin_strategy_for_style("balanced")
+        except Exception:
+            active_strategy = None
 
         all_codes = sorted(set(securities_by_code) | set(bars_by_code))
         scorecards: list[ResearchScorecard] = []
@@ -1740,7 +1764,11 @@ class FastMarketSyncService:
             self.repository.save_scorecards(scorecards)
 
         total_rows, scored_rows = rebuild_screener_from_cache(
-            self.repository, spot_quotes=spot_quotes, hot_ranks=hot_ranks, now=now,
+            self.repository,
+            spot_quotes=spot_quotes,
+            hot_ranks=hot_ranks,
+            now=now,
+            bars_by_code=bars_by_code,
         )
         return total_rows, scored_rows, score_as_of
 

@@ -17,11 +17,9 @@ from finscope.api.schemas.operations import (
     LatestScanDTO,
     RuntimeConfigDTO,
     RuntimeConfigUpdateRequest,
-    ScoringShadowDiffRequest,
     ScoringStrategiesDTO,
     ScoringStrategyActivateRequest,
     ScoringStrategyImportRequest,
-    ShadowDiffResultDTO,
     TushareConnectionTestRequest,
     WarmupStatusDTO,
 )
@@ -429,58 +427,43 @@ def reset_agent_strategy(
 @router.get("/scoring-strategies", response_model=ApiEnvelope[ScoringStrategiesDTO])
 def get_scoring_strategies(
     request: Request,
-    _: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[ScoringStrategiesDTO]:
-    """Read-only projection of registered deterministic scoring strategies."""
+    """Read-only projection of server-cached deterministic scoring strategies and user selection."""
 
     base_settings = getattr(request.app.state, "base_env_settings", settings)
-    effective, _, _ = resolve_effective_settings(base_settings, repository)
-    service = ScoringStrategyService(repository)
+    effective, _, _ = resolve_effective_settings(
+        base_settings, repository, user_id=user.user_id,
+    )
+    service = ScoringStrategyService(repository, user_id=user.user_id)
     return ApiEnvelope[ScoringStrategiesDTO](
         data=service.build_projection(fallback_strategy_id=effective.scoring_strategy_id)
     )
-
-
-@router.post("/scoring-strategies/preview-diff", response_model=ApiEnvelope[ShadowDiffResultDTO])
-def preview_scoring_strategy_diff(
-    payload: ScoringShadowDiffRequest,
-    _: CurrentUser = Depends(get_current_user),
-    repository: SQLiteRepository = Depends(get_repository),
-) -> ApiEnvelope[ShadowDiffResultDTO]:
-    """Read-only full-market shadow comparison on cache; never mutates scores."""
-
-    service = ScoringStrategyService(repository)
-    try:
-        result = service.preview_shadow_diff(
-            candidate_strategy_id=payload.candidate_strategy_id,
-            candidate_spec_payload=payload.candidate_spec,
-            baseline_strategy_id=payload.baseline_strategy_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return ApiEnvelope[ShadowDiffResultDTO](data=result)
 
 
 @router.post("/scoring-strategies/activate", response_model=ApiEnvelope[ScoringStrategiesDTO])
 def activate_scoring_strategy(
     payload: ScoringStrategyActivateRequest,
     request: Request,
-    _: CurrentUser = Depends(require_admin),
+    user: CurrentUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[ScoringStrategiesDTO]:
-    """Admin-only: activate one global scoring strategy and recompute cached snapshots."""
+    """Switch the current user's active scoring strategy (instant on server-cached strategies)."""
 
-    service = ScoringStrategyService(repository)
+    service = ScoringStrategyService(repository, user_id=user.user_id)
     try:
-        data = service.activate_strategy(payload.strategy_id)
+        data = service.activate_strategy(payload.strategy_id, allow_custom=user.is_admin)
+    except PermissionError as exc:
+        raise AuthError("admin_required", "仅管理员可激活自定义评分策略。", status_code=403) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    base_settings = getattr(request.app.state, "base_env_settings", settings)
-    effective, _, _ = resolve_effective_settings(base_settings, repository)
-    request.app.state.settings = effective
+    if user.user_id == DEFAULT_LOCAL_USER_ID:
+        base_settings = getattr(request.app.state, "base_env_settings", settings)
+        effective, _, _ = resolve_effective_settings(base_settings, repository)
+        request.app.state.settings = effective
     return ApiEnvelope[ScoringStrategiesDTO](data=data)
 
 
@@ -488,18 +471,19 @@ def activate_scoring_strategy(
 def import_scoring_strategy(
     payload: ScoringStrategyImportRequest,
     request: Request,
-    _: CurrentUser = Depends(require_admin),
+    user: CurrentUser = Depends(require_admin),
     settings: Settings = Depends(get_settings),
     repository: SQLiteRepository = Depends(get_repository),
 ) -> ApiEnvelope[ScoringStrategiesDTO]:
     """Admin-only: validate and persist a custom JSON scoring strategy specification."""
 
-    service = ScoringStrategyService(repository)
+    service = ScoringStrategyService(repository, user_id=user.user_id)
     try:
         data = service.import_strategy(payload.strategy, activate=payload.activate)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    base_settings = getattr(request.app.state, "base_env_settings", settings)
-    effective, _, _ = resolve_effective_settings(base_settings, repository)
-    request.app.state.settings = effective
+    if user.user_id == DEFAULT_LOCAL_USER_ID:
+        base_settings = getattr(request.app.state, "base_env_settings", settings)
+        effective, _, _ = resolve_effective_settings(base_settings, repository)
+        request.app.state.settings = effective
     return ApiEnvelope[ScoringStrategiesDTO](data=data)

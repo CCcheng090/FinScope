@@ -21,7 +21,9 @@ from finscope.research.scoring import (
     build_scorecard,
 )
 from finscope.research.strategy_registry import (
+    DEFAULT_SCORING_STRATEGY_ID,
     ScoringStrategySpec,
+    get_builtin_strategy_for_style,
     load_builtin_scoring_strategies,
 )
 from finscope.services.strategy_shadow_diff import ScoringStrategyService
@@ -49,8 +51,18 @@ def _rising_bars(ts_code: str = "600519.SH", count: int = 80) -> list[DailyBar]:
     return bars
 
 
-def test_builtin_v3_strategy_specs_match_hardcoded_scoring_bit_for_bit() -> None:
+def test_builtin_strategies_contain_only_three_backtested_v4_specs_for_short_mid_long() -> None:
     specs = load_builtin_scoring_strategies()
+    assert set(specs) == {
+        "attention_v4_short_momentum",
+        "attention_v4_a_share_balanced",
+        "attention_v4_value_lowvol",
+    }
+    assert DEFAULT_SCORING_STRATEGY_ID == "attention_v4_a_share_balanced"
+    assert get_builtin_strategy_for_style("momentum").strategy_id == "attention_v4_short_momentum"
+    assert get_builtin_strategy_for_style("balanced").strategy_id == "attention_v4_a_share_balanced"
+    assert get_builtin_strategy_for_style("value").strategy_id == "attention_v4_value_lowvol"
+
     as_of = datetime(2026, 10, 22)
     bars = _rising_bars()
     fin = FinancialSnapshot(
@@ -91,27 +103,23 @@ def test_builtin_v3_strategy_specs_match_hardcoded_scoring_bit_for_bit() -> None
         impact_rule_version="event-v1",
     )
 
-    for style, strategy_id in (
-        (ResearchStyle.BALANCED, "attention_v3_tv_balanced"),
-        (ResearchStyle.MOMENTUM, "attention_v3_tv_momentum"),
-        (ResearchStyle.VALUE, "attention_v3_tv_value"),
+    for style, expected_id, expected_extra in (
+        (ResearchStyle.MOMENTUM, "attention_v4_short_momentum", "liquidity_position"),
+        (ResearchStyle.BALANCED, "attention_v4_a_share_balanced", "liquidity_position"),
+        (ResearchStyle.VALUE, "attention_v4_value_lowvol", "risk_lowvol"),
     ):
-        legacy_card = build_scorecard(
+        spec = get_builtin_strategy_for_style(style.value)
+        assert spec.strategy_id == expected_id
+        assert spec.style == style.value
+        card = build_scorecard(
             ts_code="600519.SH", as_of=as_of, industry_kind=IndustryKind.NON_FINANCIAL,
             bars=bars, financial_snapshot=fin, valuation_snapshot=val, verified_events=[ev],
-            style=style,
+            strategy=spec,
         )
-        pluggable_card = build_scorecard(
-            ts_code="600519.SH", as_of=as_of, industry_kind=IndustryKind.NON_FINANCIAL,
-            bars=bars, financial_snapshot=fin, valuation_snapshot=val, verified_events=[ev],
-            strategy=specs[strategy_id],
-        )
-        assert pluggable_card.score == legacy_card.score
-        assert pluggable_card.base_score == legacy_card.base_score
-        assert pluggable_card.rating == legacy_card.rating
-        assert pluggable_card.coverage_rate == legacy_card.coverage_rate
-        assert pluggable_card.factor_scores == legacy_card.factor_scores
-        assert pluggable_card.policy_version == legacy_card.policy_version == "attention-v3"
+        assert card.policy_version == spec.policy_version
+        assert card.coverage_rate == 1.0
+        assert card.factor_scores[expected_extra] is not None
+        assert card.score >= 70.0
 
 
 def test_pluggable_strategy_enforces_hard_risk_and_low_coverage_safety_floors() -> None:
@@ -124,20 +132,20 @@ def test_pluggable_strategy_enforces_hard_risk_and_low_coverage_safety_floors() 
         ts_code="600519.SH", as_of=as_of, industry_kind=IndustryKind.NON_FINANCIAL,
         bars=bars,
         hard_risks=[HardRiskFlag(code="st", label="ST风险", source_id="risk-1")],
-        strategy=specs["attention_v3_trend_enhanced"],
+        strategy=specs["attention_v4_short_momentum"],
     )
     assert card_risk.hard_risk_triggered is True
     assert card_risk.rating == AttentionRating.STRONG_BEAR
 
     # Invalid weights (not summing to 100) rejected cleanly
-    raw = specs["attention_v3_tv_balanced"].model_dump(mode="json")
+    raw = specs["attention_v4_a_share_balanced"].model_dump(mode="json")
     raw["strategy_id"] = "bad_weights_v1"
     raw["factors"][0]["weight"] = 80
     with pytest.raises(ValueError, match="must sum to 100"):
         ScoringStrategySpec.model_validate(raw)
 
 
-def test_shadow_diff_is_read_only_and_activation_recomputes_cached_screener(tmp_path: Path) -> None:
+def test_three_cached_strategies_switch_instantly_and_custom_import_recomputes(tmp_path: Path) -> None:
     db_path = tmp_path / "scoring_diff.sqlite3"
     repo = SQLiteRepository(db_path)
     now = datetime(2026, 12, 10, 15, 0, 0)
@@ -146,21 +154,21 @@ def test_shadow_diff_is_read_only_and_activation_recomputes_cached_screener(tmp_
             ts_code="000001.SZ", name="高趋势低基本面", industry_name="软件服务",
             latest_price=20.0, change_percent=4.5, turnover_rate=5.0, volume=1000.0, amount=2e8,
             pe_ttm=45.0, pb=5.0, hot_rank=1, is_csi300=False, in_watchlist=True,
-            score=62.5, rating="看多", coverage_rate=1.0, hard_risk_triggered=False,
+            score=64.0, rating="看多", coverage_rate=1.0, hard_risk_triggered=False,
             risk_penalty=0.0, risk_label="未发现已验证硬风险熔断", risk_tone="uncovered",
             risk_qualified_wording="ok", reason="数据完整", data_gaps=(), as_of=now, updated_at=now,
             technical_score=92.0, fundamental_score=35.0, valuation_score=30.0, event_delta=0.0,
-            technical_rating="强烈看多",
+            technical_rating="强烈看多", liquidity_position_score=83.0, risk_lowvol_score=35.0,
         ),
         ScreenerSnapshotRow(
             ts_code="600519.SH", name="高价值弱趋势", industry_name="白酒",
             latest_price=1500.0, change_percent=-0.5, turnover_rate=0.4, volume=500.0, amount=8e8,
             pe_ttm=20.0, pb=6.0, hot_rank=2, is_csi300=True, in_watchlist=True,
-            score=64.0, rating="看多", coverage_rate=1.0, hard_risk_triggered=False,
+            score=67.0, rating="看多", coverage_rate=1.0, hard_risk_triggered=False,
             risk_penalty=0.0, risk_label="未发现已验证硬风险熔断", risk_tone="uncovered",
             risk_qualified_wording="ok", reason="数据完整", data_gaps=(), as_of=now, updated_at=now,
             technical_score=40.0, fundamental_score=90.0, valuation_score=85.0, event_delta=0.0,
-            technical_rating="看空",
+            technical_rating="看空", liquidity_position_score=76.0, risk_lowvol_score=90.0,
         ),
     ])
     app = create_app(
@@ -169,36 +177,48 @@ def test_shadow_diff_is_read_only_and_activation_recomputes_cached_screener(tmp_
     )
     client = TestClient(app)
 
-    # 1. GET lists built-in strategies read-only
+    # 1. GET lists exactly the 3 backtested built-in v4 strategies read-only
     r_list = client.get("/api/v1/operations/scoring-strategies")
     assert r_list.status_code == 200
-    assert r_list.json()["data"]["active_strategy_id"] == "attention_v3_tv_balanced"
-    assert len(r_list.json()["data"]["strategies"]) >= 4
+    assert r_list.json()["data"]["active_strategy_id"] == "attention_v4_a_share_balanced"
+    assert [s["strategy_id"] for s in r_list.json()["data"]["strategies"]] == [
+        "attention_v4_short_momentum",
+        "attention_v4_a_share_balanced",
+        "attention_v4_value_lowvol",
+    ]
 
-    # 2. Shadow Diff against momentum strategy flips rank between 000001.SZ and 600519.SH WITHOUT mutating DB
-    r_diff = client.post(
+    # 2. Shadow Diff endpoint is removed (404)
+    assert client.post(
         "/api/v1/operations/scoring-strategies/preview-diff",
-        json={"candidate_strategy_id": "attention_v3_tv_momentum"},
-    )
-    assert r_diff.status_code == 200
-    diff = r_diff.json()["data"]
-    assert diff["total_evaluated"] == 2
-    mover_000001 = next(m for m in diff["biggest_movers"] if m["ts_code"] == "000001.SZ")
-    assert mover_000001["candidate_score"] > mover_000001["baseline_score"]
-    assert mover_000001["candidate_rank"] == 1
-    # Confirm DB remained untouched by preview-diff
-    before_rows = {row.ts_code: row for row in repo.list_all_screener_snapshots()}
-    assert before_rows["000001.SZ"].score == 62.5
+        json={"candidate_strategy_id": "attention_v4_short_momentum"},
+    ).status_code == 404
 
-    # 3. Import custom v4 strategy & activate -> locally recomputes cached rows
-    custom_spec = load_builtin_scoring_strategies()["attention_v3_tv_balanced"].model_dump(mode="json")
+    # 3. Switching to a built-in server-cached strategy is instant (zero recompute) and screener serves cached scores
+    r_switch = client.post(
+        "/api/v1/operations/scoring-strategies/activate",
+        json={"strategy_id": "attention_v4_short_momentum"},
+    )
+    assert r_switch.status_code == 200
+    assert r_switch.json()["data"]["active_strategy_id"] == "attention_v4_short_momentum"
+    assert r_switch.json()["data"]["recomputed_count"] is None
+
+    r_mom = client.get("/api/v1/stocks/screener?style=momentum&sort=score_desc")
+    assert r_mom.status_code == 200
+    assert [item["ts_code"] for item in r_mom.json()["data"]["items"]] == ["000001.SZ", "600519.SH"]
+    r_val = client.get("/api/v1/stocks/screener?style=value&sort=score_desc")
+    assert r_val.status_code == 200
+    assert [item["ts_code"] for item in r_val.json()["data"]["items"]] == ["600519.SH", "000001.SZ"]
+
+    # 4. Import custom v4 strategy & activate -> locally recomputes cached rows
+    custom_spec = load_builtin_scoring_strategies()["attention_v4_a_share_balanced"].model_dump(mode="json")
     custom_spec["strategy_id"] = "custom_v4_a_share_momentum"
-    custom_spec["version"] = "4.0.0"
+    custom_spec["version"] = "4.1.0"
     custom_spec["policy_version"] = "custom-v4"
-    custom_spec["display_name"] = "我的自定义 v4 策略"
-    custom_spec["factors"][0]["weight"] = 70
-    custom_spec["factors"][1]["weight"] = 20
-    custom_spec["factors"][2]["weight"] = 10
+    custom_spec["display_name"] = "我的自定义策略"
+    custom_spec["factors"] = [
+        {**slot, "weight": {"technical": 60, "liquidity_position": 10, "fundamental": 20, "valuation": 10}[slot["factor_name"]]}
+        for slot in custom_spec["factors"]
+    ]
 
     r_imp = client.post(
         "/api/v1/operations/scoring-strategies/import",
@@ -210,8 +230,8 @@ def test_shadow_diff_is_read_only_and_activation_recomputes_cached_screener(tmp_
     assert d_imp["recomputed_count"] == 2
 
     after_rows = {row.ts_code: row for row in repo.list_all_screener_snapshots()}
-    # 0.70 * 92 + 0.20 * 35 + 0.10 * 30 = 64.4 + 7.0 + 3.0 = 74.4
-    assert after_rows["000001.SZ"].score == 74.4
+    # 0.60 * 92 + 0.10 * 83 + 0.20 * 35 + 0.10 * 30 = 55.2 + 8.3 + 7.0 + 3.0 = 73.5
+    assert after_rows["000001.SZ"].score == 73.5
 
 
 def test_exact_a_share_decimal_limit_prices_avoid_bankers_rounding() -> None:
@@ -426,11 +446,16 @@ def test_builtin_v4_strategies_build_scorecards_and_run_shadow_diff_with_cached_
     ])
 
     svc = ScoringStrategyService(repo)
-    diff = svc.preview_shadow_diff(candidate_strategy_id="attention_v4_value_lowvol")
-    assert diff["total_evaluated"] == 1
-    assert diff["candidate_strategy_id"] == "attention_v4_value_lowvol"
-    # Calm rising bars have high risk_lowvol (>90) so v4 value_lowvol score > 80 baseline!
-    assert diff["score_stats"]["candidate_mean"] > 80.0
+    materialized = svc.materialize_three_strategy_caches()
+    assert materialized == 1
+    row = repo.list_all_screener_snapshots()[0]
+    assert row.liquidity_position_score is not None
+    assert row.risk_lowvol_score is not None
+    assert row.momentum_score is not None
+    assert row.balanced_score is not None
+    # Calm rising bars have high risk_lowvol (>90) so v4 value_lowvol cached score > 80!
+    assert row.value_score is not None and row.value_score > 80.0
+    assert repo.query_screener(style="value").items[0].score == row.value_score
 
     # Confirm ScorecardResearchContext works seamlessly with a v4 scorecard
     from finscope.services.scorecard_research import build_scorecard_research_context

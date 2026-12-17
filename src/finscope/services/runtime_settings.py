@@ -16,7 +16,7 @@ from finscope.storage.crypto import decrypt_secret, encrypt_secret, is_encrypted
 
 
 DEFAULT_LOCAL_USER_ID = "local-owner"
-GLOBAL_ONLY_SETTINGS_KEYS = frozenset({"tushare_token", "scoring_strategy_id"})
+GLOBAL_ONLY_SETTINGS_KEYS = frozenset({"tushare_token"})
 USER_SCOPED_SETTINGS_KEYS = frozenset(
     {
         "llm_enabled",
@@ -30,6 +30,7 @@ USER_SCOPED_SETTINGS_KEYS = frozenset(
         "agent_strategy_pack_id",
         "agent_role_overrides_json",
         "agent_custom_strategy_packs_json",
+        "scoring_strategy_id",
     }
 )
 
@@ -322,9 +323,10 @@ def resolve_effective_settings(
     """Read persisted global + per-user overrides safely and merge over base settings.
 
     For real multi-tenant users (``user_id != DEFAULT_LOCAL_USER_ID``), pure BYOK
-    isolation is strictly enforced: LLM settings and API keys come exclusively from
-    ``user_settings`` (never inherited from ``.env`` or another user), while global
-    ``tushare_token`` and ``scoring_strategy_id`` come from ``runtime_settings``.
+    isolation is strictly enforced: LLM settings, API keys, Agent packs, and
+    ``scoring_strategy_id`` preference come exclusively from ``user_settings``
+    (never inherited from ``.env`` or another user), while global ``tushare_token``
+    comes from ``runtime_settings``.
     """
 
     if repository is None:

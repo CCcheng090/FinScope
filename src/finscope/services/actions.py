@@ -356,15 +356,10 @@ class ActionService:
         from finscope.services.research_scan import scan_watchlist_from_cache
         from finscope.services.strategy_shadow_diff import ScoringStrategyService
 
-        active_strategy = None
-        getter = getattr(self.repository, "get_runtime_settings", None)
-        if callable(getter):
-            try:
-                overrides, _ = getter()
-                if overrides.get("scoring_strategy_id", "").strip():
-                    active_strategy = ScoringStrategyService(self.repository).resolve_active()
-            except Exception:
-                active_strategy = None
+        try:
+            active_strategy = ScoringStrategyService(self.repository).resolve_active()
+        except Exception:
+            active_strategy = None
 
         active_entry = entry.model_copy(update={"enabled": True}) if hasattr(entry, "model_copy") else entry
         scan_watchlist_from_cache(

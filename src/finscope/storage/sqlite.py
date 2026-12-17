@@ -22,9 +22,9 @@ from finscope.research.scoring import (
     IndustryProfile,
     RATING_LABELS,
     ResearchScorecard,
-    ResearchStyle,
-    compute_strategy_score,
+    compute_score_with_spec,
 )
+from finscope.research.strategy_registry import get_builtin_strategy_for_style
 from finscope.research.facts import (
     RiskSnapshot,
     SourceStatus,
@@ -291,6 +291,17 @@ class ScreenerSnapshotRow:
     valuation_score: float | None = None
     event_delta: float = 0.0
     technical_rating: str | None = None
+    liquidity_position_score: float | None = None
+    risk_lowvol_score: float | None = None
+    momentum_score: float | None = None
+    momentum_rating: str | None = None
+    momentum_coverage: float | None = None
+    balanced_score: float | None = None
+    balanced_rating: str | None = None
+    balanced_coverage: float | None = None
+    value_score: float | None = None
+    value_rating: str | None = None
+    value_coverage: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -832,7 +843,18 @@ class SQLiteRepository:
                     fundamental_score REAL,
                     valuation_score REAL,
                     event_delta REAL NOT NULL DEFAULT 0,
-                    technical_rating TEXT
+                    technical_rating TEXT,
+                    liquidity_position_score REAL,
+                    risk_lowvol_score REAL,
+                    momentum_score REAL,
+                    momentum_rating TEXT,
+                    momentum_coverage REAL,
+                    balanced_score REAL,
+                    balanced_rating TEXT,
+                    balanced_coverage REAL,
+                    value_score REAL,
+                    value_rating TEXT,
+                    value_coverage REAL
                 );
 
                 CREATE TABLE IF NOT EXISTS hot_stocks (
@@ -1021,11 +1043,34 @@ class SQLiteRepository:
                 ("valuation_score", "REAL"),
                 ("event_delta", "REAL NOT NULL DEFAULT 0"),
                 ("technical_rating", "TEXT"),
+                ("liquidity_position_score", "REAL"),
+                ("risk_lowvol_score", "REAL"),
+                ("momentum_score", "REAL"),
+                ("momentum_rating", "TEXT"),
+                ("momentum_coverage", "REAL"),
+                ("balanced_score", "REAL"),
+                ("balanced_rating", "TEXT"),
+                ("balanced_coverage", "REAL"),
+                ("value_score", "REAL"),
+                ("value_rating", "TEXT"),
+                ("value_coverage", "REAL"),
             ):
                 if col_name not in screener_columns:
                     connection.execute(
                         f"ALTER TABLE stock_screener_snapshot ADD COLUMN {col_name} {col_ddl}"
                     )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS idx_screener_momentum_score
+                ON stock_screener_snapshot(momentum_score DESC, ts_code ASC)"""
+            )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS idx_screener_balanced_score
+                ON stock_screener_snapshot(balanced_score DESC, ts_code ASC)"""
+            )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS idx_screener_value_score
+                ON stock_screener_snapshot(value_score DESC, ts_code ASC)"""
+            )
             connection.execute("DROP INDEX IF EXISTS idx_notifications_dedupe_key")
             connection.execute(
                 """CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_user_dedupe
@@ -3779,8 +3824,79 @@ class SQLiteRepository:
             connection.commit()
         return len(payload)
 
+    @staticmethod
+    def _materialize_style_caches(item: ScreenerSnapshotRow) -> ScreenerSnapshotRow:
+        """Ensure all 3 server-cached v4 strategies (momentum/balanced/value) are populated."""
+
+        has_sub = (
+            item.technical_score is not None
+            or item.fundamental_score is not None
+            or item.valuation_score is not None
+            or item.liquidity_position_score is not None
+            or item.risk_lowvol_score is not None
+        )
+        mom_s, mom_r, mom_c = item.momentum_score, item.momentum_rating, item.momentum_coverage
+        bal_s, bal_r, bal_c = item.balanced_score, item.balanced_rating, item.balanced_coverage
+        val_s, val_r, val_c = item.value_score, item.value_rating, item.value_coverage
+        extras = {
+            "liquidity_position": item.liquidity_position_score,
+            "risk_lowvol": item.risk_lowvol_score,
+        }
+        if has_sub:
+            if mom_s is None:
+                _, mom_s, mom_c, mom_enum, _ = compute_score_with_spec(
+                    spec=get_builtin_strategy_for_style("momentum"),
+                    technical_score=item.technical_score,
+                    fundamental_score=item.fundamental_score,
+                    valuation_score=item.valuation_score,
+                    extra_factor_scores=extras,
+                    event_delta=item.event_delta,
+                    risk_penalty=item.risk_penalty,
+                    hard_risk_triggered=item.hard_risk_triggered,
+                )
+                mom_r = RATING_LABELS[mom_enum]
+            if bal_s is None:
+                if item.score is not None:
+                    bal_s, bal_r, bal_c = item.score, item.rating, item.coverage_rate
+                else:
+                    _, bal_s, bal_c, bal_enum, _ = compute_score_with_spec(
+                        spec=get_builtin_strategy_for_style("balanced"),
+                        technical_score=item.technical_score,
+                        fundamental_score=item.fundamental_score,
+                        valuation_score=item.valuation_score,
+                        extra_factor_scores=extras,
+                        event_delta=item.event_delta,
+                        risk_penalty=item.risk_penalty,
+                        hard_risk_triggered=item.hard_risk_triggered,
+                    )
+                    bal_r = RATING_LABELS[bal_enum]
+            if val_s is None:
+                _, val_s, val_c, val_enum, _ = compute_score_with_spec(
+                    spec=get_builtin_strategy_for_style("value"),
+                    technical_score=item.technical_score,
+                    fundamental_score=item.fundamental_score,
+                    valuation_score=item.valuation_score,
+                    extra_factor_scores=extras,
+                    event_delta=item.event_delta,
+                    risk_penalty=item.risk_penalty,
+                    hard_risk_triggered=item.hard_risk_triggered,
+                )
+                val_r = RATING_LABELS[val_enum]
+        return replace(
+            item,
+            momentum_score=mom_s,
+            momentum_rating=mom_r,
+            momentum_coverage=mom_c,
+            balanced_score=bal_s,
+            balanced_rating=bal_r,
+            balanced_coverage=bal_c,
+            value_score=val_s,
+            value_rating=val_r,
+            value_coverage=val_c,
+        )
+
     def bulk_upsert_screener_snapshots(self, rows: Sequence[ScreenerSnapshotRow]) -> int:
-        records = list(rows)
+        records = [self._materialize_style_caches(item) for item in rows]
         if not records:
             return 0
         payload = [
@@ -3815,6 +3931,17 @@ class SQLiteRepository:
                 item.valuation_score,
                 float(item.event_delta or 0.0),
                 item.technical_rating,
+                item.liquidity_position_score,
+                item.risk_lowvol_score,
+                item.momentum_score,
+                item.momentum_rating,
+                item.momentum_coverage,
+                item.balanced_score,
+                item.balanced_rating,
+                item.balanced_coverage,
+                item.value_score,
+                item.value_rating,
+                item.value_coverage,
             )
             for item in records
         ]
@@ -3825,8 +3952,12 @@ class SQLiteRepository:
                     volume, amount, pe_ttm, pb, hot_rank, is_csi300, in_watchlist, score,
                     rating, coverage_rate, hard_risk_triggered, risk_penalty, risk_label,
                     risk_tone, risk_qualified_wording, reason, data_gaps_json, as_of, updated_at,
-                    technical_score, fundamental_score, valuation_score, event_delta, technical_rating
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    technical_score, fundamental_score, valuation_score, event_delta, technical_rating,
+                    liquidity_position_score, risk_lowvol_score,
+                    momentum_score, momentum_rating, momentum_coverage,
+                    balanced_score, balanced_rating, balanced_coverage,
+                    value_score, value_rating, value_coverage
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(ts_code) DO UPDATE SET
                     name = excluded.name,
                     industry_name = COALESCE(excluded.industry_name, stock_screener_snapshot.industry_name),
@@ -3856,7 +3987,18 @@ class SQLiteRepository:
                     fundamental_score = CASE WHEN excluded.score IS NOT NULL THEN excluded.fundamental_score ELSE stock_screener_snapshot.fundamental_score END,
                     valuation_score = CASE WHEN excluded.score IS NOT NULL THEN excluded.valuation_score ELSE stock_screener_snapshot.valuation_score END,
                     event_delta = CASE WHEN excluded.score IS NOT NULL THEN excluded.event_delta ELSE stock_screener_snapshot.event_delta END,
-                    technical_rating = CASE WHEN excluded.score IS NOT NULL THEN excluded.technical_rating ELSE stock_screener_snapshot.technical_rating END""",
+                    technical_rating = CASE WHEN excluded.score IS NOT NULL THEN excluded.technical_rating ELSE stock_screener_snapshot.technical_rating END,
+                    liquidity_position_score = CASE WHEN excluded.score IS NOT NULL THEN COALESCE(excluded.liquidity_position_score, stock_screener_snapshot.liquidity_position_score) ELSE stock_screener_snapshot.liquidity_position_score END,
+                    risk_lowvol_score = CASE WHEN excluded.score IS NOT NULL THEN COALESCE(excluded.risk_lowvol_score, stock_screener_snapshot.risk_lowvol_score) ELSE stock_screener_snapshot.risk_lowvol_score END,
+                    momentum_score = CASE WHEN excluded.score IS NOT NULL THEN COALESCE(excluded.momentum_score, stock_screener_snapshot.momentum_score) ELSE stock_screener_snapshot.momentum_score END,
+                    momentum_rating = CASE WHEN excluded.score IS NOT NULL THEN COALESCE(excluded.momentum_rating, stock_screener_snapshot.momentum_rating) ELSE stock_screener_snapshot.momentum_rating END,
+                    momentum_coverage = CASE WHEN excluded.score IS NOT NULL THEN COALESCE(excluded.momentum_coverage, stock_screener_snapshot.momentum_coverage) ELSE stock_screener_snapshot.momentum_coverage END,
+                    balanced_score = CASE WHEN excluded.score IS NOT NULL THEN COALESCE(excluded.balanced_score, stock_screener_snapshot.balanced_score) ELSE stock_screener_snapshot.balanced_score END,
+                    balanced_rating = CASE WHEN excluded.score IS NOT NULL THEN COALESCE(excluded.balanced_rating, stock_screener_snapshot.balanced_rating) ELSE stock_screener_snapshot.balanced_rating END,
+                    balanced_coverage = CASE WHEN excluded.score IS NOT NULL THEN COALESCE(excluded.balanced_coverage, stock_screener_snapshot.balanced_coverage) ELSE stock_screener_snapshot.balanced_coverage END,
+                    value_score = CASE WHEN excluded.score IS NOT NULL THEN COALESCE(excluded.value_score, stock_screener_snapshot.value_score) ELSE stock_screener_snapshot.value_score END,
+                    value_rating = CASE WHEN excluded.score IS NOT NULL THEN COALESCE(excluded.value_rating, stock_screener_snapshot.value_rating) ELSE stock_screener_snapshot.value_rating END,
+                    value_coverage = CASE WHEN excluded.score IS NOT NULL THEN COALESCE(excluded.value_coverage, stock_screener_snapshot.value_coverage) ELSE stock_screener_snapshot.value_coverage END""",
                 payload,
             )
             connection.commit()
@@ -3897,21 +4039,24 @@ class SQLiteRepository:
             "csi300_count": 0, "latest_as_of": None,
         }
 
-        if style_key != "balanced":
-            return self._query_screener_dynamic_style(
-                style=ResearchStyle(style_key),
-                scope=scope,
-                query=query,
-                industry=industry,
-                rating=rating,
-                min_score=min_score,
-                exclude_hard_risk=exclude_hard_risk,
-                sort=sort,
-                page=safe_page,
-                page_size=safe_page_size,
-                empty_summary=empty_summary,
-                user_id=user_id,
-            )
+        style_cols = {
+            "momentum": (
+                "COALESCE(s.momentum_score, s.score)",
+                "COALESCE(s.momentum_rating, s.rating)",
+                "COALESCE(s.momentum_coverage, s.coverage_rate)",
+            ),
+            "balanced": (
+                "COALESCE(s.balanced_score, s.score)",
+                "COALESCE(s.balanced_rating, s.rating)",
+                "COALESCE(s.balanced_coverage, s.coverage_rate)",
+            ),
+            "value": (
+                "COALESCE(s.value_score, s.score)",
+                "COALESCE(s.value_rating, s.rating)",
+                "COALESCE(s.value_coverage, s.coverage_rate)",
+            ),
+        }
+        score_expr, rating_expr, cov_expr = style_cols[style_key]
 
         is_local_owner = user_id == DEFAULT_LOCAL_USER_ID
         effective_wl_expr = (
@@ -3932,7 +4077,10 @@ class SQLiteRepository:
         elif scope == "csi300":
             clauses.append("s.is_csi300 = 1")
         elif scope == "high_score":
-            clauses.append("s.hard_risk_triggered = 0 AND s.score >= 55 AND s.rating IN ('强烈看多', '看多', '强烈关注', '适度关注')")
+            clauses.append(
+                f"s.hard_risk_triggered = 0 AND ({score_expr}) >= 55 "
+                f"AND ({rating_expr}) IN ('强烈看多', '看多', '强烈关注', '适度关注')"
+            )
         elif scope == "risk":
             clauses.append("s.hard_risk_triggered = 1")
         elif scope == "hot":
@@ -3947,21 +4095,21 @@ class SQLiteRepository:
             clauses.append("s.industry_name = ?")
             params.append(industry.strip())
         if rating:
-            clauses.append("s.rating = ?")
+            clauses.append(f"({rating_expr}) = ?")
             params.append(rating.strip())
         if min_score is not None:
-            clauses.append("s.score >= ?")
+            clauses.append(f"({score_expr}) >= ?")
             params.append(float(min_score))
         if exclude_hard_risk:
             clauses.append("s.hard_risk_triggered = 0")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         order_map = {
-            "score_desc": "CASE WHEN s.score IS NULL THEN 1 ELSE 0 END ASC, s.score DESC, COALESCE(s.amount, 0) DESC, s.ts_code ASC",
+            "score_desc": f"CASE WHEN ({score_expr}) IS NULL THEN 1 ELSE 0 END ASC, ({score_expr}) DESC, COALESCE(s.amount, 0) DESC, s.ts_code ASC",
             "change_desc": "CASE WHEN s.change_percent IS NULL THEN 1 ELSE 0 END ASC, s.change_percent DESC, s.ts_code ASC",
             "amount_desc": "CASE WHEN s.amount IS NULL THEN 1 ELSE 0 END ASC, s.amount DESC, s.ts_code ASC",
             "hot_asc": "CASE WHEN s.hot_rank IS NULL THEN 1 ELSE 0 END ASC, s.hot_rank ASC, COALESCE(s.amount, 0) DESC, s.ts_code ASC",
-            "coverage_desc": "CASE WHEN s.coverage_rate IS NULL THEN 1 ELSE 0 END ASC, s.coverage_rate DESC, COALESCE(s.score, -1) DESC, s.ts_code ASC",
+            "coverage_desc": f"CASE WHEN ({cov_expr}) IS NULL THEN 1 ELSE 0 END ASC, ({cov_expr}) DESC, COALESCE(({score_expr}), -1) DESC, s.ts_code ASC",
         }
         order_sql = order_map.get(sort, order_map["score_desc"])
         offset = (safe_page - 1) * safe_page_size
@@ -3973,7 +4121,12 @@ class SQLiteRepository:
                     [*base_params, *params],
                 ).fetchone()["count"])
                 rows = connection.execute(
-                    f"""SELECT s.*, ({effective_wl_expr}) AS effective_in_watchlist
+                    f"""SELECT
+                        s.*,
+                        ({effective_wl_expr}) AS effective_in_watchlist,
+                        ({score_expr}) AS effective_score,
+                        ({rating_expr}) AS effective_rating,
+                        ({cov_expr}) AS effective_coverage
                     {from_sql}
                     {where_sql}
                     ORDER BY {order_sql}
@@ -3983,9 +4136,9 @@ class SQLiteRepository:
                 summary_row = connection.execute(
                     f"""SELECT
                         COUNT(*) AS total_count,
-                        SUM(CASE WHEN s.score IS NOT NULL THEN 1 ELSE 0 END) AS scored_count,
-                        SUM(CASE WHEN s.hard_risk_triggered = 0 AND s.score >= 55 AND s.rating IN ('强烈看多', '看多', '强烈关注', '适度关注') THEN 1 ELSE 0 END) AS eligible_count,
-                        SUM(CASE WHEN s.rating IN ('强烈看多', '强烈关注') THEN 1 ELSE 0 END) AS strong_count,
+                        SUM(CASE WHEN ({score_expr}) IS NOT NULL THEN 1 ELSE 0 END) AS scored_count,
+                        SUM(CASE WHEN s.hard_risk_triggered = 0 AND ({score_expr}) >= 55 AND ({rating_expr}) IN ('强烈看多', '看多', '强烈关注', '适度关注') THEN 1 ELSE 0 END) AS eligible_count,
+                        SUM(CASE WHEN ({rating_expr}) IN ('强烈看多', '强烈关注') THEN 1 ELSE 0 END) AS strong_count,
                         SUM(CASE WHEN s.hard_risk_triggered = 1 THEN 1 ELSE 0 END) AS hard_risk_count,
                         SUM(CASE WHEN ({effective_wl_expr}) = 1 THEN 1 ELSE 0 END) AS watchlist_count,
                         SUM(CASE WHEN s.is_csi300 = 1 THEN 1 ELSE 0 END) AS csi300_count,
@@ -4012,170 +4165,17 @@ class SQLiteRepository:
             "latest_as_of": summary_row["latest_as_of"],
         }
         items = tuple(
-            replace(self._screener_row_from_db(row), in_watchlist=bool(row["effective_in_watchlist"]))
+            replace(
+                self._screener_row_from_db(row),
+                in_watchlist=bool(row["effective_in_watchlist"]),
+                score=row["effective_score"],
+                rating=row["effective_rating"],
+                coverage_rate=row["effective_coverage"],
+            )
             for row in rows
         )
         industries = tuple(str(row["industry_name"]) for row in industry_rows)
         return ScreenerPage(items, total, safe_page, safe_page_size, industries, summary)
-
-    def _query_screener_dynamic_style(
-        self,
-        *,
-        style: ResearchStyle,
-        scope: str,
-        query: str,
-        industry: str | None,
-        rating: str | None,
-        min_score: float | None,
-        exclude_hard_risk: bool,
-        sort: str,
-        page: int,
-        page_size: int,
-        empty_summary: dict[str, object],
-        user_id: str = DEFAULT_LOCAL_USER_ID,
-    ) -> ScreenerPage:
-        """Read-only in-memory re-weighting for momentum/value using the single compute_strategy_score truth."""
-
-        is_local_owner = user_id == DEFAULT_LOCAL_USER_ID
-        effective_wl_expr = (
-            "CASE WHEN uw.ts_code IS NOT NULL THEN uw.enabled ELSE s.in_watchlist END"
-            if is_local_owner
-            else "COALESCE(uw.enabled, 0)"
-        )
-        with self._connection() as connection:
-            try:
-                raw_rows = connection.execute(
-                    f"""SELECT s.*, ({effective_wl_expr}) AS effective_in_watchlist
-                    FROM stock_screener_snapshot AS s
-                    LEFT JOIN user_watchlists AS uw
-                        ON uw.ts_code = s.ts_code AND uw.user_id = ?""",
-                    (user_id,),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                return ScreenerPage((), 0, page, page_size, (), empty_summary)
-
-        if not raw_rows:
-            return ScreenerPage((), 0, page, page_size, (), empty_summary)
-
-        bullish_labels = {"强烈看多", "看多", "强烈关注", "适度关注"}
-        strong_labels = {"强烈看多", "强烈关注"}
-        projected: list[ScreenerSnapshotRow] = []
-        industries_set: set[str] = set()
-        latest_as_of_str: str | None = None
-        scored_count = 0
-        eligible_count = 0
-        strong_count = 0
-        hard_risk_count = 0
-        watchlist_count = 0
-        csi300_count = 0
-
-        for raw in raw_rows:
-            item = replace(
-                self._screener_row_from_db(raw),
-                in_watchlist=bool(raw["effective_in_watchlist"]),
-            )
-            has_sub = (
-                item.technical_score is not None
-                or item.fundamental_score is not None
-                or item.valuation_score is not None
-            )
-            if has_sub:
-                _, new_score, new_cov, new_rating_enum, _ = compute_strategy_score(
-                    style=style,
-                    technical_score=item.technical_score,
-                    fundamental_score=item.fundamental_score,
-                    valuation_score=item.valuation_score,
-                    event_delta=item.event_delta,
-                    risk_penalty=item.risk_penalty,
-                    hard_risk_triggered=item.hard_risk_triggered,
-                )
-                item = replace(
-                    item,
-                    score=new_score,
-                    rating=RATING_LABELS[new_rating_enum],
-                    coverage_rate=new_cov,
-                )
-            projected.append(item)
-            if item.industry_name and item.industry_name.strip():
-                industries_set.add(item.industry_name)
-            if item.as_of is not None:
-                iso = self._timestamp(item.as_of)
-                if latest_as_of_str is None or iso > latest_as_of_str:
-                    latest_as_of_str = iso
-            if item.score is not None:
-                scored_count += 1
-            if not item.hard_risk_triggered and (item.score or 0.0) >= 55.0 and item.rating in bullish_labels:
-                eligible_count += 1
-            if item.rating in strong_labels:
-                strong_count += 1
-            if item.hard_risk_triggered:
-                hard_risk_count += 1
-            if item.in_watchlist:
-                watchlist_count += 1
-            if item.is_csi300:
-                csi300_count += 1
-
-        summary: dict[str, object] = {
-            "total_count": len(projected),
-            "scored_count": scored_count,
-            "eligible_count": eligible_count,
-            "strong_count": strong_count,
-            "hard_risk_count": hard_risk_count,
-            "watchlist_count": watchlist_count,
-            "csi300_count": csi300_count,
-            "latest_as_of": latest_as_of_str,
-        }
-
-        filtered = projected
-        if scope == "watchlist":
-            filtered = [r for r in filtered if r.in_watchlist]
-        elif scope == "csi300":
-            filtered = [r for r in filtered if r.is_csi300]
-        elif scope == "high_score":
-            filtered = [
-                r for r in filtered
-                if not r.hard_risk_triggered and (r.score or 0.0) >= 55.0 and r.rating in bullish_labels
-            ]
-        elif scope == "risk":
-            filtered = [r for r in filtered if r.hard_risk_triggered]
-        elif scope == "hot":
-            filtered = [r for r in filtered if r.hot_rank is not None]
-
-        needle = query.strip().lower()
-        if needle:
-            filtered = [
-                r for r in filtered
-                if needle in r.ts_code.lower()
-                or needle in r.name.lower()
-                or needle in (r.industry_name or "").lower()
-            ]
-        if industry:
-            ind_target = industry.strip()
-            filtered = [r for r in filtered if r.industry_name == ind_target]
-        if rating:
-            rat_target = rating.strip()
-            filtered = [r for r in filtered if r.rating == rat_target]
-        if min_score is not None:
-            min_val = float(min_score)
-            filtered = [r for r in filtered if r.score is not None and r.score >= min_val]
-        if exclude_hard_risk:
-            filtered = [r for r in filtered if not r.hard_risk_triggered]
-
-        if sort == "change_desc":
-            filtered.sort(key=lambda r: (0 if r.change_percent is not None else 1, -(r.change_percent or 0.0), r.ts_code))
-        elif sort == "amount_desc":
-            filtered.sort(key=lambda r: (0 if r.amount is not None else 1, -(r.amount or 0.0), r.ts_code))
-        elif sort == "hot_asc":
-            filtered.sort(key=lambda r: (0 if r.hot_rank is not None else 1, r.hot_rank or 10**9, -(r.amount or 0.0), r.ts_code))
-        elif sort == "coverage_desc":
-            filtered.sort(key=lambda r: (0 if r.coverage_rate is not None else 1, -(r.coverage_rate or 0.0), -(r.score if r.score is not None else -1.0), r.ts_code))
-        else:
-            filtered.sort(key=lambda r: (0 if r.score is not None else 1, -(r.score or 0.0), -(r.amount or 0.0), r.ts_code))
-
-        total = len(filtered)
-        offset = (page - 1) * page_size
-        page_items = tuple(filtered[offset : offset + page_size])
-        return ScreenerPage(page_items, total, page, page_size, tuple(sorted(industries_set)), summary)
 
     @classmethod
     def _screener_row_from_db(cls, row: sqlite3.Row) -> ScreenerSnapshotRow:
@@ -4216,6 +4216,17 @@ class SQLiteRepository:
             valuation_score=row["valuation_score"] if "valuation_score" in keys else None,
             event_delta=float(row["event_delta"] or 0.0) if "event_delta" in keys else 0.0,
             technical_rating=row["technical_rating"] if "technical_rating" in keys else None,
+            liquidity_position_score=row["liquidity_position_score"] if "liquidity_position_score" in keys else None,
+            risk_lowvol_score=row["risk_lowvol_score"] if "risk_lowvol_score" in keys else None,
+            momentum_score=row["momentum_score"] if "momentum_score" in keys else None,
+            momentum_rating=row["momentum_rating"] if "momentum_rating" in keys else None,
+            momentum_coverage=row["momentum_coverage"] if "momentum_coverage" in keys else None,
+            balanced_score=row["balanced_score"] if "balanced_score" in keys else None,
+            balanced_rating=row["balanced_rating"] if "balanced_rating" in keys else None,
+            balanced_coverage=row["balanced_coverage"] if "balanced_coverage" in keys else None,
+            value_score=row["value_score"] if "value_score" in keys else None,
+            value_rating=row["value_rating"] if "value_rating" in keys else None,
+            value_coverage=row["value_coverage"] if "value_coverage" in keys else None,
         )
 
     def replace_hot_stocks(self, category: str, items: Sequence[HotStockItem]) -> int:

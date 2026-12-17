@@ -1,4 +1,4 @@
-import type { ActionOutcome, AgentStrategies, ConnectionTestResult, Csi300RefreshRun, DailyBarRange, DailyBarSeries, Health, HotStockItem, HotStocksResult, IntradayBarSeries, IntradayPeriod, LLMProviderPreset, LatestCsi300RefreshResult, LatestScanResult, MarketRankingItem, MarketRankings, NotificationList, NotificationRead, Overview, ResearchJob, ResearchJobList, ResearchRunDeletion, ResearchRunDetail, ResearchRunListItem, RuntimeConfig, ScoringStrategies, ScreenerItem, ScreenerPage, ShadowDiffResult, Source, StockList, WarmupStatus, Workbench } from '../types/api'
+import type { ActionOutcome, AgentStrategies, ConnectionTestResult, Csi300RefreshRun, DailyBarRange, DailyBarSeries, Health, HotStockItem, HotStocksResult, IntradayBarSeries, IntradayPeriod, LLMProviderPreset, LatestCsi300RefreshResult, LatestScanResult, MarketRankingItem, MarketRankings, NotificationList, NotificationRead, Overview, ResearchJob, ResearchJobList, ResearchRunDeletion, ResearchRunDetail, ResearchRunListItem, RuntimeConfig, ScoringStrategies, ScreenerItem, ScreenerPage, Source, StockList, WarmupStatus, Workbench } from '../types/api'
 
 type JsonRecord = Record<string, unknown>
 
@@ -326,13 +326,4 @@ export function isScoringStrategies(value: unknown): value is ScoringStrategies 
     && Array.isArray(value.registered_calculators)
     && Array.isArray(value.strategies)
     && value.strategies.every((s) => isRecord(s) && has(s, 'strategy_id', isString) && has(s, 'display_name', isString))
-}
-
-export function isShadowDiffResult(value: unknown): value is ShadowDiffResult {
-  return isRecord(value)
-    && has(value, 'baseline_strategy_id', isString)
-    && has(value, 'candidate_strategy_id', isString)
-    && has(value, 'total_evaluated', isNumber)
-    && Array.isArray(value.rating_distribution)
-    && Array.isArray(value.biggest_movers)
 }

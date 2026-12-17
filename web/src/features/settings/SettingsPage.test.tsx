@@ -86,46 +86,33 @@ const initialAgentStrategies = {
 }
 
 const initialScoringStrategies = {
-  active_strategy_id: 'attention_v3_tv_balanced',
-  active_policy_version: 'attention-v3',
-  active_fingerprint: '1122334455667788',
-  registered_calculators: ['tv_26_v1', 'fundamental_nonfin_v1', 'valuation_exact_peer_v1', 'event_official_v1'],
+  active_strategy_id: 'attention_v4_a_share_balanced',
+  active_policy_version: 'attention-v4-balanced',
+  active_fingerprint: '4455667788990011',
+  registered_calculators: [
+    'tv_26_v1',
+    'fundamental_nonfin_v1',
+    'valuation_exact_peer_v1',
+    'event_official_v1',
+    'liquidity_position_v1',
+    'risk_lowvol_v1',
+  ],
   strategies: [
     {
-      strategy_id: 'attention_v3_tv_balanced',
-      version: '3.0.0',
-      policy_version: 'attention-v3',
-      display_name: '均衡综合 v3（默认）',
-      description: '技术 50% + 基本面 30% + 估值 20%。',
-      changelog: 'v3.0.0',
-      style: 'balanced',
+      strategy_id: 'attention_v4_short_momentum',
+      version: '4.0.0',
+      policy_version: 'attention-v4-short-momentum',
+      display_name: '短线动量防追高',
+      description: '技术 55% + 量位防线 25% + 基本面 10% + 估值 10%。',
+      changelog: 'v4.0.0',
+      style: 'momentum',
       builtin: true,
       fingerprint: '1122334455667788',
-      weights: { technical: 50, fundamental: 30, valuation: 20 },
+      weights: { technical: 55, liquidity_position: 25, fundamental: 10, valuation: 10 },
       factors: [],
       event_modifier: {},
       neutral_anchor: 50,
-      rating_thresholds: { strong_bull: 75, bull: 55, neutral: 45, bear: 25 },
-      coverage_caps: {},
-      deep_research_threshold: 55,
-      risk_penalty_max: 25,
-      hard_risk_policy_version: 'hard-risk-v1',
-    },
-    {
-      strategy_id: 'attention_v3_trend_enhanced',
-      version: '3.1.0',
-      policy_version: 'attention-v3.1-trend',
-      display_name: '趋势增强 v3.1（升级候选）',
-      description: '提高均线权重与技术占比至 60%。',
-      changelog: 'v3.1.0',
-      style: 'balanced',
-      builtin: true,
-      fingerprint: '8877665544332211',
-      weights: { technical: 60, fundamental: 25, valuation: 15 },
-      factors: [],
-      event_modifier: {},
-      neutral_anchor: 50,
-      rating_thresholds: { strong_bull: 78, bull: 56, neutral: 45, bear: 25 },
+      rating_thresholds: { strong_bull: 76, bull: 56, neutral: 45, bear: 25 },
       coverage_caps: {},
       deep_research_threshold: 56,
       risk_penalty_max: 25,
@@ -135,7 +122,7 @@ const initialScoringStrategies = {
       strategy_id: 'attention_v4_a_share_balanced',
       version: '4.0.0',
       policy_version: 'attention-v4-balanced',
-      display_name: 'A 股防追高均衡 v4',
+      display_name: '中线防追高均衡',
       description: '引入 15% 量位防线过滤低流动性陷阱与高位急涨。',
       changelog: 'v4.0.0',
       style: 'balanced',
@@ -146,6 +133,26 @@ const initialScoringStrategies = {
       event_modifier: {},
       neutral_anchor: 50,
       rating_thresholds: { strong_bull: 76, bull: 56, neutral: 45, bear: 25 },
+      coverage_caps: {},
+      deep_research_threshold: 56,
+      risk_penalty_max: 25,
+      hard_risk_policy_version: 'hard-risk-v1',
+    },
+    {
+      strategy_id: 'attention_v4_value_lowvol',
+      version: '4.0.0',
+      policy_version: 'attention-v4-value-lowvol',
+      display_name: '长线价值低波防守',
+      description: '基本面 35% + 估值 25% + 低波回撤 25% + 技术 15%。',
+      changelog: 'v4.0.0',
+      style: 'value',
+      builtin: true,
+      fingerprint: '8877665544332211',
+      weights: { fundamental: 35, valuation: 25, risk_lowvol: 25, technical: 15 },
+      factors: [],
+      event_modifier: {},
+      neutral_anchor: 50,
+      rating_thresholds: { strong_bull: 74, bull: 56, neutral: 45, bear: 25 },
       coverage_caps: {},
       deep_research_threshold: 56,
       risk_penalty_max: 25,
@@ -227,31 +234,16 @@ const server = setupServer(
     requests.push({ method: request.method, path: new URL(request.url).pathname })
     return HttpResponse.json({ data: initialScoringStrategies, error: null })
   }),
-  http.post(/\/api\/v1\/operations\/scoring-strategies\/preview-diff$/, async ({ request }) => {
-    const body = await request.json() as Record<string, unknown>
+  http.post(/\/api\/v1\/operations\/scoring-strategies\/activate$/, async ({ request }) => {
+    const body = await request.json() as { strategy_id: string }
     requests.push({ method: request.method, path: new URL(request.url).pathname, body })
+    const selected = initialScoringStrategies.strategies.find((s) => s.strategy_id === body.strategy_id)
     return HttpResponse.json({
       data: {
-        baseline_strategy_id: 'attention_v3_tv_balanced',
-        baseline_display_name: '均衡综合 v3（默认）',
-        candidate_strategy_id: 'attention_v3_trend_enhanced',
-        candidate_display_name: '趋势增强 v3.1（升级候选）',
-        total_evaluated: 5591,
-        rating_distribution: [
-          { rating: '强烈看多', baseline_count: 120, candidate_count: 98, delta: -22 },
-        ],
-        score_stats: { baseline_mean: 52.1, candidate_mean: 53.4, mean_delta: 1.3, max_up_delta: 8.5, max_down_delta: -6.2 },
-        top30_overlap_count: 24,
-        top30_entered: [],
-        top30_exited: [],
-        biggest_movers: [
-          {
-            ts_code: '000001.SZ', name: '示例科技', industry_name: '软件服务',
-            baseline_score: 65.0, candidate_score: 73.5, score_delta: 8.5,
-            baseline_rank: 42, candidate_rank: 12, rank_delta: 30,
-            baseline_rating: '看多', candidate_rating: '看多',
-          },
-        ],
+        ...initialScoringStrategies,
+        active_strategy_id: body.strategy_id,
+        active_policy_version: selected?.policy_version ?? initialScoringStrategies.active_policy_version,
+        active_fingerprint: selected?.fingerprint ?? initialScoringStrategies.active_fingerprint,
       },
       error: null,
     })
@@ -345,11 +337,12 @@ describe('SettingsPage', () => {
     })
   })
 
-  it('switches Agent preset strategies and runs read-only scoring shadow diff preview', async () => {
+  it('switches Agent preset strategies and switches server-cached scoring strategy without shadow diff', async () => {
     renderPage()
     expect(await screen.findByText('Agent 预设策略与角色配置')).toBeVisible()
-    expect(await screen.findByText('确定性评分策略引擎（可版本化升级）')).toBeVisible()
+    expect(await screen.findByText('确定性评分策略')).toBeVisible()
     expect(screen.getByText('量位防线 15%')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /影子对比预览/ })).not.toBeInTheDocument()
 
     // Switch Agent strategy pack to momentum_catalyst
     fireEvent.click(screen.getByRole('button', { name: /趋势动量催化派/ }))
@@ -362,10 +355,15 @@ describe('SettingsPage', () => {
       }))
     })
 
-    // Preview shadow diff for candidate scoring strategy
-    fireEvent.click(screen.getByRole('button', { name: /趋势增强 v3\.1/ }))
-    fireEvent.click(screen.getByRole('button', { name: '影子对比预览（不改线上）' }))
-    expect(await screen.findByText(/样本 5591 只/)).toBeVisible()
-    expect(screen.getByText(/示例科技 \(000001\.SZ\)/)).toBeVisible()
+    // Switch active scoring strategy directly to short-term cached strategy
+    fireEvent.click(screen.getByRole('button', { name: /短线动量防追高/ }))
+    fireEvent.click(screen.getByRole('button', { name: '切换为此策略' }))
+    await waitFor(() => {
+      expect(requests).toContainEqual(expect.objectContaining({
+        method: 'POST',
+        path: '/api/v1/operations/scoring-strategies/activate',
+        body: expect.objectContaining({ strategy_id: 'attention_v4_short_momentum' }),
+      }))
+    })
   })
 })

@@ -7,7 +7,6 @@ import {
   isLatestScan,
   isRuntimeConfig,
   isScoringStrategies,
-  isShadowDiffResult,
   isWarmupStatus,
 } from './parsers'
 import type {
@@ -23,7 +22,6 @@ import type {
   RuntimeConfig,
   RuntimeConfigUpdate,
   ScoringStrategies,
-  ShadowDiffResult,
   TushareConnectionTestPayload,
   WarmupStatus,
 } from '../types/api'
@@ -41,6 +39,5 @@ export function activateAgentStrategy(payload: AgentStrategyActivatePayload): Pr
 export function importAgentStrategy(payload: AgentStrategyImportPayload): Promise<AgentStrategies> { return postJson('/operations/agent-strategies/import', isAgentStrategies, payload) }
 export function resetAgentStrategy(): Promise<AgentStrategies> { return postJson('/operations/agent-strategies/reset', isAgentStrategies, {}) }
 export function getScoringStrategies(signal?: AbortSignal): Promise<ScoringStrategies> { return getJson('/operations/scoring-strategies', isScoringStrategies, signal) }
-export function previewScoringShadowDiff(payload: { candidate_strategy_id?: string; candidate_spec?: JsonRecord; baseline_strategy_id?: string }): Promise<ShadowDiffResult> { return postJson('/operations/scoring-strategies/preview-diff', isShadowDiffResult, payload) }
 export function activateScoringStrategy(strategy_id: string): Promise<ScoringStrategies> { return postJson('/operations/scoring-strategies/activate', isScoringStrategies, { strategy_id }) }
 export function importScoringStrategy(payload: { strategy: JsonRecord; activate?: boolean }): Promise<ScoringStrategies> { return postJson('/operations/scoring-strategies/import', isScoringStrategies, payload) }
