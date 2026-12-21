@@ -1,0 +1,16 @@
+{$FINSCOPE_DOMAIN:finscope.studio} {
+    @sse path_regexp ^/api/v1/research-runs/jobs/[^/]+/stream$
+    handle @sse {
+        reverse_proxy nginx:80 {
+            flush_interval -1
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    handle {
+        encode zstd gzip
+        reverse_proxy nginx:80 {
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+}
