@@ -96,6 +96,6 @@ export function downloadResearchPdf(
     }
   }
 
-  environment.appendIframe(iframe)
   iframe.srcdoc = html
+  environment.appendIframe(iframe)
 }

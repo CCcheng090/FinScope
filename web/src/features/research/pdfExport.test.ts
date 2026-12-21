@@ -31,7 +31,10 @@ describe('downloadResearchPdf', () => {
     const print = vi.fn()
     const remove = vi.fn()
     const setAttribute = vi.fn()
-    const appendIframe = vi.fn()
+    const appendIframe = vi.fn((frame: PrintableIframe) => {
+      // Edge may fire a synchronous about:blank load when an empty frame is attached.
+      expect(frame.srcdoc).toContain('中文研究结论')
+    })
     const scheduleCleanup = vi.fn()
     const afterPrintListeners: Array<() => void> = []
 
