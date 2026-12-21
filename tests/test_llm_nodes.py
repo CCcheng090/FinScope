@@ -248,3 +248,125 @@ def test_llm_assessment_hides_raw_request_failure() -> None:
             agent_name="llm_risk_challenge", stance="risk",
         )
     assert secret not in str(error.value)
+
+
+def test_synthesis_normalizes_harmless_model_shape_quirks_without_losing_conclusion() -> None:
+    from finscope.agents.llm_nodes import request_llm_synthesis_with_verdict
+    from finscope.models import AgentAssessment, ClaimEvidence
+
+    bull = AgentAssessment(
+        agent_name="bull_researcher", stance="support", summary="多头立论",
+        claims=["多头论点"],
+        claim_evidence=[ClaimEvidence(claim_id="bull-r1-1", claim="多头论点", evidence_ids=["source-1"], debate_round=1, relation="open")],
+        evidence_ids=["source-1"], confidence=0.7, debate_round=1, debate_stage="opening",
+    )
+    bear = AgentAssessment(
+        agent_name="bear_researcher", stance="risk", summary="空头立论",
+        claims=["空头论点"],
+        claim_evidence=[ClaimEvidence(claim_id="bear-r1-1", claim="空头论点", evidence_ids=["source-1"], debate_round=1, relation="open")],
+        evidence_ids=["source-1"], confidence=0.7, debate_round=1, debate_stage="opening",
+    )
+    state = {**_state(), "assessments": [bull, bear], "debate_round": 2, "debate_stopped_reason": "max_rounds"}
+
+    # Realistic deepseek-flash shape quirks: list disagreement, >5 key_facts, echoed debate_meta, Chinese verdict
+    quirky_payload = {
+        "final_summary": "关键事实与分歧均已基于已核验来源总结。",
+        "key_facts": [
+            {"claim": f"已核验关键事实 {i}", "evidence_ids": "S1", "upstream_claim_ids": "C1"}
+            for i in range(1, 7)
+        ],
+        "disagreement": ["多头看重公告催化", "空头强调现金流压力"],
+        "data_gaps": None,
+        "confidence": "0.72",
+        "debate_verdict": {
+            "rounds_completed": 2,
+            "stopped_reason": "max_rounds",
+            "consensus_points": [f"共识{i}" for i in range(1, 8)],
+            "issues": [
+                {
+                    "topic": "核心分歧",
+                    "bull_claim_ids": "C1",
+                    "bear_claim_ids": "C2",
+                    "evidence_assessment": ["多头有公告支撑", "空头指出现金流风险"],
+                    "verdict": "空头占优",
+                    "resolution_condition": "",
+                }
+            ],
+            "key_watch_triggers": [f"盯盘触发{i}" for i in range(1, 7)],
+        },
+    }
+    summary, assessment, verdict = request_llm_synthesis_with_verdict(
+        client=_Client(quirky_payload), model="deepseek-flash", max_tokens=4096, state=state,
+    )
+    assert summary == "关键事实与分歧均已基于已核验来源总结。"
+    assert assessment.agent_name == "llm_synthesizer"
+    assert len(assessment.claim_evidence) == 5
+    assert verdict is not None
+    assert len(verdict.consensus_points) == 6
+    assert len(verdict.key_watch_triggers) == 5
+    assert verdict.issues[0].verdict == "bear_stronger"
+    assert verdict.issues[0].bull_claim_ids == ["bull-r1-1"]
+    assert verdict.issues[0].bear_claim_ids == ["bear-r1-1"]
+
+
+def test_synthesis_isolates_bad_debate_verdict_on_final_retry_and_preserves_audited_summary() -> None:
+    from finscope.agents.llm_nodes import request_llm_synthesis_with_verdict
+    from finscope.models import AgentAssessment, ClaimEvidence
+
+    bull = AgentAssessment(
+        agent_name="bull_researcher", stance="support", summary="多头立论",
+        claims=["多头论点"],
+        claim_evidence=[ClaimEvidence(claim_id="bull-r1-1", claim="多头论点", evidence_ids=["source-1"], debate_round=1, relation="open")],
+        evidence_ids=["source-1"], confidence=0.7, debate_round=1, debate_stage="opening",
+    )
+    state = {**_state(), "assessments": [bull], "debate_round": 1, "debate_stopped_reason": "converged"}
+
+    # Always cites bull claim C1 inside bear_claim_ids; attempt 1 retries with hint, attempt 2 preserves summary
+    bad_verdict_payload = {
+        "final_summary": "多头结论已核验，空头未形成有效反证。",
+        "key_facts": [{"claim": "多头结论已核验。", "evidence_ids": ["S1"], "upstream_claim_ids": ["C1"]}],
+        "disagreement": "空头未形成可核验反证。",
+        "data_gaps": [],
+        "confidence": 0.68,
+        "debate_verdict": {
+            "consensus_points": ["公告事实已核验"],
+            "issues": [
+                {
+                    "topic": "角色误引",
+                    "bull_claim_ids": ["C1"],
+                    "bear_claim_ids": ["C1"],
+                    "evidence_assessment": "评估",
+                    "verdict": "balanced",
+                    "resolution_condition": "后续观察",
+                }
+            ],
+            "key_watch_triggers": ["后续公告"],
+        },
+    }
+    client = _Client(bad_verdict_payload)
+    summary, assessment, verdict = request_llm_synthesis_with_verdict(
+        client=client, model="deepseek-flash", max_tokens=4096, state=state,
+    )
+    assert len(client.calls) == 2
+    assert "bull_claim_ids只能填bull_researcher" in client.calls[1]["messages"][0]["content"]
+    assert summary == "多头结论已核验，空头未形成有效反证。"
+    assert assessment.agent_name == "llm_synthesizer"
+    assert len(assessment.claim_evidence) == 1
+    assert verdict is not None and verdict.issues == []
+    assert any("多空裁决引用未通过角色核验" in u for u in assessment.uncertainties)
+
+
+def test_synthesis_still_rejects_forbidden_deterministic_override_keys() -> None:
+    forbidden_payload = {
+        "final_summary": "试图篡改确定性评分。",
+        "key_facts": [],
+        "disagreement": "无",
+        "data_gaps": [],
+        "confidence": 0.7,
+        "score": 99.0,
+    }
+    summary, assessment = request_llm_synthesis(
+        client=_Client(forbidden_payload), model="fake-model", max_tokens=100, state=_state(),
+    )
+    assert summary.startswith("证据不足，建议人工复核")
+    assert "final_reason_code=schema_invalid" in assessment.uncertainties

@@ -491,3 +491,70 @@ def test_boundary_rejects_metric_assertion_and_positive_hard_risk_assertion() ->
     summary, _ = request_llm_synthesis(client=client, model="fake", max_tokens=100, state=state)
     assert summary.startswith("证据不足，建议人工复核")
     assert len(client.requests) == 2
+
+
+def test_boundary_risk_level_ignores_uncovered_keyword_disclosures_and_grades_deterministically() -> None:
+    from finscope.agents.nodes import _risk_level
+
+    uncovered_source = SourceReference(
+        source_id="derived-card-1",
+        source_type="financial",
+        title="确定性关注评分 600299.SH",
+        published_at=datetime(2026, 12, 21),
+        excerpt="硬风险状态：未触发已验证硬风险熔断。风险核查未覆盖：ST/退市风险未覆盖；立案调查未覆盖。",
+    )
+
+    # 1. Strong-bull stock with uncovered risk checks (mentions '退市'/'立案') must be MEDIUM, NOT CRITICAL
+    card_medium = _scorecard().model_copy(update={
+        "score": 81.35,
+        "rating": AttentionRating.STRONG_BULL,
+        "coverage_rate": 1.0,
+        "hard_risk_triggered": False,
+        "risk_penalty": 0.0,
+        "risk_not_covered": ("ST/退市风险未覆盖", "立案调查未覆盖"),
+    })
+    boundary_medium = ScorecardResearchBoundary.create(
+        scorecard=card_medium, scorecard_id="sc-medium",
+        resolved_source_ids=("src-tech",), unresolved_source_ids=(), data_gaps=(),
+    )
+    assert _risk_level({
+        "event": _event(), "sources": {uncovered_source.source_id: uncovered_source},
+        "assessments": [], "boundary": boundary_medium,
+    }) is RiskLevel.MEDIUM
+
+    # 2. Fully verified stock with zero uncovered risk checks, zero gaps, zero penalty -> LOW
+    card_low = card_medium.model_copy(update={"risk_not_covered": ()})
+    boundary_low = ScorecardResearchBoundary.create(
+        scorecard=card_low, scorecard_id="sc-low",
+        resolved_source_ids=("src-tech",), unresolved_source_ids=(), data_gaps=(),
+    )
+    assert _risk_level({
+        "event": _event(), "sources": {uncovered_source.source_id: uncovered_source},
+        "assessments": [], "boundary": boundary_low,
+    }) is RiskLevel.LOW
+
+    # 3. High soft-risk penalty or bear rating or low coverage -> HIGH
+    card_high = card_low.model_copy(update={"risk_penalty": 12.0})
+    boundary_high = ScorecardResearchBoundary.create(
+        scorecard=card_high, scorecard_id="sc-high",
+        resolved_source_ids=("src-tech",), unresolved_source_ids=(), data_gaps=(),
+    )
+    assert _risk_level({
+        "event": _event(), "sources": {uncovered_source.source_id: uncovered_source},
+        "assessments": [], "boundary": boundary_high,
+    }) is RiskLevel.HIGH
+
+    # 4. Verified hard risk triggered -> CRITICAL
+    card_critical = card_low.model_copy(update={
+        "hard_risk_triggered": True,
+        "rating": AttentionRating.STRONG_BEAR,
+        "deep_research_eligible": False,
+    })
+    boundary_critical = ScorecardResearchBoundary.create(
+        scorecard=card_critical, scorecard_id="sc-crit",
+        resolved_source_ids=("src-tech",), unresolved_source_ids=(), data_gaps=(),
+    )
+    assert _risk_level({
+        "event": _event(), "sources": {uncovered_source.source_id: uncovered_source},
+        "assessments": [], "boundary": boundary_critical,
+    }) is RiskLevel.CRITICAL

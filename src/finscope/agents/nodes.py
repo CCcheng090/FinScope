@@ -51,8 +51,25 @@ def _claim_evidence(claim: str, source_ids: list[str]) -> list[ClaimEvidence]:
 
 def _risk_level(state: WorkflowState) -> RiskLevel:
     boundary = state.get("boundary")
-    if boundary is not None and boundary.scorecard.hard_risk_triggered:
-        return RiskLevel.CRITICAL
+    if boundary is not None:
+        card = boundary.scorecard
+        if card.hard_risk_triggered:
+            return RiskLevel.CRITICAL
+        rating_val = getattr(card.rating, "value", str(card.rating))
+        if (
+            card.risk_penalty >= 10.0
+            or card.coverage_rate < 0.6
+            or rating_val in {"bear", "strong_bear", "cautious_avoid"}
+        ):
+            return RiskLevel.HIGH
+        if (
+            card.risk_penalty > 0
+            or bool(card.risk_not_covered)
+            or bool(boundary.data_gaps)
+            or bool(boundary.unresolved_source_ids)
+        ):
+            return RiskLevel.MEDIUM
+        return RiskLevel.LOW
     text = " ".join(
         [
             state["event"].trigger_reason,

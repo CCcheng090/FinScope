@@ -75,6 +75,311 @@ class _SynthesisPayload(BaseModel):
     debate_verdict: _DebateVerdictPayload | None = None
 
 
+_FORBIDDEN_DETERMINISTIC_KEYS = frozenset({
+    "score", "base_score", "rating", "coverage_rate", "coverage",
+    "hard_risk", "hard_risk_triggered", "risk_penalty", "risk_level",
+    "action", "deep_research_eligible", "policy_version", "weights", "factor_weights",
+})
+_HARMLESS_FINDING_META_KEYS = frozenset({
+    "claim_id", "agent_name", "debate_round", "debate_stage",
+    "stance", "reasoning", "confidence", "source_title", "title", "id", "round",
+})
+_HARMLESS_ASSESSMENT_META_KEYS = frozenset({
+    "role", "agent_name", "debate_round", "debate_stage", "stance",
+})
+_HARMLESS_SYNTHESIS_META_KEYS = frozenset({
+    "role", "agent_name", "debate_meta", "rounds_completed", "stopped_reason",
+})
+_HARMLESS_VERDICT_META_KEYS = frozenset({
+    "rounds_completed", "stopped_reason", "overall_verdict", "summary", "conclusion", "debate_meta",
+})
+_HARMLESS_ISSUE_META_KEYS = frozenset({
+    "issue_id", "id", "round", "winner", "notes", "summary",
+})
+_RELATION_ALIASES = {
+    "open": "open",
+    "opening": "open",
+    "thesis": "open",
+    "support": "open",
+    "risk": "open",
+    "rebut": "rebut",
+    "rebuttal": "rebut",
+    "refute": "rebut",
+    "challenge": "rebut",
+    "counter": "rebut",
+    "oppose": "rebut",
+    "attack": "rebut",
+    "defend": "defend",
+    "defense": "defend",
+    "reinforce": "defend",
+    "maintain": "defend",
+    "concede": "concede",
+    "concession": "concede",
+    "agree": "concede",
+    "acknowledge": "concede",
+    "synthesize": "synthesize",
+    "synthesis": "synthesize",
+    "adjudicate": "synthesize",
+}
+_VERDICT_ALIASES = {
+    "bull_stronger": "bull_stronger",
+    "bull": "bull_stronger",
+    "bull_wins": "bull_stronger",
+    "bullish": "bull_stronger",
+    "多头占优": "bull_stronger",
+    "多头较强": "bull_stronger",
+    "多头胜出": "bull_stronger",
+    "bear_stronger": "bear_stronger",
+    "bear": "bear_stronger",
+    "bear_wins": "bear_stronger",
+    "bearish": "bear_stronger",
+    "空头占优": "bear_stronger",
+    "空头较强": "bear_stronger",
+    "空头胜出": "bear_stronger",
+    "balanced": "balanced",
+    "neutral": "balanced",
+    "draw": "balanced",
+    "tie": "balanced",
+    "势均力敌": "balanced",
+    "均衡": "balanced",
+    "均势": "balanced",
+    "相持": "balanced",
+    "insufficient_evidence": "insufficient_evidence",
+    "insufficient": "insufficient_evidence",
+    "unclear": "insufficient_evidence",
+    "unknown": "insufficient_evidence",
+    "证据不足": "insufficient_evidence",
+}
+_KNOWN_ASSESSMENT_FIELDS = frozenset({
+    "summary", "claims", "claim_evidence", "findings", "data_gaps", "uncertainties", "confidence",
+})
+_KNOWN_SYNTHESIS_FIELDS = frozenset({
+    "final_summary", "key_facts", "disagreement", "data_gaps", "confidence", "debate_verdict",
+})
+
+
+def _coerce_str_list(value: object) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(value, list):
+        items: list[str] = []
+        for entry in value:
+            if isinstance(entry, str):
+                cleaned = entry.strip()
+                if cleaned:
+                    items.append(cleaned)
+            elif isinstance(entry, dict):
+                for key in ("text", "point", "trigger", "signal", "claim", "description", "reason", "condition", "content"):
+                    raw_val = entry.get(key)
+                    if isinstance(raw_val, str) and raw_val.strip():
+                        items.append(raw_val.strip())
+                        break
+        return items
+    return []
+
+
+def _coerce_joined_str(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    if isinstance(value, list):
+        parts = _coerce_str_list(value)
+        return "；".join(parts) if parts else None
+    if isinstance(value, dict):
+        parts = [
+            f"{k}：{v.strip() if isinstance(v, str) else v}"
+            for k, v in value.items()
+            if v not in (None, "", [], {})
+        ]
+        return "；".join(parts) if parts else None
+    return None
+
+
+def _normalize_finding_dict(raw: object, *, allow_fact_aliases: bool = False) -> object:
+    if not isinstance(raw, dict):
+        return raw
+    if _FORBIDDEN_DETERMINISTIC_KEYS.intersection(raw):
+        return raw
+    cleaned = {k: v for k, v in raw.items() if k not in _HARMLESS_FINDING_META_KEYS}
+    if allow_fact_aliases and "claim" not in cleaned:
+        for alias in ("fact", "point", "statement", "summary", "content"):
+            if alias in cleaned and cleaned[alias] is not None:
+                cleaned["claim"] = cleaned.pop(alias)
+                break
+    if "claim" in cleaned and isinstance(cleaned["claim"], (list, dict)):
+        joined = _coerce_joined_str(cleaned["claim"])
+        if joined is not None:
+            cleaned["claim"] = joined
+    if "evidence_ids" not in cleaned and "source_ids" in cleaned:
+        cleaned["evidence_ids"] = cleaned.pop("source_ids")
+    for list_key in ("evidence_ids", "upstream_claim_ids", "target_claim_ids"):
+        if list_key in cleaned:
+            cleaned[list_key] = _coerce_str_list(cleaned[list_key])
+    if "invalidation_condition" in cleaned:
+        cleaned["invalidation_condition"] = _coerce_joined_str(cleaned["invalidation_condition"])
+    if "relation" in cleaned:
+        raw_rel = cleaned["relation"]
+        if raw_rel is None or (isinstance(raw_rel, str) and not raw_rel.strip()):
+            cleaned["relation"] = None
+        elif isinstance(raw_rel, str):
+            mapped = _RELATION_ALIASES.get(raw_rel.strip().lower())
+            if mapped is not None:
+                cleaned["relation"] = mapped
+    return cleaned
+
+
+def _normalize_assessment_payload(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Normalize harmless model shape quirks without relaxing forbidden-field guards."""
+
+    if _FORBIDDEN_DETERMINISTIC_KEYS.intersection(parsed):
+        return parsed
+    cleaned = {k: v for k, v in parsed.items() if k not in _HARMLESS_ASSESSMENT_META_KEYS}
+    if "summary" in cleaned and isinstance(cleaned["summary"], (list, dict)):
+        joined = _coerce_joined_str(cleaned["summary"])
+        if joined is not None:
+            cleaned["summary"] = joined
+    if "findings" in cleaned and isinstance(cleaned["findings"], list):
+        cleaned["findings"] = [
+            _normalize_finding_dict(item) for item in cleaned["findings"]
+        ]
+    if "claims" in cleaned and isinstance(cleaned["claims"], list):
+        cleaned["claims"] = [
+            _normalize_finding_dict(item) if isinstance(item, dict) else item
+            for item in cleaned["claims"]
+        ]
+    if "claim_evidence" in cleaned and isinstance(cleaned["claim_evidence"], list):
+        cleaned["claim_evidence"] = [
+            _normalize_finding_dict(item) if isinstance(item, dict) else item
+            for item in cleaned["claim_evidence"]
+        ]
+    for list_field in ("data_gaps", "uncertainties"):
+        if list_field in cleaned:
+            if cleaned[list_field] is None:
+                cleaned[list_field] = []
+            elif isinstance(cleaned[list_field], list):
+                cleaned[list_field] = _coerce_str_list(cleaned[list_field])
+    if "confidence" in cleaned and cleaned["confidence"] is None:
+        has_items = bool(cleaned.get("findings") or cleaned.get("claims"))
+        cleaned["confidence"] = 0.5 if has_items else 0.0
+    return cleaned
+
+
+def _normalize_debate_verdict_dict(raw: object) -> object:
+    if not isinstance(raw, dict):
+        return raw
+    if _FORBIDDEN_DETERMINISTIC_KEYS.intersection(raw):
+        return raw
+    cleaned = {k: v for k, v in raw.items() if k not in _HARMLESS_VERDICT_META_KEYS}
+    if "consensus_points" in cleaned:
+        cleaned["consensus_points"] = _coerce_str_list(cleaned["consensus_points"])[:6]
+    if "key_watch_triggers" in cleaned:
+        cleaned["key_watch_triggers"] = _coerce_str_list(cleaned["key_watch_triggers"])[:5]
+    if "issues" in cleaned:
+        raw_issues = cleaned["issues"]
+        if raw_issues is None:
+            cleaned["issues"] = []
+        elif isinstance(raw_issues, list):
+            normalized_issues: list[object] = []
+            for entry in raw_issues[:5]:
+                if not isinstance(entry, dict) or _FORBIDDEN_DETERMINISTIC_KEYS.intersection(entry):
+                    normalized_issues.append(entry)
+                    continue
+                issue = {k: v for k, v in entry.items() if k not in _HARMLESS_ISSUE_META_KEYS}
+                for text_key in ("topic", "evidence_assessment", "resolution_condition"):
+                    if text_key in issue and not isinstance(issue[text_key], str):
+                        joined = _coerce_joined_str(issue[text_key])
+                        if joined is not None:
+                            issue[text_key] = joined
+                if (
+                    not issue.get("resolution_condition")
+                    and isinstance(issue.get("topic"), str)
+                    and issue["topic"].strip()
+                    and isinstance(issue.get("evidence_assessment"), str)
+                    and issue["evidence_assessment"].strip()
+                ):
+                    issue["resolution_condition"] = "需结合后续官方披露与量价变化继续核验。"
+                for id_key in ("bull_claim_ids", "bear_claim_ids"):
+                    if id_key in issue:
+                        issue[id_key] = _coerce_str_list(issue[id_key])
+                if "verdict" in issue and isinstance(issue["verdict"], str):
+                    raw_verdict = issue["verdict"].strip()
+                    mapped = _VERDICT_ALIASES.get(raw_verdict.lower()) or _VERDICT_ALIASES.get(raw_verdict)
+                    if mapped is not None:
+                        issue["verdict"] = mapped
+                normalized_issues.append(issue)
+            cleaned["issues"] = normalized_issues
+    return cleaned
+
+
+def _normalize_synthesis_payload(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Normalize harmless Manager shape quirks while preserving strict safety boundaries."""
+
+    if _FORBIDDEN_DETERMINISTIC_KEYS.intersection(parsed):
+        return parsed
+    cleaned = {k: v for k, v in parsed.items() if k not in _HARMLESS_SYNTHESIS_META_KEYS}
+    if "final_summary" in cleaned:
+        joined = _coerce_joined_str(cleaned["final_summary"])
+        if joined is not None:
+            cleaned["final_summary"] = joined[:3490] + "…" if len(joined) > 3500 else joined
+    if "disagreement" in cleaned:
+        joined = _coerce_joined_str(cleaned["disagreement"])
+        if joined is not None:
+            cleaned["disagreement"] = joined
+    if (
+        not cleaned.get("disagreement")
+        and isinstance(cleaned.get("final_summary"), str)
+        and cleaned["final_summary"].strip()
+        and set(cleaned).issubset(_KNOWN_SYNTHESIS_FIELDS)
+    ):
+        cleaned["disagreement"] = "各方分歧与待验证边界已汇总于综合摘要中。"
+    if "key_facts" in cleaned:
+        if cleaned["key_facts"] is None:
+            cleaned["key_facts"] = []
+        elif isinstance(cleaned["key_facts"], list):
+            cleaned["key_facts"] = [
+                _normalize_finding_dict(item, allow_fact_aliases=True)
+                for item in cleaned["key_facts"][:5]
+            ]
+    if "data_gaps" in cleaned:
+        if cleaned["data_gaps"] is None:
+            cleaned["data_gaps"] = []
+        elif isinstance(cleaned["data_gaps"], list):
+            cleaned["data_gaps"] = _coerce_str_list(cleaned["data_gaps"])
+    if "confidence" in cleaned and cleaned["confidence"] is None:
+        cleaned["confidence"] = 0.5
+    if "debate_verdict" in cleaned and cleaned["debate_verdict"] is not None:
+        cleaned["debate_verdict"] = _normalize_debate_verdict_dict(cleaned["debate_verdict"])
+    return cleaned
+
+
+def _safe_validation_repair_hint(exc: ValidationError, *, known_roots: frozenset[str]) -> str:
+    """Summarize Pydantic validation errors safely without echoing arbitrary unknown keys."""
+
+    hints: list[str] = []
+    saw_extra = False
+    for err in exc.errors(include_input=False):
+        err_type = str(err.get("type") or "invalid")
+        loc = tuple(str(part) for part in err.get("loc", ()))
+        if err_type == "extra_forbidden":
+            saw_extra = True
+            continue
+        if loc and loc[0] in known_roots:
+            path = ".".join(loc[:4])
+            hints.append(f"{path}({err_type})")
+    deduped = list(dict.fromkeys(hints))[:4]
+    parts: list[str] = []
+    if saw_extra:
+        parts.append("存在未允许的额外字段，请严格仅输出规定字段")
+    if deduped:
+        parts.append(f"请修正字段格式：{'、'.join(deduped)}")
+    return "；".join(parts)
+
+
 ROLE_INSTRUCTIONS = {
     "technical_analyst": (
         "先列出来源中可验证的指标数值（MA5、MA20、MA60、MACD DIF/DEA/柱值、成交量、量比及资金流），"
@@ -944,6 +1249,8 @@ def request_llm_assessment(
                 )
             elif was_truncated:
                 repair_hint = "上次输出因超过最大长度被截断，请大幅精简文字表述并确保返回完整闭合的合法 JSON 对象。"
+            elif "schema_hint=" in msg:
+                repair_hint = msg.split("schema_hint=", 1)[1].strip() or "只修正JSON结构、字段和来源/结论ID，不增加新事实。"
             else:
                 repair_hint = "只修正JSON结构、字段和来源/结论ID，不增加新事实。"
     return AgentAssessment(
@@ -1172,15 +1479,18 @@ def _request_llm_assessment_once(
         parsed = _load_json_object(content, stage="assessment", finish_reason=finish_reason)
     except LLMOutputError:
         raise
+    normalized = _normalize_assessment_payload(parsed)
     try:
-        payload = _AssessmentPayload.model_validate(parsed)
+        payload = _AssessmentPayload.model_validate(normalized)
     except ValidationError as exc:
         issues = ", ".join(
             f"{'.'.join(str(part) for part in item['loc'])}:{item['type']}"
             for item in exc.errors(include_input=False)
         )
+        hint = _safe_validation_repair_hint(exc, known_roots=_KNOWN_ASSESSMENT_FIELDS)
+        hint_suffix = f" | schema_hint={hint}" if hint else ""
         raise LLMOutputError(
-            f"LLM assessment JSON violates the output schema ({issues})"
+            f"LLM assessment JSON violates the output schema ({issues}){hint_suffix}"
         ) from exc
     _validate_output_narrative(
         texts=_assessment_narrative_texts(payload), boundary=state.get("boundary"),
@@ -1367,6 +1677,7 @@ def request_llm_synthesis_with_verdict(
 ) -> tuple[str, AgentAssessment, DebateVerdict | None]:
     last_error: LLMOutputError | None = None
     repair_reason_code: str | None = None
+    repair_hint: str = ""
     for repair_attempt in range(2):
         attempt_tokens, attempt_extra = (
             _truncation_repair_request(
@@ -1379,6 +1690,7 @@ def request_llm_synthesis_with_verdict(
             return _request_llm_synthesis_once(
                 client=client, model=model, max_tokens=attempt_tokens, state=state,
                 repair_attempt=repair_attempt, repair_reason_code=repair_reason_code,
+                repair_hint=repair_hint,
                 request_extra_body=attempt_extra,
                 role_instruction_override=role_instruction_override,
                 strategy_version=strategy_version,
@@ -1386,6 +1698,18 @@ def request_llm_synthesis_with_verdict(
         except LLMOutputError as exc:
             last_error = exc
             repair_reason_code = _safe_synthesis_repair_reason(exc)
+            msg = str(exc)
+            if "schema_hint=" in msg:
+                repair_hint = msg.split("schema_hint=", 1)[1].strip()
+            elif "debate_verdict" in msg:
+                repair_hint = (
+                    "上次debate_verdict中引用了不匹配角色的C别名或格式错误；"
+                    "bull_claim_ids只能填bull_researcher的C别名，bear_claim_ids只能填bear_researcher的C别名。"
+                )
+            elif "upstream claim alias" in msg:
+                repair_hint = "每条key_facts必须在upstream_claim_ids中引用至少一条allowed_claim_ids里的C别名。"
+            else:
+                repair_hint = ""
     summary = "证据不足，建议人工复核。综合模型两次未能产生可核验的结构化结论；本次未生成模型结论。"
     return summary, AgentAssessment(
         agent_name="research_manager",
@@ -1405,6 +1729,7 @@ def request_llm_synthesis_with_verdict(
 def _request_llm_synthesis_once(
     *, client: Any, model: str, max_tokens: int, state: WorkflowState, repair_attempt: int,
     repair_reason_code: str | None,
+    repair_hint: str = "",
     request_extra_body: dict[str, Any] | None,
     role_instruction_override: str | None = None,
     strategy_version: str | None = None,
@@ -1480,7 +1805,11 @@ def _request_llm_synthesis_once(
                 "（final_summary控制在350字以内、debate_verdict.issues控制在3项以内且每项精炼），"
                 "确保输出完整闭合的合法JSON。"
                 if repair_reason_code == "token_truncated"
-                else "这是受限修订：上次输出未通过结构化校验。"
+                else (
+                    f"这是受限修订：上次输出未通过结构化校验（{repair_hint}）。"
+                    if repair_hint
+                    else "这是受限修订：上次输出未通过结构化校验。"
+                )
             )
             + '严格JSON示例：{"final_summary":"仅总结已给事实","key_facts":[{"claim":"结论","evidence_ids":["S1"],"upstream_claim_ids":["C1"]}],'
             + '"disagreement":"分歧","data_gaps":[],"confidence":0.6}。'
@@ -1507,10 +1836,30 @@ def _request_llm_synthesis_once(
         parsed = _load_json_object(raw, stage="synthesis", finish_reason=finish_reason)
     except LLMOutputError:
         raise
+    normalized = _normalize_synthesis_payload(parsed)
+    verdict_degraded_note: str | None = None
     try:
-        result = _SynthesisPayload.model_validate(parsed)
+        result = _SynthesisPayload.model_validate(normalized)
     except ValidationError as exc:
-        raise LLMOutputError("LLM synthesis JSON violates the output schema") from exc
+        verdict_only_error = (
+            repair_attempt > 0
+            and "debate_verdict" in normalized
+            and normalized.get("debate_verdict") is not None
+            and all(
+                bool(err.get("loc")) and str(err["loc"][0]) == "debate_verdict"
+                for err in exc.errors(include_input=False)
+            )
+        )
+        if verdict_only_error:
+            fallback_payload = {**normalized, "debate_verdict": None}
+            result = _SynthesisPayload.model_validate(fallback_payload)
+            verdict_degraded_note = "多空裁决明细未通过结构化校验，已保留经审计的综合摘要与关键事实。"
+        else:
+            hint = _safe_validation_repair_hint(exc, known_roots=_KNOWN_SYNTHESIS_FIELDS)
+            hint_suffix = f" | schema_hint={hint}" if hint else ""
+            raise LLMOutputError(
+                f"LLM synthesis JSON violates the output schema{hint_suffix}"
+            ) from exc
 
     verdict_texts: list[str] = []
     if result.debate_verdict is not None:
@@ -1546,41 +1895,53 @@ def _request_llm_synthesis_once(
             else "max_rounds"
         )
         if result.debate_verdict is not None:
-            remapped_issues: list[DebateIssueVerdict] = []
-            for issue in result.debate_verdict.issues:
-                mapped_bull: list[str] = []
-                for alias in issue.bull_claim_ids:
-                    if alias not in claim_alias_to_id:
-                        raise LLMOutputError("Manager debate_verdict referenced an unknown claim alias")
-                    real_id = claim_alias_to_id[alias]
-                    if claim_agent_by_id.get(real_id) != "bull_researcher":
-                        raise LLMOutputError("Manager debate_verdict bull_claim_id must reference bull_researcher")
-                    mapped_bull.append(real_id)
-                mapped_bear: list[str] = []
-                for alias in issue.bear_claim_ids:
-                    if alias not in claim_alias_to_id:
-                        raise LLMOutputError("Manager debate_verdict referenced an unknown claim alias")
-                    real_id = claim_alias_to_id[alias]
-                    if claim_agent_by_id.get(real_id) != "bear_researcher":
-                        raise LLMOutputError("Manager debate_verdict bear_claim_id must reference bear_researcher")
-                    mapped_bear.append(real_id)
-                remapped_issues.append(
-                    DebateIssueVerdict(
-                        topic=issue.topic,
-                        bull_claim_ids=list(dict.fromkeys(mapped_bull)),
-                        bear_claim_ids=list(dict.fromkeys(mapped_bear)),
-                        evidence_assessment=issue.evidence_assessment,
-                        verdict=issue.verdict,
-                        resolution_condition=issue.resolution_condition,
+            try:
+                remapped_issues: list[DebateIssueVerdict] = []
+                for issue in result.debate_verdict.issues:
+                    mapped_bull: list[str] = []
+                    for alias in issue.bull_claim_ids:
+                        if alias not in claim_alias_to_id:
+                            raise LLMOutputError("Manager debate_verdict referenced an unknown claim alias")
+                        real_id = claim_alias_to_id[alias]
+                        if claim_agent_by_id.get(real_id) != "bull_researcher":
+                            raise LLMOutputError("Manager debate_verdict bull_claim_id must reference bull_researcher")
+                        mapped_bull.append(real_id)
+                    mapped_bear: list[str] = []
+                    for alias in issue.bear_claim_ids:
+                        if alias not in claim_alias_to_id:
+                            raise LLMOutputError("Manager debate_verdict referenced an unknown claim alias")
+                        real_id = claim_alias_to_id[alias]
+                        if claim_agent_by_id.get(real_id) != "bear_researcher":
+                            raise LLMOutputError("Manager debate_verdict bear_claim_id must reference bear_researcher")
+                        mapped_bear.append(real_id)
+                    remapped_issues.append(
+                        DebateIssueVerdict(
+                            topic=issue.topic,
+                            bull_claim_ids=list(dict.fromkeys(mapped_bull)),
+                            bear_claim_ids=list(dict.fromkeys(mapped_bear)),
+                            evidence_assessment=issue.evidence_assessment,
+                            verdict=issue.verdict,
+                            resolution_condition=issue.resolution_condition,
+                        )
                     )
+                debate_verdict = DebateVerdict(
+                    rounds_completed=rounds_completed,
+                    stopped_reason=stopped_reason,
+                    consensus_points=list(result.debate_verdict.consensus_points),
+                    issues=remapped_issues,
+                    key_watch_triggers=list(result.debate_verdict.key_watch_triggers),
                 )
-            debate_verdict = DebateVerdict(
-                rounds_completed=rounds_completed,
-                stopped_reason=stopped_reason,
-                consensus_points=list(result.debate_verdict.consensus_points),
-                issues=remapped_issues,
-                key_watch_triggers=list(result.debate_verdict.key_watch_triggers),
-            )
+            except LLMOutputError:
+                if repair_attempt == 0:
+                    raise
+                verdict_degraded_note = "多空裁决引用未通过角色核验，已保留经审计的综合摘要与关键事实。"
+                debate_verdict = DebateVerdict(
+                    rounds_completed=rounds_completed,
+                    stopped_reason=stopped_reason,
+                    consensus_points=list(result.debate_verdict.consensus_points),
+                    issues=[],
+                    key_watch_triggers=list(result.debate_verdict.key_watch_triggers),
+                )
         else:
             debate_verdict = DebateVerdict(
                 rounds_completed=rounds_completed,
@@ -1591,6 +1952,9 @@ def _request_llm_synthesis_once(
             )
 
     gaps = result.data_gaps if isinstance(result.data_gaps, list) else [result.data_gaps]
+    uncertainties = [f"核心分歧：{result.disagreement}", *gaps]
+    if verdict_degraded_note:
+        uncertainties.append(verdict_degraded_note)
     assessment = AgentAssessment(
         agent_name="llm_synthesizer",
         stance="neutral",
@@ -1598,7 +1962,7 @@ def _request_llm_synthesis_once(
         claims=[item.claim for item in remapped_facts],
         claim_evidence=remapped_facts,
         evidence_ids=sorted({source_id for item in remapped_facts for source_id in item.evidence_ids}),
-        uncertainties=[f"核心分歧：{result.disagreement}", *gaps],
+        uncertainties=uncertainties,
         confidence=_normalize_confidence(result.confidence),
         debate_stage="adjudication" if is_adversarial_debate else None,
         strategy_version=strategy_version,
