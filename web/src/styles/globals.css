@@ -1982,6 +1982,27 @@ small,
   margin-bottom: 16px;
 }
 
+.brief-preview-modal .ant-modal-body {
+  padding-top: 12px;
+}
+
+.brief-preview-modal__viewport {
+  height: min(76vh, 780px);
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #eef2f6;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.brief-preview-modal__frame {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #eef2f6;
+}
+
 .research-brief__hero {
   border: 1px solid rgba(140, 248, 176, 0.22) !important;
   background: linear-gradient(150deg, rgba(24, 34, 34, 0.78) 0%, rgba(14, 18, 26, 0.86) 100%) !important;

@@ -1,4 +1,4 @@
-import { ArrowLeftOutlined, DeleteOutlined, DownloadOutlined, FileSearchOutlined } from '@ant-design/icons'
+import { ArrowLeftOutlined, DeleteOutlined, DownloadOutlined, EyeOutlined, FileSearchOutlined, PrinterOutlined } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card, Descriptions, Empty, message, Popconfirm, Space, Table, Tag, Timeline, Typography } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
@@ -12,7 +12,9 @@ import { AppShell } from '../../components/layout/AppShell'
 import { DataState } from '../../components/ui/DataState'
 import type { Assessment, FrozenSnapshot, JsonRecord, ResearchRunDetail, ResearchRunListItem, Source } from '../../types/api'
 import { formatDate } from './format'
-import { frozenRunMarkdown, safeFrozenFilename } from './frozenMarkdown'
+import { BriefReportPreviewModal } from './BriefReportPreviewModal'
+import { presentBriefText } from './briefReportModel'
+import { downloadResearchHtml } from './htmlReport'
 import { downloadResearchPdf } from './pdfExport'
 import { briefStatusPresentation } from './briefStatusPresentation'
 import { normalizeRatingLabel } from './attentionRatingPresentation'
@@ -37,34 +39,8 @@ const agentMeta: Record<AgentName, { title: string; color: string; empty: string
   news: { title: '新闻 Agent · 可验证结论', color: 'gold', empty: '新闻事件结论未覆盖。' },
 }
 
-function downloadFrozenMarkdown(run: ResearchRunDetail) {
-  const blob = new Blob([frozenRunMarkdown(run)], { type: 'text/markdown;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = safeFrozenFilename(run)
-  anchor.click()
-  URL.revokeObjectURL(url)
-}
-
 function asText(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null
-}
-
-function presentBriefText(value: string): string {
-  return value
-    .replace(
-      /评级为\s*(strong_bull|bull|neutral|bear|strong_bear|strong_attention|moderate_attention|cautious_avoid|watch|avoid|moderate|strong)/gi,
-      (_all, rating: string) => `评级为${normalizeRatingLabel(rating)}`,
-    )
-    .replace(/stage=research_manager; reason_code=structured_output_invalid; attempts=2/g, '综合 Agent 连续两次未通过结构化校验。')
-    .replace(/final_reason_code=schema_invalid/g, '最终失败原因：返回字段不符合格式。')
-    .replace(/final_reason_code=token_truncated/g, '最终失败原因：模型输出超出单次长度上限被截断（系统已按推理模式与辩论轮次自动匹配上限，请重新生成）。')
-    .replace(/final_reason_code=json_invalid/g, '最终失败原因：返回内容不是有效 JSON。')
-    .replace(/final_reason_code=source_reference_invalid/g, '最终失败原因：来源引用不符合要求。')
-    .replace(/final_reason_code=claim_reference_invalid/g, '最终失败原因：前序结论引用不符合要求。')
-    .replace(/final_reason_code=narrative_invalid/g, '最终失败原因：结论内容触发安全限制。')
-    .replace(/final_reason_code=structured_contract_invalid/g, '最终失败原因：返回内容未满足结构化契约。')
 }
 
 function frozenScoreItems(snapshot: FrozenSnapshot) {
@@ -347,6 +323,7 @@ function ArchiveIndex({ onOpen }: { onOpen: (id: string) => void }) {
 
 function DirectBrief({ runId, onBack }: { runId: string; onBack: () => void }) {
   const queryClient = useQueryClient()
+  const [previewOpen, setPreviewOpen] = useState(false)
   const detailQuery = useQuery({ queryKey: ['research-run', runId], queryFn: ({ signal }) => dataAdapter.getResearchRun(runId, signal), staleTime: Infinity })
   useEffect(() => {
     if (!detailQuery.data) return
@@ -357,22 +334,41 @@ function DirectBrief({ runId, onBack }: { runId: string; onBack: () => void }) {
   }, [detailQuery.data, queryClient, runId])
   if (detailQuery.isLoading) return <DataState title="正在读取研究简报" detail="加载中…" />
   if (detailQuery.isError || !detailQuery.data) return <DataState title="研究简报暂时无法打开" detail="请稍后重试。" tone="error" />
+  const run = detailQuery.data
+  const handleHtmlDownload = () => {
+    try {
+      downloadResearchHtml(run)
+      void message.success('HTML 研报已开始下载，双击即可离线阅读')
+    } catch (error) {
+      void message.error(error instanceof Error ? error.message : 'HTML 研报导出失败，请稍后重试')
+    }
+  }
   const handlePdfDownload = () => {
     try {
-      downloadResearchPdf(detailQuery.data)
-      void message.success('PDF 已开始下载')
+      downloadResearchPdf(run, undefined, (error) => {
+        void message.error(error.message)
+      })
+      void message.info('已准备矢量打印视图，请在打印窗口中选择「另存为 PDF」')
     } catch (error) {
       void message.error(error instanceof Error ? error.message : 'PDF 导出失败，请稍后重试')
     }
   }
   return (
     <>
-      <Space className="research-brief__toolbar">
+      <Space wrap className="research-brief__toolbar">
         <Button icon={<ArrowLeftOutlined />} onClick={onBack}>返回历史简报</Button>
-        <Button icon={<DownloadOutlined />} onClick={handlePdfDownload}>导出 PDF</Button>
-        <Button type="primary" icon={<DownloadOutlined />} onClick={() => downloadFrozenMarkdown(detailQuery.data)}>导出 Markdown</Button>
+        <Button icon={<EyeOutlined />} onClick={() => setPreviewOpen(true)}>研报预览</Button>
+        <Button icon={<PrinterOutlined />} onClick={handlePdfDownload}>打印 / 导出 PDF</Button>
+        <Button type="primary" icon={<DownloadOutlined />} onClick={handleHtmlDownload}>导出 HTML 研报</Button>
       </Space>
-      <ResearchBrief run={detailQuery.data} />
+      <ResearchBrief run={run} />
+      <BriefReportPreviewModal
+        open={previewOpen}
+        run={run}
+        onClose={() => setPreviewOpen(false)}
+        onDownloadHtml={handleHtmlDownload}
+        onPrintPdf={handlePdfDownload}
+      />
     </>
   )
 }

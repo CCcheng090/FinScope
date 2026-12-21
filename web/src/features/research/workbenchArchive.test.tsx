@@ -6,8 +6,8 @@ import { setupServer } from 'msw/node'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
 import { ArchivePage } from './ArchivePage'
-import { frozenRunMarkdown } from './frozenMarkdown'
-import { safeFrozenFilename } from './frozenMarkdown'
+import { safeReportFilename } from './briefReportModel'
+import { renderResearchHtmlDocument } from './htmlReport'
 import { WorkbenchPage } from './WorkbenchPage'
 
 const requests: Array<{ method: string; path: string }> = []
@@ -380,24 +380,26 @@ describe('ArchivePage', () => {
     ])
   })
 
-  it('exports frozen facts without prompt or thought-chain fields', () => {
-    const markdown = frozenRunMarkdown(runDetailPayload.data)
-    expect(markdown).toContain('冻结的研究结论')
-    expect(markdown).toContain('冻结行情')
-    expect(markdown).not.toContain('research-v3')
-    expect(markdown).not.toContain('prompt')
-    expect(markdown).not.toContain('thought')
-    expect(markdown).not.toContain('chain')
+  it('exports frozen HTML report facts without prompt or thought-chain fields', () => {
+    const html = renderResearchHtmlDocument(runDetailPayload.data)
+    expect(html).toContain('冻结的研究结论')
+    expect(html).toContain('冻结行情')
+    expect(html).not.toContain('research-v3')
+    expect(html).not.toContain('prompt')
+    expect(html).not.toContain('thought')
+    expect(html).not.toContain('chain')
+    expect(html).not.toContain('[object Object]')
   })
 
-  it('escapes hostile frozen fields and creates a path-safe Markdown filename', () => {
-    const hostile = { ...runDetailPayload.data, ts_code: '../../[x](https://bad)', run_id: '..\\evil', model_name: '![image](https://bad)', brief: { ...runDetailPayload.data.brief, final_summary: 'safe\n# injected heading', assessments: [{ ...runDetailPayload.data.brief.assessments[0], claims: ['[click](https://bad)'] }] } }
-    const markdown = frozenRunMarkdown(hostile)
-    expect(markdown).not.toContain('\n# injected heading')
-    expect(markdown).not.toContain('[click](https://bad)')
-    expect(markdown).not.toContain('![image](https://bad)')
-    expect(safeFrozenFilename(hostile)).toMatch(/^finscope-[A-Za-z0-9._-]+\.md$/)
-    expect(safeFrozenFilename(hostile)).not.toContain('..')
+  it('escapes hostile frozen fields and creates a path-safe HTML report filename', () => {
+    const hostile = { ...runDetailPayload.data, ts_code: '../../<script>alert(1)</script>', run_id: '..\\evil', model_name: '<img src=x onerror=alert(1)>', brief: { ...runDetailPayload.data.brief, final_summary: 'safe\n<script>injected</script>', assessments: [{ ...runDetailPayload.data.brief.assessments[0], claims: ['<a href="javascript:alert(1)">click</a>'] }] } }
+    const html = renderResearchHtmlDocument(hostile)
+    expect(html).not.toContain('<script>alert(1)</script>')
+    expect(html).not.toContain('<script>injected</script>')
+    expect(html).not.toContain('<img src=x onerror=alert(1)>')
+    expect(html).not.toContain('<a href="javascript:alert(1)">click</a>')
+    expect(safeReportFilename(hostile, 'html')).toMatch(/^finscope-[A-Za-z0-9._-]+\.html$/)
+    expect(safeReportFilename(hostile, 'html')).not.toContain('..')
   })
 
   it('rejects malformed frozen detail DTO instead of rendering an archive', async () => {

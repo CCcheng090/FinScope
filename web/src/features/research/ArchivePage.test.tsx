@@ -36,7 +36,27 @@ describe('ArchivePage', () => {
 
     expect(await screen.findByText('冻结研究结论')).toBeVisible()
     expect(screen.getByText('该历史简报未保存领域结论引用链')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /导出 Markdown/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /导出 HTML 研报/ })).toBeVisible()
+    expect(screen.getByRole('button', { name: /打印 \/ 导出 PDF/ })).toBeVisible()
+    expect(screen.getByRole('button', { name: /研报预览/ })).toBeVisible()
     await waitFor(() => expect(calls).toEqual(['/api/v1/research-runs/run-brief-1/notification/read']))
+  })
+
+  it('opens an isolated light-paper report preview modal from the brief toolbar', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(<MemoryRouter initialEntries={['/briefs/run-brief-1']}><QueryClientProvider client={client}><Routes><Route path="/briefs/:briefId" element={<ArchivePage />} /></Routes></QueryClientProvider></MemoryRouter>)
+
+    expect(await screen.findByText('冻结研究结论')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /研报预览/ }))
+
+    const iframe = await screen.findByTitle('贵州茅台 研究简报预览')
+    expect(iframe).toBeInTheDocument()
+    expect(screen.getByText('浅色纸感 · 同步导出样式')).toBeInTheDocument()
+    expect(iframe.getAttribute('sandbox')).toContain('allow-same-origin')
+    expect(iframe.getAttribute('sandbox')).not.toContain('allow-scripts')
+    expect(iframe.getAttribute('srcdoc')).toContain('冻结研究结论')
+    expect(iframe.getAttribute('srcdoc')).toContain('贵州茅台')
   })
 
   it('uses Chinese archive labels, shows name with code, and deletes only after confirmation', async () => {
