@@ -23,6 +23,15 @@ def compose() -> dict:
     return yaml.safe_load(_read("docker-compose.prod.yml"))
 
 
+def test_app_package_includes_builtin_strategies_and_agent_presets() -> None:
+    setuptools = tomllib.loads(_read("pyproject.toml"))["tool"]["setuptools"]
+    patterns = setuptools.get("package-data", {}).get("finscope", [])
+    source = ROOT / "src" / "finscope"
+    for pattern in ("research/strategies/*.json", "agents/presets/*.json"):
+        assert pattern in patterns
+        assert len(list(source.glob(pattern))) >= 3
+
+
 def test_celery_redis_client_is_compatible_in_both_install_paths() -> None:
     import redis
     from kombu.transport.redis import Channel

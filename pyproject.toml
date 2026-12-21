@@ -36,6 +36,9 @@ dev = ["pytest>=9.2.0,<10", "httpx>=0.29.0,<1"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+finscope = ["research/strategies/*.json", "agents/presets/*.json"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
