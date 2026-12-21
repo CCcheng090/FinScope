@@ -1,5 +1,7 @@
 """Offline contracts for the multi-tenant production stack."""
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,15 @@ def _read(path: str) -> str:
 def compose() -> dict:
     yaml = pytest.importorskip("yaml")
     return yaml.safe_load(_read("docker-compose.prod.yml"))
+
+
+def test_alembic_logging_loads_before_migrations() -> None:
+    # Run the same fileConfig call as alembic/env.py without replacing pytest's loggers.
+    subprocess.run(
+        [sys.executable, "-c", "from logging.config import fileConfig; fileConfig('alembic.ini')"],
+        cwd=ROOT,
+        check=True,
+    )
 
 
 def test_app_installs_curl_and_ca_certificates_before_dropping_privileges() -> None:
