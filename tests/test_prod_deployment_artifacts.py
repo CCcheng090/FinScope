@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,18 @@ def _read(path: str) -> str:
 def compose() -> dict:
     yaml = pytest.importorskip("yaml")
     return yaml.safe_load(_read("docker-compose.prod.yml"))
+
+
+def test_celery_redis_client_is_compatible_in_both_install_paths() -> None:
+    import redis
+    from kombu.transport.redis import Channel
+
+    # Exercise Kombu's version guard without opening a broker connection.
+    channel = Channel.__new__(Channel)
+    assert channel._get_client() is redis.Redis
+    client = "redis>=6.1.0,<7"
+    assert client in tomllib.loads(_read("pyproject.toml"))["project"]["dependencies"]
+    assert client in _read("requirements.txt").splitlines()
 
 
 def test_alembic_logging_loads_before_migrations() -> None:
