@@ -1,0 +1,10 @@
+worktree:
+  # 跨 Worktree 共享的重型前端依赖目录，避免每个子 Worktree 重复 npm install。
+  # 注意：若某个任务需要修改 web/package.json 安装或升级依赖，请先暂停共享或单独安装，以免污染主仓。
+  sharedDirectories:
+    - web/node_modules
+
+  # 严禁将以下目录加入 sharedDirectories：
+  # - .venv：本项目使用 `pip install -e .`，共享 .venv 会把源码路径绑死到主仓 src/，导致新 Worktree 跑测命中旧代码。
+  # - data/：多 Worktree 并发访问主仓 data/finscope.db 会触发 SQLite 锁冲突与状态污染。
+  # - .env：含本地敏感凭据且在 .gitignore 中，按需在子 Worktree 独立配置，并配合 FINSCOPE_DATABASE_PATH 与独立端口隔离运行。

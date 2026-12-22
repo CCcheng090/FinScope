@@ -6,17 +6,20 @@ import {
   type BriefClaimView,
   type BriefFactorItem,
   type BriefReportModel,
+  type BriefScenarioView,
   type BriefScorecardView,
   type BriefSourceItem,
   type BriefTechnicalVotesView,
   type BriefVerdictView,
 } from './briefReportModel'
 
-export interface RenderHtmlOptions {
-  /** Hide the standalone print toolbar when rendered inside the in-app preview iframe. */
+export interface HtmlReportOptions {
+  /** Include multi-round Bull/Bear debate, manager review, and domain analysts tab (default: false). */
+  includeDebate?: boolean
+  /** Include searchable source provenance appendix tab and inline anchor links (default: false). */
+  includeSources?: boolean
+  /** Hint when embedded inside the in-app preview iframe. */
   embeddedPreview?: boolean
-  /** Override document <title> (e.g. safe filename stem when printing to PDF). */
-  documentTitle?: string
 }
 
 export interface HtmlDownloadEnvironment {
@@ -45,52 +48,54 @@ function formatParagraphs(text: string): string {
     .split(/\n+/)
     .map((line) => line.trim())
     .filter(Boolean)
-  if (paragraphs.length === 0) return '<p class="muted">暂无文字摘要。</p>'
+  if (paragraphs.length === 0) return '<p class="mut">暂无文字摘要。</p>'
   return paragraphs.map((paragraph) => `<p>${escapeHtml(paragraph)}</p>`).join('')
 }
 
-function renderEvidenceBadges(refs: string[], knownRefs: Set<string>, maxVisible = 14): string {
-  if (refs.length === 0) {
-    return '<span class="ev-empty">未保存证据标识</span>'
-  }
+function renderEvidenceBadges(
+  refs: string[],
+  knownRefs: Set<string>,
+  linkToSources: boolean,
+  maxVisible = 12,
+): string {
+  if (refs.length === 0) return ''
   const visible = refs.slice(0, maxVisible)
   const badges = visible
     .map((ref) => {
       const safeRef = escapeHtml(ref)
-      if (knownRefs.has(ref)) {
-        return `<a class="ev-chip" href="#source-${safeRef}">[${safeRef}]</a>`
+      if (linkToSources && knownRefs.has(ref)) {
+        return `<a class="ev-chip" href="#source-${safeRef}" data-jump-source="${safeRef}">[${safeRef}]</a>`
       }
       return `<span class="ev-chip ev-chip--raw">[${safeRef}]</span>`
     })
     .join('')
   if (refs.length > maxVisible) {
-    return `${badges}<span class="ev-empty">等共 ${refs.length} 条证据</span>`
+    return `${badges}<span class="ev-more">等 ${refs.length} 条</span>`
   }
   return badges
 }
 
 function renderFactorRow(factor: BriefFactorItem, showWeights: boolean): string {
   const widthPct = factor.score !== null ? Math.max(0, Math.min(100, Math.round(factor.score))) : 0
-  let barTone = 'bar--neutral'
-  if (!factor.covered || factor.score === null) barTone = 'bar--uncovered'
-  else if (factor.score >= 70) barTone = 'bar--bull'
-  else if (factor.score <= 40) barTone = 'bar--bear'
+  let barClass = 'fill-mid'
+  if (!factor.covered || factor.score === null) barClass = 'fill-none'
+  else if (factor.score >= 70) barClass = 'fill-up'
+  else if (factor.score <= 40) barClass = 'fill-down'
 
-  const statusTone = factor.covered ? 'pill--ok' : 'pill--warn'
   const weightCell = showWeights
-    ? `<td class="factor-weight num muted">${escapeHtml(factor.weightText ?? '—')}${factor.contributionText ? ` / ${escapeHtml(factor.contributionText)}` : ''}</td>`
+    ? `<td class="num-r mut">${escapeHtml(factor.weightText ?? '—')}${factor.contributionText ? ` / ${escapeHtml(factor.contributionText)}` : ''}</td>`
     : ''
   return `
     <tr>
-      <td class="factor-name">${escapeHtml(factor.label)}</td>
-      <td class="factor-status"><span class="pill ${statusTone}">${escapeHtml(factor.statusLabel)}</span></td>
-      <td class="factor-bar-cell">
-        <div class="bar-track ${factor.covered ? '' : 'bar-track--uncovered'}">
-          ${factor.covered ? `<div class="bar-fill ${barTone}" style="width:${widthPct}%"></div>` : ''}
+      <td><b>${escapeHtml(factor.label)}</b></td>
+      <td><span class="tag ${factor.covered ? 'ok' : 'mut-tag'}">${escapeHtml(factor.statusLabel)}</span></td>
+      <td class="bar-col">
+        <div class="bar-track ${factor.covered ? '' : 'bar-track--empty'}">
+          ${factor.covered ? `<span class="bar-fill ${barClass}" style="width:${widthPct}%"></span>` : ''}
         </div>
       </td>
       ${weightCell}
-      <td class="factor-score num">${escapeHtml(factor.scoreText)}</td>
+      <td class="num-r"><b>${escapeHtml(factor.scoreText)}</b></td>
     </tr>
   `
 }
@@ -108,20 +113,20 @@ function renderTechnicalVotes(votes: BriefTechnicalVotesView): string {
       const neutralPct = Math.round((tile.neutral / total) * 100)
       const bullPct = Math.max(0, 100 - bearPct - neutralPct)
       return `
-        <div class="vote-card">
-          <div class="vote-card__head">
-            <span class="vote-card__title">${escapeHtml(tile.title)}</span>
-            <span class="pill pill--neutral">${escapeHtml(tile.rating)}</span>
+        <div class="vote-tile">
+          <div class="vote-tile__head">
+            <span>${escapeHtml(tile.title)}</span>
+            <span class="tag">${escapeHtml(tile.rating)}</span>
           </div>
-          <div class="vote-bar" aria-hidden="true">
-            <span class="vote-bar__bear" style="width:${bearPct}%"></span>
-            <span class="vote-bar__neutral" style="width:${neutralPct}%"></span>
-            <span class="vote-bar__bull" style="width:${bullPct}%"></span>
+          <div class="vote-track" aria-hidden="true">
+            <span class="vt-down" style="width:${bearPct}%"></span>
+            <span class="vt-mid" style="width:${neutralPct}%"></span>
+            <span class="vt-up" style="width:${bullPct}%"></span>
           </div>
-          <div class="vote-counts num">
-            <span class="txt-bear">看空 ${tile.bear}</span>
-            <span class="txt-muted">中立 ${tile.neutral}</span>
-            <span class="txt-bull">看多 ${tile.bull}</span>
+          <div class="vote-nums num-r">
+            <span class="down">看空 ${tile.bear}</span>
+            <span class="mut">中立 ${tile.neutral}</span>
+            <span class="up">看多 ${tile.bull}</span>
           </div>
         </div>
       `
@@ -129,68 +134,49 @@ function renderTechnicalVotes(votes: BriefTechnicalVotesView): string {
     .join('')
 
   return `
-    <div class="subblock">
-      <h3 class="subblock__title">技术指标多空投票分布</h3>
+    <div class="subsec">
+      <h3>技术指标多空投票分布</h3>
       <div class="vote-grid">${cards}</div>
     </div>
   `
 }
 
-function renderScorecardSection(model: BriefReportModel, knownRefs: Set<string>): string {
+function renderQuantPanel(
+  model: BriefReportModel,
+  knownRefs: Set<string>,
+  linkToSources: boolean,
+  sectionNum: string,
+): string {
   if (!model.hasSnapshot || !model.scorecard) {
+    const legacyCoverage = model.executive.coverageNote
+      ? `<div class="coverage-note"><b>数据覆盖备注：</b>${escapeHtml(model.executive.coverageNote)}</div>`
+      : ''
     return `
-      <section class="report-section" id="sec-scorecard">
-        <div class="section-header">
-          <span class="section-num">01</span>
-          <h2>确定性评分与风控边界</h2>
-        </div>
-        <div class="callout callout--warn">
-          <strong>归档资料不可用</strong>
-          <p>该历史简报生成时未保存评分或证据资料；系统遵守不可变归档边界，不会使用当前行情或最新财报回填历史简报。</p>
-        </div>
-      </section>
+      <div class="card" id="sec-quant">
+        <h2><span class="n">${sectionNum}</span>量化画像与数据覆盖</h2>
+        <p class="mut">该历史归档未保存生成时的量化评分快照。</p>
+        ${legacyCoverage}
+      </div>
     `
   }
 
   const sc: BriefScorecardView = model.scorecard
-  const metaParts: string[] = [`策略：${sc.styleLabel}`]
-  if (sc.industryKindLabel) metaParts.push(`分类：${sc.industryKindLabel}`)
-  if (sc.baseScoreText) metaParts.push(`基础分：${sc.baseScoreText}`)
-  if (sc.riskPenalty !== null) metaParts.push(`风险扣分：${sc.riskPenalty}`)
-  if (sc.asOfText) metaParts.push(`截面时间：${sc.asOfText}`)
-
   const showWeights = sc.factors.some((item) => item.weightText !== null)
-  const factorTable = sc.factors.length > 0
-    ? `
-      <div class="subblock">
-        <h3 class="subblock__title">因子分项得分与覆盖情况</h3>
-        <table class="data-table factor-table">
-          <thead>
-            <tr>
-              <th>评分维度</th>
-              <th>覆盖状态</th>
-              <th>得分分布（0–100）</th>
-              ${showWeights ? '<th class="num">权重 / 贡献</th>' : ''}
-              <th class="num">分值</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${sc.factors.map((factor) => renderFactorRow(factor, showWeights)).join('')}
-          </tbody>
-        </table>
-      </div>
-    `
-    : '<p class="muted">生成时的评分快照未包含分项因子明细。</p>'
+  const metaItems: string[] = [`策略：${sc.styleLabel}`]
+  if (sc.industryKindLabel) metaItems.push(`分类：${sc.industryKindLabel}`)
+  if (sc.baseScoreText) metaItems.push(`基础分：${sc.baseScoreText}`)
+  if (sc.riskPenalty !== null && sc.riskPenalty > 0) metaItems.push(`软风险扣分：−${sc.riskPenalty}`)
+  if (sc.asOfText) metaItems.push(`数据截面：${sc.asOfText}`)
 
-  const hardRiskFlagsBlock = sc.hardRiskFlags.length > 0
+  const hardRiskHtml = sc.hardRiskFlags.length > 0
     ? `
-      <div class="callout callout--danger">
-        <strong>已验证硬风险触发明细</strong>
-        <ul class="bullet-list">
+      <div class="box bad">
+        <b>已触发硬风险项</b>
+        <ul>
           ${sc.hardRiskFlags
             .map((flag) => {
-              const refHtml = flag.sourceRef ? ` ${renderEvidenceBadges([flag.sourceRef], knownRefs)}` : ''
-              return `<li><strong>${escapeHtml(flag.label)}</strong>（代码：<code>${escapeHtml(flag.code)}</code>）${refHtml}</li>`
+              const refHtml = flag.sourceRef ? ` ${renderEvidenceBadges([flag.sourceRef], knownRefs, linkToSources)}` : ''
+              return `<li><b>${escapeHtml(flag.label)}</b>（<code>${escapeHtml(flag.code)}</code>）${refHtml}</li>`
             })
             .join('')}
         </ul>
@@ -198,333 +184,358 @@ function renderScorecardSection(model: BriefReportModel, knownRefs: Set<string>)
     `
     : ''
 
-  const boundaryItems: string[] = []
-  if (sc.dataGaps.length > 0) {
-    boundaryItems.push(`<li><strong>生成时数据缺口：</strong>${escapeHtml(sc.dataGaps.join('；'))}</li>`)
-  }
-  if (sc.riskNotCovered.length > 0) {
-    boundaryItems.push(`<li><strong>未覆盖风险项：</strong>${escapeHtml(sc.riskNotCovered.join('、'))}（未覆盖不代表无风险）</li>`)
-  }
-  if (model.unresolvedSourceIds.length > 0) {
-    boundaryItems.push(
-      `<li><strong>不可用来源快照：</strong>${escapeHtml(model.unresolvedSourceIds.join('、'))}（缺失不代表来源不存在或风险不存在）</li>`,
-    )
-  }
-
-  const boundaryBlock = boundaryItems.length > 0
+  const factorTable = sc.factors.length > 0
     ? `
-      <div class="callout callout--warn">
-        <strong>覆盖边界与缺失披露</strong>
-        <ul class="bullet-list">${boundaryItems.join('')}</ul>
-      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>维度</th>
+            <th>覆盖</th>
+            <th>得分分布（0–100）</th>
+            ${showWeights ? '<th class="num-r">权重 / 贡献</th>' : ''}
+            <th class="num-r">分值</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${sc.factors.map((factor) => renderFactorRow(factor, showWeights)).join('')}
+        </tbody>
+      </table>
     `
+    : '<p class="mut">本次快照未记录分项因子明细。</p>'
+
+  const coverageFoot = model.executive.coverageNote
+    ? `<div class="coverage-note"><b>数据覆盖备注：</b>${escapeHtml(model.executive.coverageNote)}</div>`
     : ''
 
   return `
-    <section class="report-section" id="sec-scorecard">
-      <div class="section-header">
-        <span class="section-num">01</span>
-        <h2>确定性评分与风控边界</h2>
-      </div>
-      <div class="meta-strip">${metaParts.map((part) => `<span>${escapeHtml(part)}</span>`).join('')}</div>
-      ${hardRiskFlagsBlock}
+    <div class="card" id="sec-quant">
+      <h2><span class="n">${sectionNum}</span>量化画像与分项拆解</h2>
+      <p class="lead">${escapeHtml(metaItems.join(' · '))}</p>
+      ${hardRiskHtml}
       ${factorTable}
       ${sc.technicalVotes ? renderTechnicalVotes(sc.technicalVotes) : ''}
-      ${boundaryBlock}
-    </section>
+      ${coverageFoot}
+    </div>
   `
 }
 
-function renderVerdictSection(verdict: BriefVerdictView, sectionNum: string): string {
-  const toneClassMap: Record<string, string> = {
-    bull: 'pill--bull',
-    bear: 'pill--bear',
-    balanced: 'pill--info',
-    warning: 'pill--warn',
-  }
+function renderExecutivePanel(model: BriefReportModel, knownRefs: Set<string>, linkToSources: boolean): string {
+  const exec = model.executive
 
-  const consensusHtml = verdict.consensusPoints.length > 0
+  const driversHtml = exec.keyDrivers.length > 0
+    ? `<ul>${exec.keyDrivers.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>`
+    : '<p class="mut">暂无突出的正向支撑亮点。</p>'
+
+  const risksHtml = exec.keyRisks.length > 0
+    ? `<ul>${exec.keyRisks.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>`
+    : '<p class="mut">当前覆盖维度未见显著负面压制。</p>'
+
+  const scenariosHtml = exec.scenarios.length > 0
     ? `
-      <div class="subblock">
-        <h3 class="subblock__title">多空共识要点</h3>
-        <ul class="bullet-list">
-          ${verdict.consensusPoints.map((point) => `<li>${escapeHtml(point)}</li>`).join('')}
+      <div class="scenario-grid">
+        ${exec.scenarios
+          .map((item: BriefScenarioView, idx: number) => {
+            const code = String.fromCharCode(65 + idx)
+            return `
+              <article class="scenario-card">
+                <div class="scenario-card__k">${code} · ${escapeHtml(item.label)}</div>
+                <div class="scenario-card__row"><span class="sc-label">触发条件</span><p>${escapeHtml(item.condition)}</p></div>
+                <div class="scenario-card__row"><span class="sc-label">逻辑推演</span><p>${escapeHtml(item.implication)}</p></div>
+                <div class="scenario-card__metric"><b>关键观察指标：</b>${escapeHtml(item.watchMetric)}</div>
+              </article>
+            `
+          })
+          .join('')}
+      </div>
+    `
+    : ''
+
+  const checklistHtml = exec.watchChecklist.length > 0
+    ? `
+      <div class="subsec">
+        <div class="check-head">
+          <h3>后续跟踪清单（可点击勾选）</h3>
+          <span class="tag num-r" data-check-progress="true">已核对 0 / ${exec.watchChecklist.length}</span>
+        </div>
+        <ul class="watch-checks">
+          ${exec.watchChecklist
+            .map(
+              (item, idx) => `
+                <li>
+                  <label class="watch-check-item">
+                    <input type="checkbox" data-watch-check="${idx}" />
+                    <span>${escapeHtml(item)}</span>
+                  </label>
+                </li>
+              `,
+            )
+            .join('')}
         </ul>
       </div>
     `
     : ''
 
-  const issuesHtml = verdict.issues.length > 0
+  const scenarioAndWatchCard = scenariosHtml || checklistHtml
     ? `
-      <div class="subblock">
-        <h3 class="subblock__title">分议题证据裁定</h3>
-        <div class="issue-grid">
-          ${verdict.issues
-            .map((issue) => {
-              const bullTags = issue.bullClaimIds
-                .map((id) => `<span class="id-chip id-chip--bull">${escapeHtml(id)}</span>`)
-                .join('')
-              const bearTags = issue.bearClaimIds
-                .map((id) => `<span class="id-chip id-chip--bear">${escapeHtml(id)}</span>`)
-                .join('')
-              return `
-                <article class="issue-card">
-                  <div class="issue-card__head">
-                    <h4>${escapeHtml(issue.topic)}</h4>
-                    <span class="pill ${toneClassMap[issue.verdictTone] ?? 'pill--neutral'}">${escapeHtml(issue.verdictLabel)}</span>
-                  </div>
-                  <p class="issue-card__body">${escapeHtml(issue.evidenceAssessment)}</p>
-                  <div class="issue-card__cond"><strong>打破分歧观察条件：</strong>${escapeHtml(issue.resolutionCondition)}</div>
-                  ${bullTags || bearTags ? `<div class="issue-card__refs">${bullTags}${bearTags}</div>` : ''}
-                </article>
-              `
-            })
-            .join('')}
-        </div>
+      <div class="card" id="sec-scenarios">
+        <h2><span class="n">03</span>情景推演与跟踪清单</h2>
+        <p class="lead">基于客观条件拆解后续可能演化路径与关键观察信号，便于持续复盘核对。</p>
+        ${scenariosHtml}
+        ${checklistHtml}
       </div>
     `
     : ''
 
-  const triggersHtml = verdict.keyWatchTriggers.length > 0
-    ? `
-      <div class="subblock">
-        <h3 class="subblock__title">未来 20 交易日关键验证信号</h3>
-        <ol class="watch-list">
-          ${verdict.keyWatchTriggers.map((trigger) => `<li>${escapeHtml(trigger)}</li>`).join('')}
-        </ol>
-      </div>
-    `
+  const compactScoreCard = renderQuantPanel(model, knownRefs, linkToSources, scenarioAndWatchCard ? '04' : '03')
+
+  const managerRefs = Array.from(
+    new Set(model.managerAssessments.flatMap((item) => item.evidenceRefs)),
+  )
+  const thesisEvidenceHtml = linkToSources && managerRefs.length > 0
+    ? `<div class="ev-row" style="margin-top:12px">核心引用依据：${renderEvidenceBadges(managerRefs, knownRefs, true)}</div>`
     : ''
 
   return `
-    <section class="report-section" id="sec-verdict">
-      <div class="section-header">
-        <span class="section-num">${sectionNum}</span>
-        <h2>裁判分议题裁决与盯盘清单</h2>
-        <div class="section-tags">
-          <span class="pill pill--info num">完成 ${verdict.roundsCompleted} 轮交锋</span>
-          <span class="pill pill--neutral">${escapeHtml(verdict.stoppedReasonLabel)}</span>
+    <div class="card" id="sec-thesis">
+      <h2><span class="n">01</span>核心研判</h2>
+      <div class="thesis-body">${formatParagraphs(exec.coreThesis)}</div>
+      ${thesisEvidenceHtml}
+    </div>
+
+    <div class="card" id="sec-balance">
+      <h2><span class="n">02</span>核心看点 vs 主要风险</h2>
+      <p class="lead">左右对照呈现当前支撑逻辑与核心压制因素，快速识别矛盾焦点。</p>
+      <div class="two-col">
+        <div class="stance-box stance-box--up">
+          <div class="stance-box__title up">核心看点与支撑</div>
+          ${driversHtml}
+        </div>
+        <div class="stance-box stance-box--down">
+          <div class="stance-box__title down">主要风险与压制</div>
+          ${risksHtml}
         </div>
       </div>
-      ${consensusHtml}
-      ${issuesHtml}
-      ${triggersHtml}
-    </section>
+    </div>
+
+    ${scenarioAndWatchCard}
+    ${compactScoreCard}
   `
 }
 
-function renderClaimCard(claim: BriefClaimView, knownRefs: Set<string>): string {
-  const relationToneClass: Record<BriefClaimView['relationTone'], string> = {
-    open: 'pill--info',
-    rebut: 'pill--bull',
-    defend: 'pill--purple',
-    concede: 'pill--warn',
-    synthesize: 'pill--info',
-    neutral: 'pill--neutral',
-  }
-
-  const headLeft: string[] = []
-  if (claim.claimId) headLeft.push(`<span class="id-chip num">${escapeHtml(claim.claimId)}</span>`)
-  if (claim.relationLabel) {
-    headLeft.push(`<span class="pill ${relationToneClass[claim.relationTone]}">${escapeHtml(claim.relationLabel)}</span>`)
-  }
+function renderClaimCard(claim: BriefClaimView, knownRefs: Set<string>, linkToSources: boolean): string {
+  const headChips: string[] = []
+  if (claim.claimId) headChips.push(`<span class="id-chip num-r">${escapeHtml(claim.claimId)}</span>`)
+  if (claim.relationLabel) headChips.push(`<span class="tag">${escapeHtml(claim.relationLabel)}</span>`)
   for (const target of claim.targetPreviews) {
-    headLeft.push(`<span class="id-chip id-chip--target num">针对 ${escapeHtml(target.claimId)}</span>`)
+    headChips.push(`<span class="id-chip num-r">回应 ${escapeHtml(target.claimId)}</span>`)
   }
 
-  const targetPreviewHtml = claim.targetPreviews.length > 0
+  const targetHtml = claim.targetPreviews.length > 0
     ? `
-      <div class="target-quote">
+      <div class="quote-box">
         ${claim.targetPreviews
-          .map((target) => `<div><strong>回应 ${escapeHtml(target.claimId)}：</strong>${escapeHtml(target.excerpt)}</div>`)
+          .map((t) => `<div><b>${escapeHtml(t.claimId)}：</b>${escapeHtml(t.excerpt)}</div>`)
           .join('')}
       </div>
     `
     : ''
 
   const invalidationHtml = claim.invalidationCondition
-    ? `<div class="invalidation-note"><strong>失效 / 证伪条件：</strong>${escapeHtml(claim.invalidationCondition)}</div>`
+    ? `<div class="inv-line"><b>失效条件：</b>${escapeHtml(claim.invalidationCondition)}</div>`
     : ''
 
-  const evidenceHtml = claim.evidenceRefs.length > 0
-    ? `<div class="claim-ev">证据：${renderEvidenceBadges(claim.evidenceRefs, knownRefs)}</div>`
-    : ''
+  const evHtml = renderEvidenceBadges(claim.evidenceRefs, knownRefs, linkToSources)
 
   return `
-    <div class="claim-card">
-      ${headLeft.length > 0 ? `<div class="claim-card__meta">${headLeft.join('')}</div>` : ''}
-      ${targetPreviewHtml}
-      <p class="claim-card__text">${escapeHtml(claim.claim)}</p>
+    <div class="claim-item">
+      ${headChips.length > 0 ? `<div class="claim-item__head">${headChips.join('')}</div>` : ''}
+      ${targetHtml}
+      <p>${escapeHtml(claim.claim)}</p>
       ${invalidationHtml}
-      ${evidenceHtml}
+      ${evHtml ? `<div class="ev-row">依据：${evHtml}</div>` : ''}
     </div>
   `
 }
 
-function renderAssessmentBody(
+function renderAssessmentBlock(
   assessment: BriefAssessmentView | null,
   emptyText: string,
   knownRefs: Set<string>,
+  linkToSources: boolean,
 ): string {
-  if (!assessment) {
-    return `<p class="muted">${escapeHtml(emptyText)}</p>`
-  }
+  if (!assessment) return `<p class="mut">${escapeHtml(emptyText)}</p>`
   const claimsHtml = assessment.claims.length > 0
-    ? `<div class="claim-stack">${assessment.claims.map((item) => renderClaimCard(item, knownRefs)).join('')}</div>`
-    : '<p class="muted">未形成结构化论点（已披露数据缺口）。</p>'
-
-  const uncertaintiesHtml = assessment.uncertainties.length > 0
-    ? `<div class="uncertainty-box"><strong>待验证与边界：</strong>${escapeHtml(assessment.uncertainties.join('；'))}</div>`
+    ? `<div class="claim-list">${assessment.claims.map((c) => renderClaimCard(c, knownRefs, linkToSources)).join('')}</div>`
     : ''
-
-  const evidenceFooter = `<div class="assessment-footer">关联证据：${renderEvidenceBadges(assessment.evidenceRefs, knownRefs)}</div>`
-
+  const uncHtml = assessment.uncertainties.length > 0
+    ? `<div class="unc-note"><b>待验证边界：</b>${escapeHtml(assessment.uncertainties.join('；'))}</div>`
+    : ''
+  const evHtml = renderEvidenceBadges(assessment.evidenceRefs, knownRefs, linkToSources)
   return `
-    <div class="assessment-summary">${formatParagraphs(assessment.summary)}</div>
+    <div class="assess-summary">${formatParagraphs(assessment.summary)}</div>
     ${claimsHtml}
-    ${uncertaintiesHtml}
-    ${evidenceFooter}
+    ${uncHtml}
+    ${evHtml ? `<div class="ev-row">关联证据：${evHtml}</div>` : ''}
   `
 }
 
-function renderDebateSection(model: BriefReportModel, sectionNum: string, knownRefs: Set<string>): string {
-  const blocks: string[] = []
-
-  if (model.hasAdversarialDebate && model.debateRounds.length > 0) {
-    for (const round of model.debateRounds) {
-      blocks.push(`
-        <div class="debate-round">
-          <div class="debate-round__head">
-            <h3>${escapeHtml(round.title)}</h3>
-            <span class="pill pill--purple">${escapeHtml(round.badge)}</span>
-          </div>
-          <div class="two-col">
-            <div class="side-card side-card--bull">
-              <div class="side-card__head">
-                <span class="side-title txt-bull">Bull · 多头阵营</span>
-                ${round.bull?.confidencePct !== null && round.bull?.confidencePct !== undefined ? `<span class="num muted">置信度 ${round.bull.confidencePct}%</span>` : ''}
-              </div>
-              ${renderAssessmentBody(round.bull, '本轮无多头发言。', knownRefs)}
-            </div>
-            <div class="side-card side-card--bear">
-              <div class="side-card__head">
-                <span class="side-title txt-bear">Bear · 空头风控</span>
-                ${round.bear?.confidencePct !== null && round.bear?.confidencePct !== undefined ? `<span class="num muted">置信度 ${round.bear.confidencePct}%</span>` : ''}
-              </div>
-              ${renderAssessmentBody(round.bear, '本轮无空头发言。', knownRefs)}
-            </div>
-          </div>
-        </div>
-      `)
-    }
-  } else {
-    const bullBody = model.legacyBull.length > 0
-      ? model.legacyBull.map((item) => renderAssessmentBody(item, '', knownRefs)).join('<hr class="soft-divider" />')
-      : '<p class="muted">未保存正向研究依据。</p>'
-    const bearBody = model.legacyBear.length > 0
-      ? model.legacyBear.map((item) => renderAssessmentBody(item, '', knownRefs)).join('<hr class="soft-divider" />')
-      : '<p class="muted">未保存风险反例或失效条件。</p>'
-    blocks.push(`
-      <div class="two-col">
-        <div class="side-card side-card--bull">
-          <div class="side-card__head"><span class="side-title txt-bull">Bull · 正向依据</span></div>
-          ${bullBody}
-        </div>
-        <div class="side-card side-card--bear">
-          <div class="side-card__head"><span class="side-title txt-bear">Bear · 风险反例</span></div>
-          ${bearBody}
-        </div>
-      </div>
-    `)
+function renderVerdictCard(verdict: BriefVerdictView): string {
+  const toneMap: Record<string, string> = {
+    bull: 'no',
+    bear: 'ok',
+    balanced: 'info-tag',
+    warning: 'warn-tag',
   }
-
-  const managerBlock = model.managerAssessments.length > 0
+  const consensusHtml = verdict.consensusPoints.length > 0
+    ? `<div class="subsec"><h3>多空共识</h3><ul>${verdict.consensusPoints.map((p) => `<li>${escapeHtml(p)}</li>`).join('')}</ul></div>`
+    : ''
+  const issuesHtml = verdict.issues.length > 0
     ? `
-      <div class="subblock manager-block">
-        <h3 class="subblock__title">综合研究经理 · 结论复核与待验证项</h3>
-        ${model.managerAssessments
-          .map((item) => `<div class="manager-card">${renderAssessmentBody(item, '', knownRefs)}</div>`)
-          .join('')}
+      <div class="subsec">
+        <h3>分议题裁定</h3>
+        <div class="two-col">
+          ${verdict.issues
+            .map(
+              (issue) => `
+                <article class="issue-card">
+                  <div class="issue-card__head">
+                    <b>${escapeHtml(issue.topic)}</b>
+                    <span class="tag ${toneMap[issue.verdictTone] ?? ''}">${escapeHtml(issue.verdictLabel)}</span>
+                  </div>
+                  <p>${escapeHtml(issue.evidenceAssessment)}</p>
+                  <div class="mut" style="font-size:12px;margin-top:6px"><b>观察条件：</b>${escapeHtml(issue.resolutionCondition)}</div>
+                </article>
+              `,
+            )
+            .join('')}
+        </div>
       </div>
     `
     : ''
-
   return `
-    <section class="report-section" id="sec-debate">
-      <div class="section-header">
-        <span class="section-num">${sectionNum}</span>
-        <h2>${model.hasAdversarialDebate ? '多空对抗交锋全记录' : '多空核心论据对照'}</h2>
-      </div>
-      ${blocks.join('')}
-      ${managerBlock}
-    </section>
+    <div class="card" data-debate-group="verdict">
+      <h2><span class="n">裁</span>裁判分议题裁决 <span class="tag">共 ${verdict.roundsCompleted} 轮 · ${escapeHtml(verdict.stoppedReasonLabel)}</span></h2>
+      ${consensusHtml}
+      ${issuesHtml}
+    </div>
   `
 }
 
-function renderDomainSection(model: BriefReportModel, sectionNum: string, knownRefs: Set<string>): string {
-  const columns: Array<{ key: string; title: string; badgeClass: string; items: BriefAssessmentView[]; empty: string }> = [
-    { key: 'technical', title: '技术面分析师', badgeClass: 'pill--info', items: model.domainAssessments.technical, empty: '技术面结论未覆盖。' },
-    { key: 'fundamental', title: '基本面分析师', badgeClass: 'pill--purple', items: model.domainAssessments.fundamental, empty: '基本面结论未覆盖。' },
-    { key: 'news', title: '公告与事件分析师', badgeClass: 'pill--warn', items: model.domainAssessments.news, empty: '公告与新闻事件结论未覆盖。' },
-  ]
+function renderDebatePanel(model: BriefReportModel, knownRefs: Set<string>, linkToSources: boolean): string {
+  const verdictHtml = model.verdict ? renderVerdictCard(model.verdict) : ''
 
-  const cardsHtml = columns
-    .map((col) => {
-      const confidence = col.items[0]?.confidencePct
-      const body = col.items.length > 0
-        ? col.items.map((item) => renderAssessmentBody(item, col.empty, knownRefs)).join('<hr class="soft-divider" />')
-        : `<p class="muted">${escapeHtml(col.empty)}</p>`
-      return `
-        <article class="domain-card">
-          <div class="domain-card__head">
-            <span class="pill ${col.badgeClass}">${escapeHtml(col.title)}</span>
-            ${confidence !== null && confidence !== undefined ? `<span class="num muted">置信度 ${confidence}%</span>` : ''}
+  const roundsHtml = model.hasAdversarialDebate && model.debateRounds.length > 0
+    ? model.debateRounds
+        .map(
+          (round, idx) => `
+            <details class="card debate-details" data-debate-group="rounds" ${idx === 0 ? 'open' : ''}>
+              <summary class="debate-summary">
+                <span><b>${escapeHtml(round.title)}</b> <span class="tag">${escapeHtml(round.badge)}</span></span>
+                <span class="mut" style="font-size:12px">点击展开 / 收起</span>
+              </summary>
+              <div class="two-col" style="margin-top:14px">
+                <div class="stance-box stance-box--up">
+                  <div class="stance-box__title up">Bull · 多头视角${round.bull?.confidencePct !== null && round.bull?.confidencePct !== undefined ? ` <span class="mut num-r" style="font-weight:400">置信度 ${round.bull.confidencePct}%</span>` : ''}</div>
+                  ${renderAssessmentBlock(round.bull, '本轮无多头发言。', knownRefs, linkToSources)}
+                </div>
+                <div class="stance-box stance-box--down">
+                  <div class="stance-box__title down">Bear · 空头风控${round.bear?.confidencePct !== null && round.bear?.confidencePct !== undefined ? ` <span class="mut num-r" style="font-weight:400">置信度 ${round.bear.confidencePct}%</span>` : ''}</div>
+                  ${renderAssessmentBlock(round.bear, '本轮无空头发言。', knownRefs, linkToSources)}
+                </div>
+              </div>
+            </details>
+          `,
+        )
+        .join('')
+    : `
+      <div class="card" data-debate-group="rounds">
+        <h2><span class="n">辩</span>多空核心论据</h2>
+        <div class="two-col">
+          <div class="stance-box stance-box--up">
+            <div class="stance-box__title up">Bull · 正向依据</div>
+            ${model.legacyBull.length > 0 ? model.legacyBull.map((item) => renderAssessmentBlock(item, '', knownRefs, linkToSources)).join('<hr class="soft-hr" />') : '<p class="mut">未保存正向依据。</p>'}
           </div>
-          ${body}
-        </article>
-      `
-    })
+          <div class="stance-box stance-box--down">
+            <div class="stance-box__title down">Bear · 风险反例</div>
+            ${model.legacyBear.length > 0 ? model.legacyBear.map((item) => renderAssessmentBlock(item, '', knownRefs, linkToSources)).join('<hr class="soft-hr" />') : '<p class="mut">未保存风险反例。</p>'}
+          </div>
+        </div>
+      </div>
+    `
+
+  const domains: Array<{ title: string; items: BriefAssessmentView[]; empty: string }> = [
+    { title: '技术面分析师', items: model.domainAssessments.technical, empty: '技术面结论未覆盖。' },
+    { title: '基本面分析师', items: model.domainAssessments.fundamental, empty: '基本面结论未覆盖。' },
+    { title: '公告与事件分析师', items: model.domainAssessments.news, empty: '公告与事件结论未覆盖。' },
+  ]
+  const domainHtml = `
+    <div class="card" data-debate-group="domains">
+      <h2><span class="n">域</span>三大领域分析师原始结论</h2>
+      <div class="domain-grid">
+        ${domains
+          .map(
+            (col) => `
+              <article class="domain-box">
+                <div class="domain-box__head">
+                  <b>${escapeHtml(col.title)}</b>
+                  ${col.items[0]?.confidencePct !== null && col.items[0]?.confidencePct !== undefined ? `<span class="mut num-r" style="font-size:12px">置信度 ${col.items[0].confidencePct}%</span>` : ''}
+                </div>
+                ${col.items.length > 0 ? col.items.map((item) => renderAssessmentBlock(item, col.empty, knownRefs, linkToSources)).join('<hr class="soft-hr" />') : `<p class="mut">${escapeHtml(col.empty)}</p>`}
+              </article>
+            `,
+          )
+          .join('')}
+      </div>
+    </div>
+  `
+
+  return `
+    <div class="filter-bar" role="group" aria-label="按分析阶段筛选">
+      <button type="button" class="chip-btn is-active" data-debate-filter="all">全部过程</button>
+      ${model.verdict ? '<button type="button" class="chip-btn" data-debate-filter="verdict">裁判裁决</button>' : ''}
+      <button type="button" class="chip-btn" data-debate-filter="rounds">多空交锋</button>
+      <button type="button" class="chip-btn" data-debate-filter="domains">三大分析师</button>
+    </div>
+    ${verdictHtml}
+    ${roundsHtml}
+    ${domainHtml}
+  `
+}
+
+function renderSourcesPanel(model: BriefReportModel): string {
+  const uniqueTypes = Array.from(new Set(model.sources.map((s) => s.sourceTypeLabel)))
+  const filterChips = uniqueTypes
+    .map((label) => `<button type="button" class="chip-btn" data-source-type="${escapeHtml(label)}">${escapeHtml(label)}</button>`)
     .join('')
 
-  return `
-    <section class="report-section" id="sec-domains">
-      <div class="section-header">
-        <span class="section-num">${sectionNum}</span>
-        <h2>三大领域分析师可验证结论</h2>
-      </div>
-      <div class="domain-grid">${cardsHtml}</div>
-    </section>
-  `
-}
-
-function renderSourcesSection(model: BriefReportModel, sectionNum: string): string {
   const rowsHtml = model.sources.length > 0
     ? `
-      <table class="data-table source-table">
+      <table class="source-table">
         <thead>
           <tr>
-            <th style="width:62px">编号</th>
-            <th style="width:94px">来源类型</th>
+            <th style="width:60px">编号</th>
+            <th style="width:88px">类型</th>
             <th>标题与摘录</th>
-            <th style="width:142px">发布时间</th>
+            <th style="width:136px" class="num-r">时间</th>
           </tr>
         </thead>
         <tbody>
           ${model.sources
             .map((source: BriefSourceItem) => {
               const titleHtml = source.url
-                ? `<a class="source-link" href="${escapeHtml(source.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(source.title)}</a>`
-                : `<strong>${escapeHtml(source.title)}</strong>`
+                ? `<a class="src-link" href="${escapeHtml(source.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(source.title)}</a>`
+                : `<b>${escapeHtml(source.title)}</b>`
+              const searchKey = `${source.refCode} ${source.sourceTypeLabel} ${source.title} ${source.excerpt} ${source.sourceId}`.toLowerCase()
               return `
-                <tr class="source-row" id="source-${escapeHtml(source.refCode)}">
-                  <td class="num"><strong>[${escapeHtml(source.refCode)}]</strong></td>
-                  <td><span class="pill pill--neutral">${escapeHtml(source.sourceTypeLabel)}</span></td>
+                <tr class="src-row" id="source-${escapeHtml(source.refCode)}" data-source-row="true" data-source-kind="${escapeHtml(source.sourceTypeLabel)}" data-search="${escapeHtml(searchKey)}">
+                  <td class="num-r" style="text-align:left"><b>[${escapeHtml(source.refCode)}]</b></td>
+                  <td><span class="tag">${escapeHtml(source.sourceTypeLabel)}</span></td>
                   <td>
-                    <div class="source-title">${titleHtml}</div>
-                    ${source.excerpt ? `<div class="source-excerpt">${escapeHtml(source.excerpt)}</div>` : ''}
-                    <div class="source-id num">ID: ${escapeHtml(source.sourceId)}</div>
+                    <div>${titleHtml}</div>
+                    ${source.excerpt ? `<div class="src-excerpt">${escapeHtml(source.excerpt)}</div>` : ''}
+                    <div class="src-id num-r">${escapeHtml(source.sourceId)}</div>
                   </td>
-                  <td class="num muted">${escapeHtml(source.publishedAt)}</td>
+                  <td class="num-r mut">${escapeHtml(source.publishedAt)}</td>
                 </tr>
               `
             })
@@ -532,757 +543,689 @@ function renderSourcesSection(model: BriefReportModel, sectionNum: string): stri
         </tbody>
       </table>
     `
-    : '<p class="muted">当前归档快照未保存可展示的来源条目。</p>'
+    : '<p class="mut">当前归档未保存证据来源记录。</p>'
 
-  const bulkArchiveHtml = model.bulkMarketArchive
+  const bulkHtml = model.bulkMarketArchive
     ? `
-      <details class="bulk-archive">
+      <details class="bulk-box">
         <summary>
-          <strong>批量历史日线行情归档摘要</strong>（未逐条展开的 ${model.bulkMarketArchive.count} 条历史日线行情快照，覆盖 ${escapeHtml(model.bulkMarketArchive.fromDate)} 至 ${escapeHtml(model.bulkMarketArchive.toDate)}，点击展开完整索引）
+          <b>历史日线批量归档</b>（${model.bulkMarketArchive.count} 条历史日线快照，覆盖 ${escapeHtml(model.bulkMarketArchive.fromDate)} 至 ${escapeHtml(model.bulkMarketArchive.toDate)}，点击展开索引）
         </summary>
-        <div class="bulk-archive__body">
-          <div class="muted" style="margin-bottom:8px">示例起止标识：<code>${escapeHtml(model.bulkMarketArchive.sampleIds.join(' → '))}</code></div>
-          <ul class="bulk-archive__list num">
-            ${model.bulkMarketArchive.items
-              .map((item) => `<li><strong>[${escapeHtml(item.refCode)}]</strong> ${escapeHtml(item.title)}（<code>${escapeHtml(item.sourceId)}</code>）</li>`)
-              .join('')}
-          </ul>
-        </div>
+        <ul class="bulk-list">
+          ${model.bulkMarketArchive.items
+            .map((item) => `<li><b>[${escapeHtml(item.refCode)}]</b> ${escapeHtml(item.title)}（<code>${escapeHtml(item.sourceId)}</code>）</li>`)
+            .join('')}
+        </ul>
       </details>
     `
     : ''
 
   const unresolvedHtml = model.unresolvedSourceIds.length > 0
-    ? `
-      <div class="callout callout--warn">
-        <strong>未解析来源快照提示</strong>
-        <p>以下来源标识在归档时未解析出完整正文：<code>${escapeHtml(model.unresolvedSourceIds.join('、'))}</code>。缺失不代表来源不存在或风险不存在。</p>
-      </div>
-    `
+    ? `<div class="coverage-note"><b>未解析来源标识：</b><code>${escapeHtml(model.unresolvedSourceIds.join('、'))}</code></div>`
     : ''
 
   return `
-    <section class="report-section" id="sec-sources">
-      <div class="section-header">
-        <span class="section-num">${sectionNum}</span>
-        <h2>可溯源证据附录</h2>
-        <div class="section-tags">
-          <span class="pill pill--info num">核心引用证据 ${model.sources.length} 条</span>
-          ${model.bulkMarketArchive ? `<span class="pill pill--neutral num">归档总来源 ${model.totalSourceCount} 条</span>` : ''}
+    <div class="card">
+      <h2>
+        <span class="n">源</span>可溯源证据库
+        <span class="tag num-r">核心引用 ${model.sources.length} 条${model.bulkMarketArchive ? ` · 总归档 ${model.totalSourceCount} 条` : ''}</span>
+      </h2>
+      <div class="source-tools">
+        <input type="search" class="src-search" placeholder="搜索标题、指标、公告关键词或编号（如 S1）…" aria-label="搜索证据来源" data-source-search="true" />
+        <div class="filter-bar" role="group" aria-label="按来源类型筛选">
+          <button type="button" class="chip-btn is-active" data-source-type="all">全部类型</button>
+          ${filterChips}
         </div>
       </div>
       ${rowsHtml}
-      ${bulkArchiveHtml}
+      <p class="mut" data-source-empty="true" hidden>未匹配到符合条件的来源记录。</p>
+      ${bulkHtml}
       ${unresolvedHtml}
-    </section>
+    </div>
   `
 }
 
 const REPORT_CSS = `
 :root {
-  --paper-bg: #ffffff;
-  --canvas-bg: #eef2f6;
-  --ink-primary: #0f2744;
-  --ink-body: #1e293b;
-  --ink-muted: #526071;
-  --line: #dbe3ec;
-  --line-soft: #edf1f6;
-  --surface-soft: #f7f9fc;
-  --bull: #b91c1c;
-  --bull-bg: #fef2f2;
-  --bull-border: #fecaca;
-  --bear: #0f766e;
-  --bear-bg: #f0fdf4;
-  --bear-border: #bbf7d0;
-  --warn: #b45309;
-  --warn-bg: #fffbeb;
-  --warn-border: #fde68a;
-  --info: #1d4ed8;
-  --info-bg: #eff6ff;
-  --info-border: #bfdbfe;
-  --purple: #6d28d9;
-  --purple-bg: #f5f3ff;
-  --purple-border: #ddd6fe;
+  --bg: #f4f5f7;
+  --card: #ffffff;
+  --ink: #14181f;
+  --ink2: #3c4655;
+  --mut: #6b7684;
+  --line: #e3e7ee;
+  --line-soft: #eef1f6;
+  --soft: #f8fafc;
+  --head-bg: #111827;
+  --head-ink: #ffffff;
+  --head-mut: #9ca3af;
+  --head-line: #273244;
+  --up: #c8342c;
+  --up-bg: #fdf4f3;
+  --up-line: #f6d5d3;
+  --down: #187a52;
+  --down-bg: #f1f9f4;
+  --down-line: #cde7d8;
+  --amber: #a85a12;
+  --amber-bg: #fdf8f0;
+  --amber-line: #f2dfc4;
+  --blue: #1f5fa8;
+  --blue-bg: #eff6ff;
+  --blue-line: #c7ddfb;
+  --shadow: 0 2px 10px rgba(17, 24, 39, 0.04);
+}
+html[data-theme="dark"] {
+  --bg: #0c1017;
+  --card: #151b24;
+  --ink: #f1f5f9;
+  --ink2: #cbd5e1;
+  --mut: #94a3b8;
+  --line: #253041;
+  --line-soft: #1d2635;
+  --soft: #1a2230;
+  --head-bg: #0b1220;
+  --head-ink: #f8fafc;
+  --head-mut: #94a3b8;
+  --head-line: #223047;
+  --up: #f87171;
+  --up-bg: rgba(248, 113, 113, 0.09);
+  --up-line: rgba(248, 113, 113, 0.28);
+  --down: #34d399;
+  --down-bg: rgba(52, 211, 153, 0.09);
+  --down-line: rgba(52, 211, 153, 0.28);
+  --amber: #fbbf24;
+  --amber-bg: rgba(251, 191, 36, 0.09);
+  --amber-line: rgba(251, 191, 36, 0.28);
+  --blue: #60a5fa;
+  --blue-bg: rgba(96, 165, 250, 0.12);
+  --blue-line: rgba(96, 165, 250, 0.3);
+  --shadow: none;
 }
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; }
 body {
   margin: 0;
-  padding: 28px 18px 48px;
-  background: var(--canvas-bg);
-  color: var(--ink-body);
-  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-size: 14px;
-  line-height: 1.72;
+  background: var(--bg);
+  color: var(--ink);
+  font: 14.5px/1.72 -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  padding: 22px 16px 56px;
   -webkit-font-smoothing: antialiased;
 }
-.num, code {
+.wrap { max-width: 960px; margin: 0 auto; }
+.num-r, code {
   font-variant-numeric: tabular-nums;
-  font-family: "JetBrains Mono", "Cascadia Mono", Consolas, "Microsoft YaHei", monospace;
+  font-family: ui-monospace, "JetBrains Mono", Consolas, "Microsoft YaHei", monospace;
 }
 code {
-  font-size: 12px;
+  background: var(--soft);
+  border: 1px solid var(--line);
   padding: 1px 5px;
   border-radius: 4px;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  color: var(--ink-primary);
+  font-size: 12px;
 }
-.sheet {
-  max-width: 960px;
-  margin: 0 auto;
-  background: var(--paper-bg);
-  border: 1px solid #d5dfe9;
-  border-radius: 10px;
-  box-shadow: 0 14px 36px rgba(15, 39, 68, 0.08);
-  overflow: hidden;
+.head {
+  background: var(--head-bg);
+  color: var(--head-ink);
+  border-radius: 12px;
+  padding: 22px 26px;
+  margin-bottom: 14px;
+  border: 1px solid var(--head-line);
 }
-.masthead {
-  background: linear-gradient(135deg, #0d213a 0%, #153559 100%);
-  color: #f8fafc;
-  padding: 14px 36px;
+.head__top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  border-bottom: 3px solid #c99738;
+  gap: 12px;
+  flex-wrap: wrap;
 }
-.masthead__brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.head__kicker {
+  font-size: 11.5px;
+  letter-spacing: 0.08em;
+  color: var(--head-mut);
+}
+.head__tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.verdict-pill {
+  font-size: 11.5px;
   font-weight: 700;
-  letter-spacing: 0.04em;
-  font-size: 13px;
-}
-.masthead__tag {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 8px;
+  padding: 3px 10px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.14);
-  color: #e2e8f0;
-  letter-spacing: 0.02em;
-}
-.masthead__actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.print-btn {
-  appearance: none;
-  border: 1px solid rgba(255, 255, 255, 0.34);
   background: rgba(255, 255, 255, 0.12);
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 6px 14px;
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+}
+.theme-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e5e7eb;
+  font: 600 11.5px/1 inherit;
+  padding: 6px 10px;
   border-radius: 6px;
   cursor: pointer;
-  font-family: inherit;
 }
-.print-btn:hover { background: rgba(255, 255, 255, 0.22); }
-.content { padding: 30px 36px 36px; }
-.cover {
-  padding-bottom: 22px;
-  border-bottom: 1.5px solid var(--ink-primary);
-}
-.cover__top {
+.theme-btn:hover { background: rgba(255, 255, 255, 0.16); }
+.head__title-row {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 20px;
-  flex-wrap: wrap;
-}
-.cover h1 {
-  margin: 0;
-  font-size: 28px;
-  line-height: 1.25;
-  color: var(--ink-primary);
-  letter-spacing: -0.01em;
-}
-.cover__code {
-  display: inline-block;
-  margin-left: 10px;
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--info);
-  background: var(--info-bg);
-  border: 1px solid var(--info-border);
-  padding: 2px 10px;
-  border-radius: 6px;
-  vertical-align: middle;
-}
-.cover__meta {
-  margin-top: 10px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 18px;
-  font-size: 12.5px;
-  color: var(--ink-muted);
-}
-.cover__badges {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 6px;
-}
-.kpi-grid {
-  margin-top: 20px;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-}
-.kpi-card {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 12px 14px;
-  background: var(--surface-soft);
-}
-.kpi-card__label {
-  font-size: 11.5px;
-  color: var(--ink-muted);
-  margin-bottom: 4px;
-}
-.kpi-card__value {
-  font-size: 21px;
-  font-weight: 700;
-  color: var(--ink-primary);
-  line-height: 1.25;
-}
-.kpi-card__sub {
-  margin-top: 4px;
-  font-size: 11.5px;
-  color: var(--ink-muted);
-}
-.summary-box {
-  margin-top: 20px;
-  padding: 16px 20px;
-  border-left: 4px solid var(--ink-primary);
-  border-radius: 0 8px 8px 0;
-  background: #f5f8fc;
-}
-.summary-box__title {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--ink-primary);
-  letter-spacing: 0.04em;
-  margin-bottom: 6px;
-}
-.summary-box p { margin: 0 0 8px; font-size: 14.5px; line-height: 1.78; color: #0f172a; }
-.summary-box p:last-child { margin-bottom: 0; }
-.toc {
-  margin-top: 18px;
-  padding: 10px 14px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: #ffffff;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 14px;
-  font-size: 12.5px;
-}
-.toc__label { font-weight: 700; color: var(--ink-primary); }
-.toc a {
-  color: var(--info);
-  text-decoration: none;
-  font-weight: 500;
-}
-.toc a:hover { text-decoration: underline; }
-.report-section { margin-top: 30px; }
-.section-header {
-  display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 10px;
   flex-wrap: wrap;
-  padding-bottom: 8px;
-  margin-bottom: 14px;
-  border-bottom: 1.5px solid var(--line);
-  break-after: avoid;
-  page-break-after: avoid;
+  margin: 10px 0 6px;
 }
-.section-num {
+.head h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+.head__code {
+  font-size: 13.5px;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.18);
+  border: 1px solid rgba(147, 197, 253, 0.28);
+  padding: 2px 8px;
+  border-radius: 5px;
+}
+.head__headline {
+  margin: 4px 0 0;
+  font-size: 16px;
+  line-height: 1.5;
+  color: #e2e8f0;
+  font-weight: 500;
+}
+.head__nums {
+  display: flex;
+  gap: 22px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--head-line);
+}
+.head__nums > div { font-size: 11px; color: var(--head-mut); }
+.head__nums b {
+  display: block;
+  font-size: 17px;
+  color: #ffffff;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.nav-bar {
+  position: sticky;
+  top: 10px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 12px;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow);
+}
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.tab-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink2);
+  font: 600 13px/1.3 inherit;
+  padding: 6px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.tab-btn:hover { background: var(--soft); color: var(--ink); }
+.tab-btn.is-active {
+  background: var(--head-bg);
+  color: #ffffff;
+}
+.tab-link {
+  display: inline-block;
+  color: var(--ink2);
+  text-decoration: none;
+  font: 600 12.5px/1.3 inherit;
+  padding: 6px 10px;
+  border-radius: 7px;
+}
+.tab-link:hover { background: var(--soft); color: var(--blue); }
+.mode-btn {
+  appearance: none;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--ink2);
+  font: 600 12px/1.2 inherit;
+  padding: 6px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.mode-btn:hover { border-color: var(--blue); color: var(--blue); }
+.mode-btn.is-active { background: var(--blue-bg); border-color: var(--blue-line); color: var(--blue); }
+.panel[hidden] { display: none !important; }
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 20px 22px;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow);
+}
+h2 {
+  font-size: 16px;
+  font-weight: 700;
+  margin: 0 0 12px;
+  padding-bottom: 9px;
+  border-bottom: 1.5px solid var(--line);
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+h2 .n {
+  background: var(--ink);
+  color: var(--card);
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 11px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-  background: var(--ink-primary);
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 700;
+  flex: 0 0 auto;
 }
-.section-header h2 {
-  margin: 0;
-  font-size: 18px;
-  color: var(--ink-primary);
-  font-weight: 700;
+h3 { font-size: 13.5px; font-weight: 700; margin: 0 0 8px; color: var(--ink); }
+.lead { font-size: 12.5px; color: var(--mut); margin: -4px 0 13px; }
+.subsec { margin-top: 16px; }
+.thesis-body p { margin: 0 0 10px; color: var(--ink); font-size: 14.5px; line-height: 1.78; }
+.thesis-body p:last-child { margin-bottom: 0; }
+.two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
+.stance-box {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 14px 16px;
+  background: var(--soft);
 }
-.section-tags { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; }
-.subblock { margin-top: 16px; }
-.subblock__title {
-  margin: 0 0 10px;
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--ink-primary);
-  break-after: avoid;
-  page-break-after: avoid;
-}
-.meta-strip {
+.stance-box--up { border-top: 3px solid var(--up); background: var(--up-bg); border-color: var(--up-line); }
+.stance-box--down { border-top: 3px solid var(--down); background: var(--down-bg); border-color: var(--down-line); }
+.stance-box__title { font-size: 13.5px; font-weight: 700; margin-bottom: 8px; }
+.stance-box ul { margin: 0; padding-left: 18px; }
+.stance-box li { margin: 6px 0; font-size: 13.5px; line-height: 1.65; color: var(--ink); }
+.up { color: var(--up); }
+.down { color: var(--down); }
+.mut { color: var(--mut); }
+.scenario-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; }
+.scenario-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 14px 15px;
+  background: var(--soft);
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px 18px;
-  padding: 9px 14px;
-  border-radius: 7px;
-  background: var(--surface-soft);
-  border: 1px solid var(--line-soft);
-  font-size: 12.5px;
-  color: var(--ink-muted);
+  flex-direction: column;
+  gap: 8px;
 }
-.pill {
-  display: inline-block;
+.scenario-card__k { font-size: 13px; font-weight: 700; color: var(--blue); }
+.scenario-card__row p { margin: 2px 0 0; font-size: 13px; color: var(--ink); line-height: 1.6; }
+.sc-label { font-size: 11px; font-weight: 700; color: var(--mut); letter-spacing: 0.04em; }
+.scenario-card__metric {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  font-size: 12px;
+  color: var(--ink2);
+}
+.check-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.watch-checks { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; }
+.watch-check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+  cursor: pointer;
+  font-size: 13.5px;
+}
+.watch-check-item input { margin-top: 4px; width: 15px; height: 15px; accent-color: var(--blue); cursor: pointer; }
+.watch-check-item.is-done { opacity: 0.6; text-decoration: line-through; }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+th {
+  text-align: left;
   font-size: 11.5px;
   font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 999px;
-  line-height: 1.4;
-  white-space: nowrap;
-}
-.pill--ok { color: #0f766e; background: #ecfdf5; border: 1px solid #a7f3d0; }
-.pill--bull { color: var(--bull); background: var(--bull-bg); border: 1px solid var(--bull-border); }
-.pill--bear { color: var(--bear); background: var(--bear-bg); border: 1px solid var(--bear-border); }
-.pill--warn { color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn-border); }
-.pill--info { color: var(--info); background: var(--info-bg); border: 1px solid var(--info-border); }
-.pill--purple { color: var(--purple); background: var(--purple-bg); border: 1px solid var(--purple-border); }
-.pill--neutral { color: #475569; background: #f1f5f9; border: 1px solid #cbd5e1; }
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-.data-table th {
-  text-align: left;
-  padding: 8px 10px;
-  background: var(--surface-soft);
-  border-top: 1px solid var(--line);
+  color: var(--mut);
+  padding: 8px 9px;
   border-bottom: 1.5px solid var(--line);
-  color: var(--ink-primary);
-  font-weight: 700;
-  font-size: 12px;
+  background: var(--soft);
 }
-.data-table td {
-  padding: 9px 10px;
-  border-bottom: 1px solid var(--line-soft);
-  vertical-align: top;
-}
-.factor-name { font-weight: 600; color: var(--ink-primary); width: 120px; }
-.factor-status { width: 96px; }
-.factor-weight { width: 118px; text-align: right; font-size: 12px; }
-.factor-score { width: 88px; text-align: right; font-weight: 700; color: var(--ink-primary); }
-.data-table th.num { text-align: right; }
+td { padding: 9px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+tbody tr:last-child td { border-bottom: none; }
+.num-r { text-align: right; }
+th.num-r { text-align: right; }
+.bar-col { width: 34%; min-width: 120px; }
 .bar-track {
   height: 9px;
   border-radius: 999px;
-  background: #e6edf5;
+  background: var(--line-soft);
   overflow: hidden;
   margin-top: 6px;
 }
-.bar-track--uncovered {
-  background: repeating-linear-gradient(45deg, #f1f5f9, #f1f5f9 6px, #e2e8f0 6px, #e2e8f0 12px);
+.bar-track--empty {
+  background: repeating-linear-gradient(45deg, var(--soft), var(--soft) 5px, var(--line-soft) 5px, var(--line-soft) 10px);
 }
-.bar-fill { height: 100%; border-radius: 999px; }
-.bar--bull { background: linear-gradient(90deg, #ef4444, #b91c1c); }
-.bar--bear { background: linear-gradient(90deg, #14b8a6, #0f766e); }
-.bar--neutral { background: linear-gradient(90deg, #60a5fa, #2563eb); }
-.vote-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-.vote-card {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 11px 13px;
-  background: #ffffff;
-  break-inside: avoid;
-}
-.vote-card__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-.vote-card__title { font-weight: 700; font-size: 12.5px; color: var(--ink-primary); }
-.vote-bar {
-  display: flex;
-  height: 7px;
-  border-radius: 999px;
-  overflow: hidden;
-  background: #e2e8f0;
-  margin-bottom: 8px;
-}
-.vote-bar__bear { background: #0f766e; }
-.vote-bar__neutral { background: #94a3b8; }
-.vote-bar__bull { background: #dc2626; }
-.vote-counts {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-  font-weight: 600;
-}
-.txt-bull { color: var(--bull); }
-.txt-bear { color: var(--bear); }
-.txt-muted, .muted { color: var(--ink-muted); }
-.callout {
-  margin-top: 14px;
-  padding: 12px 16px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  font-size: 13px;
-  break-inside: avoid;
-}
-.callout strong { display: block; margin-bottom: 4px; }
-.callout p { margin: 4px 0 0; }
-.callout--warn { background: var(--warn-bg); border-color: var(--warn-border); color: #78350f; }
-.callout--danger { background: var(--bull-bg); border-color: var(--bull-border); color: #7f1d1d; }
-.bullet-list { margin: 6px 0 0; padding-left: 18px; }
-.bullet-list li { margin: 4px 0; }
-.issue-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-.issue-card {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 13px 15px;
-  background: #ffffff;
-  break-inside: avoid;
-}
-.issue-card__head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-.issue-card__head h4 { margin: 0; font-size: 14px; color: var(--ink-primary); }
-.issue-card__body { margin: 0 0 8px; font-size: 13px; }
-.issue-card__cond { font-size: 12px; color: var(--ink-muted); padding-top: 6px; border-top: 1px dashed var(--line); }
-.issue-card__refs { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 5px; }
-.watch-list {
-  margin: 0;
-  padding-left: 20px;
-  display: grid;
-  gap: 6px;
-}
-.watch-list li {
-  background: var(--info-bg);
-  border: 1px solid var(--info-border);
-  border-radius: 6px;
-  padding: 7px 12px;
-  font-size: 13px;
-  color: #1e3a8a;
-  break-inside: avoid;
-}
-.debate-round { margin-top: 18px; }
-.debate-round:first-of-type { margin-top: 0; }
-.debate-round__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
-  break-after: avoid;
-}
-.debate-round__head h3 { margin: 0; font-size: 15px; color: var(--ink-primary); }
-.two-col {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-}
-.side-card {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 14px 16px;
-  background: #ffffff;
-}
-.side-card--bull { border-top: 3px solid var(--bull); background: linear-gradient(180deg, #fffafa 0%, #ffffff 64px); }
-.side-card--bear { border-top: 3px solid var(--bear); background: linear-gradient(180deg, #f7fdfa 0%, #ffffff 64px); }
-.side-card__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
-  padding-bottom: 7px;
-  border-bottom: 1px solid var(--line-soft);
-}
-.side-title { font-weight: 700; font-size: 13.5px; }
-.assessment-summary p { margin: 0 0 10px; font-size: 13.5px; }
-.claim-stack { display: grid; gap: 9px; }
-.claim-card {
-  border: 1px solid var(--line-soft);
-  border-radius: 7px;
-  padding: 10px 12px;
-  background: #fafcff;
-  break-inside: avoid;
-}
-.claim-card__meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-bottom: 6px;
-}
-.id-chip {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #f1f5f9;
-  border: 1px solid #cbd5e1;
-  color: #334155;
-}
-.id-chip--bull { color: var(--bull); background: var(--bull-bg); border-color: var(--bull-border); }
-.id-chip--bear { color: var(--bear); background: var(--bear-bg); border-color: var(--bear-border); }
-.id-chip--target { color: #475569; background: #ffffff; }
-.target-quote {
-  margin-bottom: 6px;
-  padding: 6px 9px;
-  border-left: 2.5px solid #94a3b8;
-  background: #f1f5f9;
-  border-radius: 0 4px 4px 0;
-  font-size: 12px;
-  color: #475569;
-}
-.claim-card__text { margin: 0; font-size: 13px; line-height: 1.66; }
-.invalidation-note {
-  margin-top: 6px;
-  padding: 5px 8px;
-  border-radius: 5px;
-  background: var(--warn-bg);
-  border: 1px solid var(--warn-border);
-  font-size: 12px;
-  color: #78350f;
-}
-.claim-ev {
-  margin-top: 6px;
-  font-size: 11.5px;
-  color: var(--ink-muted);
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.ev-chip {
+.bar-fill { display: block; height: 100%; border-radius: 999px; }
+.fill-up { background: var(--up); }
+.fill-down { background: var(--down); }
+.fill-mid { background: var(--blue); }
+.tag {
   display: inline-block;
   font-size: 11px;
   font-weight: 600;
-  padding: 0 5px;
+  padding: 2px 7px;
   border-radius: 4px;
-  color: var(--info);
-  background: var(--info-bg);
-  border: 1px solid var(--info-border);
-  text-decoration: none;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  color: var(--ink2);
+  white-space: nowrap;
 }
-.ev-chip:hover { text-decoration: underline; }
-.ev-chip--raw { color: #475569; background: #f1f5f9; border-color: #cbd5e1; }
-.ev-empty { color: var(--ink-muted); font-size: 11.5px; }
-.uncertainty-box {
-  margin-top: 10px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: var(--warn-bg);
-  border: 1px solid var(--warn-border);
+.tag.ok { background: var(--down-bg); border-color: var(--down-line); color: var(--down); }
+.tag.no { background: var(--up-bg); border-color: var(--up-line); color: var(--up); }
+.tag.info-tag { background: var(--blue-bg); border-color: var(--blue-line); color: var(--blue); }
+.tag.warn-tag { background: var(--amber-bg); border-color: var(--amber-line); color: var(--amber); }
+.tag.mut-tag { color: var(--mut); }
+.vote-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.vote-tile {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 11px 13px;
+  background: var(--soft);
+}
+.vote-tile__head { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 700; margin-bottom: 8px; }
+.vote-track { display: flex; height: 7px; border-radius: 999px; overflow: hidden; background: var(--line); margin-bottom: 8px; }
+.vt-down { background: var(--down); }
+.vt-mid { background: #94a3b8; }
+.vt-up { background: var(--up); }
+.vote-nums { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
+.box { border-radius: 8px; padding: 12px 14px; margin: 10px 0 14px; font-size: 13px; }
+.box.bad { background: var(--up-bg); border: 1px solid var(--up-line); border-left: 3px solid var(--up); }
+.box ul { margin: 6px 0 0; padding-left: 18px; }
+.coverage-note {
+  margin-top: 14px;
+  padding: 9px 12px;
+  border-radius: 7px;
+  background: var(--soft);
+  border: 1px solid var(--line);
   font-size: 12px;
-  color: #78350f;
+  color: var(--mut);
 }
-.assessment-footer {
-  margin-top: 8px;
-  font-size: 11.5px;
-  color: var(--ink-muted);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-}
-.manager-card {
+.filter-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+.chip-btn {
+  appearance: none;
   border: 1px solid var(--line);
-  border-left: 3.5px solid var(--info);
+  background: var(--card);
+  color: var(--ink2);
+  font: 600 12px/1.2 inherit;
+  padding: 5px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.chip-btn:hover { border-color: var(--blue); color: var(--blue); }
+.chip-btn.is-active { background: var(--ink); color: var(--card); border-color: var(--ink); }
+.debate-details summary { list-style: none; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.debate-details summary::-webkit-details-marker { display: none; }
+.assess-summary p { margin: 0 0 9px; font-size: 13.5px; }
+.claim-list { display: grid; gap: 8px; margin-top: 8px; }
+.claim-item { border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; background: var(--card); }
+.claim-item__head { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 6px; }
+.claim-item p { margin: 0; font-size: 13px; line-height: 1.62; }
+.id-chip { font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px; background: var(--soft); border: 1px solid var(--line); color: var(--ink2); }
+.quote-box { margin-bottom: 6px; padding: 6px 9px; border-left: 2.5px solid var(--mut); background: var(--soft); font-size: 12px; color: var(--ink2); border-radius: 0 4px 4px 0; }
+.inv-line, .unc-note { margin-top: 7px; padding: 6px 9px; border-radius: 5px; background: var(--amber-bg); border: 1px solid var(--amber-line); font-size: 12px; color: var(--ink2); }
+.ev-row { margin-top: 7px; font-size: 11.5px; color: var(--mut); display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+.ev-chip { display: inline-block; font-size: 11px; font-weight: 600; padding: 0 5px; border-radius: 4px; background: var(--blue-bg); border: 1px solid var(--blue-line); color: var(--blue); text-decoration: none; }
+.ev-chip:hover { text-decoration: underline; }
+.ev-chip--raw { background: var(--soft); border-color: var(--line); color: var(--mut); }
+.ev-more { font-size: 11px; color: var(--mut); }
+.issue-card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; background: var(--soft); }
+.issue-card__head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 6px; }
+.issue-card p { margin: 0; font-size: 13px; }
+.domain-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.domain-box { border: 1px solid var(--line); border-radius: 9px; padding: 13px 14px; background: var(--soft); }
+.domain-box__head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 9px; padding-bottom: 7px; border-bottom: 1px solid var(--line); }
+.soft-hr { border: 0; border-top: 1px dashed var(--line); margin: 10px 0; }
+.source-tools { display: grid; gap: 10px; margin-bottom: 10px; }
+.src-search {
+  width: 100%;
+  padding: 8px 12px;
   border-radius: 8px;
-  padding: 14px 16px;
-  background: #ffffff;
-  margin-bottom: 10px;
-}
-.domain-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
-}
-.domain-card {
   border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 14px 15px;
-  background: #ffffff;
-  break-inside: avoid;
+  background: var(--soft);
+  color: var(--ink);
+  font: 13.5px/1.4 inherit;
 }
-.domain-card__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--line-soft);
-}
-.soft-divider { border: 0; border-top: 1px dashed var(--line); margin: 12px 0; }
+.src-search:focus { outline: none; border-color: var(--blue); }
 .source-table { table-layout: fixed; }
 .source-table td, .source-table th { overflow-wrap: anywhere; word-break: break-word; }
-.source-row { break-inside: avoid; }
-.source-title { font-size: 13px; color: var(--ink-primary); margin-bottom: 3px; }
-.source-link { color: var(--info); font-weight: 600; text-decoration: none; }
-.source-link:hover { text-decoration: underline; }
-.source-excerpt { font-size: 12px; color: var(--ink-muted); margin-top: 2px; line-height: 1.55; }
-.source-id { font-size: 11px; color: #7b8ba1; margin-top: 3px; }
-.bulk-archive {
-  margin-top: 14px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface-soft);
-  padding: 10px 14px;
-  font-size: 12.5px;
-  color: var(--ink-body);
-}
-.bulk-archive summary { cursor: pointer; color: var(--ink-primary); }
-.bulk-archive__body { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
-.bulk-archive__list {
-  margin: 0;
-  padding-left: 18px;
-  max-height: 260px;
-  overflow: auto;
-  font-size: 11.5px;
-  color: var(--ink-muted);
-  display: grid;
-  gap: 3px;
-}
-.report-footer {
-  margin-top: 32px;
-  padding-top: 16px;
-  border-top: 1.5px solid var(--line);
+.src-link { color: var(--blue); font-weight: 600; text-decoration: none; }
+.src-link:hover { text-decoration: underline; }
+.src-excerpt { font-size: 12px; color: var(--ink2); margin-top: 3px; line-height: 1.55; }
+.src-id { font-size: 11px; color: var(--mut); margin-top: 3px; text-align: left; }
+.src-row.is-highlight { background: var(--blue-bg); transition: background 0.4s ease; }
+.bulk-box { margin-top: 14px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); font-size: 12.5px; }
+.bulk-box summary { cursor: pointer; }
+.bulk-list { margin: 10px 0 0; padding-left: 18px; max-height: 240px; overflow: auto; font-size: 11.5px; color: var(--mut); }
+footer {
+  margin-top: 26px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
   font-size: 12px;
-  color: var(--ink-muted);
-  display: grid;
-  gap: 6px;
-  break-inside: avoid;
-  page-break-inside: avoid;
+  color: var(--mut);
+  text-align: center;
+  line-height: 1.8;
 }
-.report-footer__disclaimer {
-  padding: 10px 14px;
-  border-radius: 6px;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  color: #334155;
-  font-weight: 500;
-}
-@media (max-width: 820px) {
-  body { padding: 12px 8px 28px; }
-  .masthead { padding: 12px 18px; }
-  .content { padding: 20px 18px 24px; }
-  .kpi-grid, .two-col, .domain-grid, .vote-grid, .issue-grid { grid-template-columns: 1fr; }
-  .cover__badges { align-items: flex-start; }
-}
-@page {
-  size: A4 portrait;
-  margin: 13mm 12mm 15mm 12mm;
-}
-@media print {
-  * {
-    -webkit-print-color-adjust: exact !important;
-    print-color-adjust: exact !important;
-  }
-  body {
-    background: #ffffff !important;
-    padding: 0 !important;
-    font-size: 12px;
-    line-height: 1.58;
-  }
-  .sheet {
-    max-width: 100%;
-    border: none;
-    border-radius: 0;
-    box-shadow: none;
-  }
-  .masthead { padding: 10px 18px; }
-  .content { padding: 16px 18px 20px; }
-  .no-print { display: none !important; }
-  .cover__top { flex-wrap: nowrap; }
-  .cover__badges { align-items: flex-end; flex-shrink: 0; }
-  .cover h1 { font-size: 22px; }
-  .kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-  .kpi-card { padding: 8px 10px; }
-  .kpi-card__value { font-size: 17px; }
-  .vote-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-  .vote-card { padding: 8px 10px; }
-  .two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-  .domain-grid { grid-template-columns: 1fr; gap: 10px; }
-  .issue-grid { grid-template-columns: 1fr; gap: 8px; }
-  .report-section { margin-top: 20px; }
-  .source-link { color: var(--ink-primary); text-decoration: none; }
+@media (max-width: 780px) {
+  body { padding: 12px 10px 40px; }
+  .head { padding: 18px; }
+  .card { padding: 16px; }
+  .two-col, .vote-grid, .domain-grid { grid-template-columns: 1fr; }
 }
 `
 
-export function renderResearchHtmlDocument(run: ResearchRunDetail, options: RenderHtmlOptions = {}): string {
+/**
+ * Pure static client-side script with zero dynamic string interpolation.
+ * All dynamic data is pre-escaped in HTML text/data-* attributes to prevent XSS.
+ */
+const REPORT_SCRIPT = `
+(function () {
+  var root = document.documentElement;
+  var tabButtons = Array.prototype.slice.call(document.querySelectorAll('[data-tab-target]'));
+  var panels = Array.prototype.slice.call(document.querySelectorAll('[data-tab-panel]'));
+  var expandBtn = document.querySelector('[data-expand-all]');
+  var themeBtn = document.querySelector('[data-toggle-theme]');
+  var expandAll = false;
+  var activeTab = tabButtons.length > 0 ? tabButtons[0].getAttribute('data-tab-target') : 'summary';
+
+  function syncTabs() {
+    tabButtons.forEach(function (btn) {
+      var target = btn.getAttribute('data-tab-target');
+      btn.classList.toggle('is-active', !expandAll && target === activeTab);
+    });
+    panels.forEach(function (panel) {
+      var id = panel.getAttribute('data-tab-panel');
+      panel.hidden = !expandAll && id !== activeTab;
+    });
+    if (expandBtn) {
+      expandBtn.classList.toggle('is-active', expandAll);
+      expandBtn.textContent = expandAll ? '切回分页阅读' : '展开全部章节';
+    }
+  }
+
+  tabButtons.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      expandAll = false;
+      activeTab = btn.getAttribute('data-tab-target') || 'summary';
+      syncTabs();
+    });
+  });
+
+  if (expandBtn) {
+    expandBtn.addEventListener('click', function () {
+      expandAll = !expandAll;
+      syncTabs();
+    });
+  }
+
+  if (themeBtn) {
+    themeBtn.addEventListener('click', function () {
+      var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      themeBtn.textContent = next === 'dark' ? '切换浅色' : '切换深色';
+    });
+  }
+
+  var watchChecks = Array.prototype.slice.call(document.querySelectorAll('[data-watch-check]'));
+  var checkProgress = document.querySelector('[data-check-progress]');
+  function syncChecks() {
+    var done = 0;
+    watchChecks.forEach(function (box) {
+      var checked = Boolean(box.checked);
+      if (checked) done += 1;
+      var label = box.closest('.watch-check-item');
+      if (label) label.classList.toggle('is-done', checked);
+    });
+    if (checkProgress) {
+      checkProgress.textContent = '已核对 ' + done + ' / ' + watchChecks.length;
+    }
+  }
+  watchChecks.forEach(function (box) { box.addEventListener('change', syncChecks); });
+
+  var debateButtons = Array.prototype.slice.call(document.querySelectorAll('[data-debate-filter]'));
+  var debateGroups = Array.prototype.slice.call(document.querySelectorAll('[data-debate-group]'));
+  debateButtons.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var selected = btn.getAttribute('data-debate-filter') || 'all';
+      debateButtons.forEach(function (b) { b.classList.toggle('is-active', b === btn); });
+      debateGroups.forEach(function (el) {
+        el.hidden = selected !== 'all' && el.getAttribute('data-debate-group') !== selected;
+      });
+    });
+  });
+
+  var searchInput = document.querySelector('[data-source-search]');
+  var typeButtons = Array.prototype.slice.call(document.querySelectorAll('[data-source-type]'));
+  var sourceRows = Array.prototype.slice.call(document.querySelectorAll('[data-source-row]'));
+  var emptyNotice = document.querySelector('[data-source-empty]');
+  var activeType = 'all';
+
+  function filterSources() {
+    var q = searchInput ? String(searchInput.value || '').trim().toLowerCase() : '';
+    var visibleCount = 0;
+    sourceRows.forEach(function (row) {
+      var kind = row.getAttribute('data-source-kind') || '';
+      var hay = row.getAttribute('data-search') || '';
+      var okType = activeType === 'all' || kind === activeType;
+      var okSearch = !q || hay.indexOf(q) !== -1;
+      var show = okType && okSearch;
+      row.hidden = !show;
+      if (show) visibleCount += 1;
+    });
+    if (emptyNotice) emptyNotice.hidden = visibleCount > 0 || sourceRows.length === 0;
+  }
+
+  if (searchInput) searchInput.addEventListener('input', filterSources);
+  typeButtons.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      activeType = btn.getAttribute('data-source-type') || 'all';
+      typeButtons.forEach(function (b) { b.classList.toggle('is-active', b === btn); });
+      filterSources();
+    });
+  });
+
+  document.addEventListener('click', function (event) {
+    var target = event.target;
+    if (!target || !target.closest) return;
+    var link = target.closest('[data-jump-source]');
+    if (!link) return;
+    var ref = link.getAttribute('data-jump-source');
+    if (!ref) return;
+    event.preventDefault();
+    activeTab = 'sources';
+    activeType = 'all';
+    if (searchInput) searchInput.value = '';
+    typeButtons.forEach(function (b) { b.classList.toggle('is-active', b.getAttribute('data-source-type') === 'all'); });
+    filterSources();
+    syncTabs();
+    var row = document.getElementById('source-' + ref);
+    if (row) {
+      row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      row.classList.add('is-highlight');
+      window.setTimeout(function () { row.classList.remove('is-highlight'); }, 2200);
+    }
+  });
+
+  syncTabs();
+})();
+`
+
+export function renderResearchHtmlDocument(run: ResearchRunDetail, options: HtmlReportOptions = {}): string {
+  const includeDebate = Boolean(options.includeDebate)
+  const includeSources = Boolean(options.includeSources)
   const model = buildBriefReportModel(run)
   const knownRefs = new Set(model.sources.map((item) => item.refCode))
 
-  const sectionIndex = {
-    verdict: model.verdict ? '02' : null,
-    debate: model.verdict ? '03' : '02',
-    domains: model.verdict ? '04' : '03',
-    sources: model.verdict ? '05' : '04',
-  }
-
-  const tocLinks: Array<{ href: string; label: string }> = [
-    { href: '#sec-summary', label: '核心结论' },
-    { href: '#sec-scorecard', label: '01 评分与风控' },
-  ]
-  if (model.verdict) tocLinks.push({ href: '#sec-verdict', label: '02 裁判裁决' })
-  tocLinks.push(
-    { href: '#sec-debate', label: `${sectionIndex.debate} 多空交锋` },
-    { href: '#sec-domains', label: `${sectionIndex.domains} 领域分析` },
-    { href: '#sec-sources', label: `${sectionIndex.sources} 证据附录` },
-  )
-
-  const scoreValueHtml = model.scorecard
-    ? `<span style="color:${escapeHtml(model.scorecard.ratingColor)}">${escapeHtml(model.scorecard.scoreText)}</span>`
-    : '<span class="muted">未覆盖</span>'
-  const ratingBadgeHtml = model.scorecard
-    ? `<span class="pill" style="color:${escapeHtml(model.scorecard.ratingColor)};background:#ffffff;border:1px solid ${escapeHtml(model.scorecard.ratingColor)}">${escapeHtml(model.scorecard.ratingLabel)}</span>`
-    : '<span class="pill pill--warn">评分未保存</span>'
-
-  const hardRiskToneClass = model.scorecard?.hardRiskTriggered === true
-    ? 'txt-bull'
+  const titleText = `${model.stockName}（${model.tsCode}）· FinScope 研究简报`
+  const scoreColor = model.scorecard?.ratingColor ?? '#e2e8f0'
+  const hardRiskColor = model.scorecard?.hardRiskTriggered === true
+    ? '#f87171'
     : model.scorecard?.hardRiskTriggered === false
-      ? 'txt-bear'
-      : 'muted'
+      ? '#34d399'
+      : '#cbd5e1'
 
-  const titleText = options.documentTitle ?? `${model.stockName}（${model.tsCode}）· FinScope 研究简报`
+  const hasExtraTabs = includeDebate || includeSources
+  const tabs: Array<{ id: string; label: string }> = [
+    { id: 'summary', label: '核心研报' },
+  ]
+  if (includeDebate) tabs.push({ id: 'debate', label: '多空交锋与分析师' })
+  if (includeSources) tabs.push({ id: 'sources', label: `证据溯源库（${model.sources.length}）` })
 
-  const printActionHtml = options.embeddedPreview
-    ? ''
-    : '<div class="masthead__actions no-print"><button type="button" class="print-btn" onclick="window.print()">打印 / 另存为 PDF</button></div>'
+  const exportEditionLabel = includeDebate && includeSources
+    ? '完整版（含辩论与溯源）'
+    : includeDebate
+      ? '研报 + 辩论过程'
+      : includeSources
+        ? '研报 + 证据溯源'
+        : '精简阅读版'
 
-  const managerWarningHtml = model.managerWarning
+  const hasScenariosOrChecklist = model.executive.scenarios.length > 0 || model.executive.watchChecklist.length > 0
+  const navHtml = hasExtraTabs
     ? `
-      <div class="callout callout--warn">
-        <strong>综合校验提醒</strong>
-        <p>前序领域与正反结论已保存，但最终综合结论未通过结构化校验；请结合各分析师结论与证据附录复核。</p>
+    <nav class="nav-bar" aria-label="研报视图切换">
+      <div class="tabs" role="tablist">
+        ${tabs
+          .map(
+            (tab, idx) =>
+              `<button type="button" role="tab" class="tab-btn${idx === 0 ? ' is-active' : ''}" data-tab-target="${tab.id}">${escapeHtml(tab.label)}</button>`,
+          )
+          .join('')}
       </div>
+      <button type="button" class="mode-btn" data-expand-all="true">展开全部章节</button>
+    </nav>
     `
-    : ''
+    : `
+    <nav class="nav-bar" aria-label="研报章节导航">
+      <div class="tabs">
+        <a class="tab-link" href="#sec-thesis">01 核心研判</a>
+        <a class="tab-link" href="#sec-balance">02 看点与风险</a>
+        ${hasScenariosOrChecklist ? '<a class="tab-link" href="#sec-scenarios">03 情景与清单</a>' : ''}
+        <a class="tab-link" href="#sec-quant">${hasScenariosOrChecklist ? '04' : '03'} 量化画像</a>
+      </div>
+      <span class="mut" style="font-size:12px">精简版 · 可按需导出辩论与溯源</span>
+    </nav>
+    `
 
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -1290,89 +1233,59 @@ export function renderResearchHtmlDocument(run: ResearchRunDetail, options: Rend
   <style>${REPORT_CSS}</style>
 </head>
 <body>
-  <article class="sheet">
-    <header class="masthead">
-      <div class="masthead__brand">
-        <span>FinScope · A 股结构化研究简报</span>
-        <span class="masthead__tag">${escapeHtml(model.snapshotStateLabel)}</span>
+  <div class="wrap">
+    <header class="head">
+      <div class="head__top">
+        <div class="head__kicker">FINSCOPE · 研究简报 · ${escapeHtml(model.createdAtText)} · ${escapeHtml(model.modelName)} · ${escapeHtml(exportEditionLabel)}</div>
+        <div class="head__tools">
+          <span class="verdict-pill">${escapeHtml(model.executive.verdictTag)}</span>
+          <button type="button" class="theme-btn" data-toggle-theme="true">切换深色</button>
+        </div>
       </div>
-      ${printActionHtml}
+      <div class="head__title-row">
+        <h1>${escapeHtml(model.stockName)}</h1>
+        <span class="head__code num-r">${escapeHtml(model.tsCode)}</span>
+      </div>
+      <p class="head__headline">${escapeHtml(model.executive.headline)}</p>
+      <div class="head__nums">
+        <div>确定性评分<b style="color:${escapeHtml(scoreColor)}">${escapeHtml(model.scorecard ? model.scorecard.scoreText : '未覆盖')}</b></div>
+        <div>综合评级<b>${escapeHtml(model.scorecard ? model.scorecard.ratingLabel : '未覆盖')}</b></div>
+        <div>数据覆盖率<b>${escapeHtml(model.scorecard ? model.scorecard.coverageText : '未覆盖')}</b></div>
+        <div>硬风险核查<b style="color:${hardRiskColor}">${escapeHtml(model.scorecard ? model.scorecard.hardRiskLabel : '未覆盖')}</b></div>
+        <div>研究风险<b>${escapeHtml(model.riskShortLabel)}</b></div>
+        <div>评分策略<b style="font-size:14px;padding-top:3px">${escapeHtml(model.scorecard ? model.scorecard.styleLabel : '历史归档')}</b></div>
+      </div>
     </header>
 
-    <main class="content">
-      <section class="cover" id="sec-summary">
-        <div class="cover__top">
-          <div>
-            <h1>${escapeHtml(model.stockName)}<span class="cover__code num">${escapeHtml(model.tsCode)}</span></h1>
-            <div class="cover__meta">
-              <span>生成时间：<strong class="num">${escapeHtml(model.createdAtText)}</strong></span>
-              <span>分析模型：<strong>${escapeHtml(model.modelName)}</strong></span>
-              <span>归档编号：<code class="num">${escapeHtml(model.runId)}</code></span>
-            </div>
-          </div>
-          <div class="cover__badges">
-            ${ratingBadgeHtml}
-            <span class="pill pill--neutral">${escapeHtml(model.riskLabel)}</span>
-          </div>
-        </div>
+    ${navHtml}
 
-        <div class="kpi-grid">
-          <div class="kpi-card">
-            <div class="kpi-card__label">确定性综合评分</div>
-            <div class="kpi-card__value num">${scoreValueHtml}</div>
-            <div class="kpi-card__sub">${escapeHtml(model.scorecard ? model.scorecard.ratingLabel : '旧简报未保存评分')}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-card__label">评分数据覆盖率</div>
-            <div class="kpi-card__value num">${escapeHtml(model.scorecard ? model.scorecard.coverageText : '未覆盖')}</div>
-            <div class="kpi-card__sub">${escapeHtml(model.scorecard ? model.scorecard.styleLabel : '归档快照不可用')}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-card__label">硬风险熔断核查</div>
-            <div class="kpi-card__value ${hardRiskToneClass}" style="font-size:15px;padding-top:3px">${escapeHtml(model.scorecard ? (model.scorecard.hardRiskTriggered === true ? '已触发熔断' : model.scorecard.hardRiskTriggered === false ? '未触发熔断' : '未覆盖') : '未覆盖')}</div>
-            <div class="kpi-card__sub">${escapeHtml(model.scorecard ? model.scorecard.hardRiskLabel : '缺失不代表无风险')}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-card__label">论点证据完整度</div>
-            <div class="kpi-card__value num">${model.evidenceCompletenessPct}%</div>
-            <div class="kpi-card__sub">${escapeHtml(model.managerLabel)}</div>
-          </div>
-        </div>
-
-        <div class="summary-box">
-          <div class="summary-box__title">核心研究结论（EXECUTIVE SUMMARY）</div>
-          ${formatParagraphs(model.finalSummary)}
-        </div>
-        ${managerWarningHtml}
-
-        <nav class="toc no-print" aria-label="研报目录">
-          <span class="toc__label">快速跳转</span>
-          ${tocLinks.map((item) => `<a href="${item.href}">${escapeHtml(item.label)}</a>`).join('')}
-        </nav>
+    <main>
+      <section class="panel" data-tab-panel="summary">
+        ${renderExecutivePanel(model, knownRefs, includeSources)}
       </section>
 
-      ${renderScorecardSection(model, knownRefs)}
-      ${model.verdict && sectionIndex.verdict ? renderVerdictSection(model.verdict, sectionIndex.verdict) : ''}
-      ${renderDebateSection(model, sectionIndex.debate, knownRefs)}
-      ${renderDomainSection(model, sectionIndex.domains, knownRefs)}
-      ${renderSourcesSection(model, sectionIndex.sources)}
+      ${includeDebate ? `<section class="panel" data-tab-panel="debate" hidden>${renderDebatePanel(model, knownRefs, includeSources)}</section>` : ''}
 
-      <footer class="report-footer">
-        <div class="report-footer__disclaimer">免责声明：${escapeHtml(model.disclaimer)}</div>
-        <div class="num">本报告由 FinScope 从冻结归档快照直接生成（归档号 ${escapeHtml(model.runId)} · 归档时间 ${escapeHtml(model.generatedAtText)}），所有未覆盖或缺失项目均已如实披露，不构成投资建议或交易指令。</div>
-      </footer>
+      ${includeSources ? `<section class="panel" data-tab-panel="sources" hidden>${renderSourcesPanel(model)}</section>` : ''}
     </main>
-  </article>
+
+    <footer>
+      <div>${escapeHtml(model.disclaimer)}</div>
+      <div class="num-r">FinScope 归档编号 ${escapeHtml(model.runId)} · 快照生成于 ${escapeHtml(model.generatedAtText)}</div>
+    </footer>
+  </div>
+  <script>${REPORT_SCRIPT}</script>
 </body>
 </html>`
 }
 
 export function downloadResearchHtml(
   run: ResearchRunDetail,
+  options: HtmlReportOptions = {},
   environment: HtmlDownloadEnvironment = defaultDownloadEnvironment,
 ): string {
-  const html = renderResearchHtmlDocument(run, { embeddedPreview: false })
-  const filename = safeReportFilename(run, 'html')
+  const html = renderResearchHtmlDocument(run, { ...options, embeddedPreview: false })
+  const filename = safeReportFilename(run, options)
   const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
   const url = environment.createObjectURL(blob)
   try {

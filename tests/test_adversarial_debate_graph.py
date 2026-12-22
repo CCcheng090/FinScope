@@ -222,6 +222,9 @@ class _AdversarialClient:
                 "disagreement": "多头看重趋势放量与营收增长，空头指出负现金流与减持供给压力。",
                 "data_gaps": ["减持实施进度尚未披露"],
                 "confidence": 0.75,
+                "executive_brief": {
+                    "headline": "盈利韧性仍待验证", "verdict_tag": "分歧持续", "core_thesis": "跟踪财报。",
+                },
                 "debate_verdict": {
                     "consensus_points": ["营收保持 18% 增长，且大股东减持与经营现金流为负均属已证实事实。"],
                     "issues": [
@@ -285,6 +288,13 @@ def test_two_round_adversarial_debate_runs_parallel_opening_rebuttal_and_verdict
     assert "news-1" in bear_r2.claim_evidence[0].upstream_claim_ids
 
     # Structured Manager Verdict remapped to real claim IDs
+    assert brief.disclaimer == "本简报仅供研究参考，不构成任何投资建议或交易指引。"
+    legacy = brief.model_copy(update={"disclaimer": "历史声明"})
+    restored = ResearchBrief.model_validate_json(legacy.model_dump_json(exclude={"executive_brief"}))
+    assert restored.executive_brief is None
+    assert restored.disclaimer == "历史声明"
+    assert brief.executive_brief is not None
+    assert brief.executive_brief.headline == "盈利韧性仍待验证"
     assert brief.debate_verdict is not None
     assert brief.debate_verdict.rounds_completed == 2
     assert brief.debate_verdict.stopped_reason == "max_rounds"

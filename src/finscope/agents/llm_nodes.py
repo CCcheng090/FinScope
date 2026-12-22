@@ -11,7 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from finscope.graph.errors import LLMOutputError, LLMRequestError
 from finscope.graph.state import AgentNode, NodeUpdate, WorkflowState
-from finscope.models import AgentAssessment, ClaimEvidence, DebateIssueVerdict, DebateVerdict
+from finscope.models import (
+    AgentAssessment, BriefScenario, ClaimEvidence, DebateIssueVerdict, DebateVerdict, ExecutiveBrief,
+)
 from finscope.research.contracts import ScorecardResearchBoundary
 from finscope.research.scoring import RATING_LABELS
 from finscope.services.runtime_settings import classify_llm_workflow_error_code
@@ -64,6 +66,16 @@ class _DebateVerdictPayload(BaseModel):
     key_watch_triggers: list[str] = Field(default_factory=list, max_length=5)
 
 
+class _BriefScenarioPayload(BriefScenario):
+    model_config = ConfigDict(extra="forbid")
+
+
+class _ExecutiveBriefPayload(ExecutiveBrief):
+    model_config = ConfigDict(extra="forbid")
+
+    scenarios: list[_BriefScenarioPayload] = Field(default_factory=list, max_length=3)
+
+
 class _SynthesisPayload(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
@@ -72,6 +84,7 @@ class _SynthesisPayload(BaseModel):
     disagreement: str = Field(min_length=1)
     data_gaps: list[str] | str = Field(default_factory=list)
     confidence: float | str = 0.0
+    executive_brief: _ExecutiveBriefPayload | None = None
     debate_verdict: _DebateVerdictPayload | None = None
 
 
@@ -154,7 +167,7 @@ _KNOWN_ASSESSMENT_FIELDS = frozenset({
     "summary", "claims", "claim_evidence", "findings", "data_gaps", "uncertainties", "confidence",
 })
 _KNOWN_SYNTHESIS_FIELDS = frozenset({
-    "final_summary", "key_facts", "disagreement", "data_gaps", "confidence", "debate_verdict",
+    "final_summary", "key_facts", "disagreement", "data_gaps", "confidence", "debate_verdict", "executive_brief",
 })
 
 
@@ -316,6 +329,38 @@ def _normalize_debate_verdict_dict(raw: object) -> object:
     return cleaned
 
 
+def _normalize_executive(raw: object, *, scenario: bool = False) -> object:
+    if not isinstance(raw, dict):
+        return raw
+    cleaned = {k: v for k, v in raw.items() if k not in {"role", "agent_name", "id"}}
+    limits = (
+        {"label": 60, "condition": 240, "implication": 240, "watch_metric": 160}
+        if scenario else {"headline": 120, "verdict_tag": 40, "core_thesis": 1500, "coverage_note": 300}
+    )
+    for key, limit in limits.items():
+        value = cleaned.get(key)
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            value = "；".join(value)
+        if isinstance(value, str):
+            cleaned[key] = value.strip()[:limit]
+    if scenario:
+        return cleaned
+    for key in ("key_drivers", "key_risks", "watch_checklist"):
+        value = cleaned.get(key)
+        if value is None or isinstance(value, str):
+            cleaned[key] = _coerce_str_list(value)
+        elif isinstance(value, list):
+            cleaned[key] = value[:5]
+    scenarios = cleaned.get("scenarios")
+    if isinstance(scenarios, dict):
+        scenarios = [scenarios]
+    if scenarios is None:
+        cleaned["scenarios"] = []
+    elif isinstance(scenarios, list):
+        cleaned["scenarios"] = [_normalize_executive(item, scenario=True) for item in scenarios[:3]]
+    return cleaned
+
+
 def _normalize_synthesis_payload(parsed: dict[str, Any]) -> dict[str, Any]:
     """Normalize harmless Manager shape quirks while preserving strict safety boundaries."""
 
@@ -352,6 +397,8 @@ def _normalize_synthesis_payload(parsed: dict[str, Any]) -> dict[str, Any]:
             cleaned["data_gaps"] = _coerce_str_list(cleaned["data_gaps"])
     if "confidence" in cleaned and cleaned["confidence"] is None:
         cleaned["confidence"] = 0.5
+    if "executive_brief" in cleaned:
+        cleaned["executive_brief"] = _normalize_executive(cleaned["executive_brief"])
     if "debate_verdict" in cleaned and cleaned["debate_verdict"] is not None:
         cleaned["debate_verdict"] = _normalize_debate_verdict_dict(cleaned["debate_verdict"])
     return cleaned
@@ -1628,6 +1675,21 @@ def _request_llm_assessment_once(
     )
 
 
+_EXECUTIVE_TRADE_LANGUAGE = re.compile(
+    r"(?:建议|保持|控制|调整|增至|减至)\s*(?:满仓|半仓|空仓|轻仓|重仓|仓位|\d+%仓位)"
+    r"|(?:股价|股指|股市)\s*(?:预计|将|会|有望|必然|可能)+\s*(?:上行|下行|上[涨升]|下跌|大涨|大跌|涨|跌)"
+    r"|(?:预计|预测|预期)\s*(?:股价)?\s*(?:上涨|下跌|涨至|跌至)"
+)
+
+
+def _section_texts(value: object) -> list[str]:
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return [text for item in value for text in _section_texts(item)]
+    return [value] if isinstance(value, str) else []
+
+
 def make_llm_synthesis_node(
     *, client: Any, model: str, max_tokens: int = 4096,
     request_extra_body: dict[str, Any] | None = None,
@@ -1637,13 +1699,14 @@ def make_llm_synthesis_node(
     """Create the final LLM synthesis node; audit runs immediately afterwards."""
 
     def node(state: WorkflowState) -> NodeUpdate:
-        summary, assessment, debate_verdict = request_llm_synthesis_with_verdict(
+        summary, assessment, debate_verdict, executive = request_llm_synthesis_full(
             client=client, model=model, max_tokens=max_tokens, state=state,
             request_extra_body=request_extra_body,
             role_instruction_override=role_instruction_override,
             strategy_version=strategy_version,
         )
         update: NodeUpdate = {"final_summary": summary, "assessments": [assessment]}
+        update["executive_brief"] = executive
         if debate_verdict is not None:
             update["debate_verdict"] = debate_verdict
         return update
@@ -1675,6 +1738,20 @@ def request_llm_synthesis_with_verdict(
     role_instruction_override: str | None = None,
     strategy_version: str | None = None,
 ) -> tuple[str, AgentAssessment, DebateVerdict | None]:
+    summary, assessment, verdict, _ = request_llm_synthesis_full(
+        client=client, model=model, max_tokens=max_tokens, state=state,
+        request_extra_body=request_extra_body, role_instruction_override=role_instruction_override,
+        strategy_version=strategy_version,
+    )
+    return summary, assessment, verdict
+
+
+def request_llm_synthesis_full(
+    *, client: Any, model: str, max_tokens: int, state: WorkflowState,
+    request_extra_body: dict[str, Any] | None = None,
+    role_instruction_override: str | None = None,
+    strategy_version: str | None = None,
+) -> tuple[str, AgentAssessment, DebateVerdict | None, ExecutiveBrief | None]:
     last_error: LLMOutputError | None = None
     repair_reason_code: str | None = None
     repair_hint: str = ""
@@ -1723,7 +1800,7 @@ def request_llm_synthesis_with_verdict(
         confidence=0.0,
         debate_stage="adjudication",
         strategy_version=strategy_version,
-    ), None
+    ), None, None
 
 
 def _request_llm_synthesis_once(
@@ -1733,7 +1810,7 @@ def _request_llm_synthesis_once(
     request_extra_body: dict[str, Any] | None,
     role_instruction_override: str | None = None,
     strategy_version: str | None = None,
-) -> tuple[str, AgentAssessment, DebateVerdict | None]:
+) -> tuple[str, AgentAssessment, DebateVerdict | None, ExecutiveBrief | None]:
     scoped_sources = _manager_cited_sources(state)
     alias_to_id, id_to_alias = _source_aliases(scoped_sources)
     allowed_ids = set(alias_to_id)
@@ -1789,14 +1866,20 @@ def _request_llm_synthesis_once(
         else "final_summary、key_facts、disagreement、data_gaps、confidence"
     )
     system_prompt = (
-        "你是FinScope综合裁判Agent。只能依据给定来源和观点输出中文JSON对象，"
-        "不得给出买卖、目标价或涨跌预测。final_summary必须包含：关键事实、"
-        "支持与风险的分歧、仍缺失的信息；避免空泛措辞。"
+        "你是 FinScope 首席研究主编与综合裁决官。仅依据给定来源和观点，输出中文JSON对象。"
+        "面向终端投资者，结论先行，用直白、克制、高信息密度的语言解释关键数字与分歧。"
+        "请输出 executive_brief 对象：headline 15–40字一句定调，verdict_tag 4–12字，"
+        "core_thesis 250–500字，key_drivers、key_risks、watch_checklist 各2–4条短句字符串数组，"
+        "scenarios 2–3项[{label,condition,implication,watch_metric}]，仅写情景名、客观条件、逻辑影响和跟踪指标。"
+        "严禁买卖或仓位建议、目标价或涨跌预测。禁止在正文各字段及final_summary反复输出防御性或审计套话，"
+        "如‘不构成投资建议’‘不代表无风险’‘不能证明结构性反转’，免责声明由系统在页尾统一附加。"
+        "缺失信息只在executive_brief.coverage_note和data_gaps简明列为未覆盖，不得虚构或美化。"
+        "final_summary不超过600字，精炼概括核心判断与依据，避免重复。"
         "key_facts必须是最多5项[{claim,evidence_ids,upstream_claim_ids}]，且每条必须引用"
         "allowed_source_ids和至少一条allowed_claim_ids中的C别名。"
-        "final_summary控制在800字以内，每条key_fact的claim控制在200字以内，避免输出被截断。"
+        "每条key_fact的claim控制在200字以内，避免输出被截断。"
         "若没有可验证关键事实，key_facts必须为[]，final_summary必须以“证据不足，建议人工复核”开头。"
-        f"输出字段仅限{allowed_fields}。"
+        f"输出字段仅限{allowed_fields}、executive_brief。"
         + verdict_prompt_clause
         + "scorecard_boundary为不可变确定性事实：只能解释其边界，不能改写评分、评级、覆盖率、权重、扣分或硬风险。"
         + (
@@ -1837,23 +1920,14 @@ def _request_llm_synthesis_once(
     except LLMOutputError:
         raise
     normalized = _normalize_synthesis_payload(parsed)
-    verdict_degraded_note: str | None = None
+    degraded: set[str] = set()
     try:
         result = _SynthesisPayload.model_validate(normalized)
     except ValidationError as exc:
-        verdict_only_error = (
-            repair_attempt > 0
-            and "debate_verdict" in normalized
-            and normalized.get("debate_verdict") is not None
-            and all(
-                bool(err.get("loc")) and str(err["loc"][0]) == "debate_verdict"
-                for err in exc.errors(include_input=False)
-            )
-        )
-        if verdict_only_error:
-            fallback_payload = {**normalized, "debate_verdict": None}
-            result = _SynthesisPayload.model_validate(fallback_payload)
-            verdict_degraded_note = "多空裁决明细未通过结构化校验，已保留经审计的综合摘要与关键事实。"
+        roots = {err["loc"][0] if err["loc"] else "" for err in exc.errors(include_input=False)}
+        if repair_attempt and roots <= {"debate_verdict", "executive_brief"}:
+            degraded.update(roots)
+            result = _SynthesisPayload.model_validate({**normalized, **dict.fromkeys(roots)})
         else:
             hint = _safe_validation_repair_hint(exc, known_roots=_KNOWN_SYNTHESIS_FIELDS)
             hint_suffix = f" | schema_hint={hint}" if hint else ""
@@ -1861,22 +1935,30 @@ def _request_llm_synthesis_once(
                 f"LLM synthesis JSON violates the output schema{hint_suffix}"
             ) from exc
 
-    verdict_texts: list[str] = []
-    if result.debate_verdict is not None:
-        verdict_texts.extend(result.debate_verdict.consensus_points)
-        verdict_texts.extend(result.debate_verdict.key_watch_triggers)
-        for issue in result.debate_verdict.issues:
-            verdict_texts.extend((issue.topic, issue.evidence_assessment, issue.resolution_condition))
     _validate_output_narrative(
         texts=[
             result.final_summary,
             result.disagreement,
             *_text_values(result.data_gaps),
             *(item.claim for item in result.key_facts),
-            *verdict_texts,
         ],
         boundary=state.get("boundary"),
     )
+    for field in ("executive_brief", "debate_verdict"):
+        section = getattr(result, field)
+        if section is None:
+            continue
+        try:
+            texts = _section_texts(section.model_dump())
+            _validate_output_narrative(texts=texts, boundary=state.get("boundary"))
+            if field == "executive_brief" and any(_EXECUTIVE_TRADE_LANGUAGE.search(text) for text in texts):
+                raise LLMOutputError("LLM narrative contains position advice or a price forecast")
+        except LLMOutputError:
+            if not repair_attempt:
+                raise
+            degraded.add(field)
+            setattr(result, field, None)
+
     remapped_facts = _remap_evidence(
         result.key_facts,
         alias_to_id=alias_to_id,
@@ -1885,6 +1967,7 @@ def _request_llm_synthesis_once(
     if claim_alias_to_id and any(item.claim and not item.upstream_claim_ids for item in remapped_facts):
         raise LLMOutputError("Manager finding must cite an upstream claim alias")
 
+    verdict_degraded_note = None
     debate_verdict: DebateVerdict | None = None
     if is_adversarial_debate:
         rounds_completed = max(1, min(5, int(state.get("debate_round") or 1)))
@@ -1935,14 +2018,7 @@ def _request_llm_synthesis_once(
                 if repair_attempt == 0:
                     raise
                 verdict_degraded_note = "多空裁决引用未通过角色核验，已保留经审计的综合摘要与关键事实。"
-                debate_verdict = DebateVerdict(
-                    rounds_completed=rounds_completed,
-                    stopped_reason=stopped_reason,
-                    consensus_points=list(result.debate_verdict.consensus_points),
-                    issues=[],
-                    key_watch_triggers=list(result.debate_verdict.key_watch_triggers),
-                )
-        else:
+        elif "debate_verdict" not in degraded:
             debate_verdict = DebateVerdict(
                 rounds_completed=rounds_completed,
                 stopped_reason=stopped_reason,
@@ -1953,6 +2029,10 @@ def _request_llm_synthesis_once(
 
     gaps = result.data_gaps if isinstance(result.data_gaps, list) else [result.data_gaps]
     uncertainties = [f"核心分歧：{result.disagreement}", *gaps]
+    if "executive_brief" in degraded:
+        uncertainties.append("读者摘要未通过校验，已保留经审计的综合摘要与关键事实。")
+    if "debate_verdict" in degraded:
+        uncertainties.append("多空裁决明细未通过校验，已保留经审计的综合摘要与关键事实。")
     if verdict_degraded_note:
         uncertainties.append(verdict_degraded_note)
     assessment = AgentAssessment(
@@ -1967,7 +2047,7 @@ def _request_llm_synthesis_once(
         debate_stage="adjudication" if is_adversarial_debate else None,
         strategy_version=strategy_version,
     )
-    return result.final_summary, assessment, debate_verdict
+    return result.final_summary, assessment, debate_verdict, result.executive_brief
 
 
 def _manager_cited_sources(state: WorkflowState) -> dict[str, Any]:

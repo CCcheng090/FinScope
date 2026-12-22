@@ -345,7 +345,7 @@ describe('ArchivePage', () => {
     renderWithQuery(<ArchivePage />, '/briefs/run-1')
 
     expect(await screen.findByText('冻结的研究结论')).toBeVisible()
-    expect(screen.getByText('展示生成当时保存的评分与证据')).toBeVisible()
+    expect(screen.getByText('生成时量化评分快照')).toBeVisible()
     expect(screen.queryByText('冻结行情')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '查看证据来源与引用关系' }))
     const evidenceDrawer = await screen.findByRole('dialog', { name: '证据来源与引用关系' })
@@ -359,21 +359,22 @@ describe('ArchivePage', () => {
     server.use(http.get(/\/api\/v1\/research-runs\/run-1$/, () => HttpResponse.json({ data: { ...runDetailPayload.data, snapshot: null }, error: null })))
     renderWithQuery(<ArchivePage />, '/briefs/run-1')
 
-    expect(await screen.findByText('冻结的研究结论')).toBeVisible()
+    expect((await screen.findAllByText('冻结的研究结论')).length).toBeGreaterThan(0)
     expect(screen.getByText('归档资料不可用：旧简报未保存评分或证据资料；系统不会用今天的数据回填。')).toBeVisible()
   })
 
-  it('shows frozen archive content and explicitly calls out an unavailable frozen source snapshot', async () => {
+  it('shows reader-first summary by default and reveals full debate and analyst tabs on demand', async () => {
     renderWithQuery(<ArchivePage />)
     expect(await screen.findByText('deepseek-v4-pro')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: '查看研究简报' }))
-    expect(await screen.findByText('冻结的研究结论')).toBeVisible()
-    expect(screen.getByText('待验证估值来源')).toBeVisible()
+    expect((await screen.findAllByText('冻结的研究结论')).length).toBeGreaterThan(0)
+    expect(screen.getByText('保存的证据资料不完整：notice-1')).toBeVisible()
+    fireEvent.click(screen.getByRole('tab', { name: '多空对抗与分析师' }))
+    expect(await screen.findByText('待验证估值来源')).toBeVisible()
     expect(screen.getByText('正向依据')).toBeVisible()
     expect(screen.getByText('风险反例')).toBeVisible()
     expect(screen.getByText('基本面可验证结论')).toBeVisible()
     expect(screen.getByText('新闻可验证结论')).toBeVisible()
-    expect(screen.getByText('保存的证据资料不完整：notice-1')).toBeVisible()
     expect(requests).toEqual([
       { method: 'GET', path: '/api/v1/research-runs' },
       { method: 'GET', path: '/api/v1/research-runs/run-1' },
@@ -381,7 +382,7 @@ describe('ArchivePage', () => {
   })
 
   it('exports frozen HTML report facts without prompt or thought-chain fields', () => {
-    const html = renderResearchHtmlDocument(runDetailPayload.data)
+    const html = renderResearchHtmlDocument(runDetailPayload.data, { includeDebate: true, includeSources: true })
     expect(html).toContain('冻结的研究结论')
     expect(html).toContain('冻结行情')
     expect(html).not.toContain('research-v3')
@@ -393,13 +394,13 @@ describe('ArchivePage', () => {
 
   it('escapes hostile frozen fields and creates a path-safe HTML report filename', () => {
     const hostile = { ...runDetailPayload.data, ts_code: '../../<script>alert(1)</script>', run_id: '..\\evil', model_name: '<img src=x onerror=alert(1)>', brief: { ...runDetailPayload.data.brief, final_summary: 'safe\n<script>injected</script>', assessments: [{ ...runDetailPayload.data.brief.assessments[0], claims: ['<a href="javascript:alert(1)">click</a>'] }] } }
-    const html = renderResearchHtmlDocument(hostile)
+    const html = renderResearchHtmlDocument(hostile, { includeDebate: true, includeSources: true })
     expect(html).not.toContain('<script>alert(1)</script>')
     expect(html).not.toContain('<script>injected</script>')
     expect(html).not.toContain('<img src=x onerror=alert(1)>')
     expect(html).not.toContain('<a href="javascript:alert(1)">click</a>')
-    expect(safeReportFilename(hostile, 'html')).toMatch(/^finscope-[A-Za-z0-9._-]+\.html$/)
-    expect(safeReportFilename(hostile, 'html')).not.toContain('..')
+    expect(safeReportFilename(hostile)).toMatch(/^finscope-[A-Za-z0-9._-]+\.html$/)
+    expect(safeReportFilename(hostile)).not.toContain('..')
   })
 
   it('rejects malformed frozen detail DTO instead of rendering an archive', async () => {
@@ -415,7 +416,7 @@ describe('ArchivePage', () => {
     renderWithQuery(<ArchivePage />)
     await screen.findByText('archive-model')
     fireEvent.click(screen.getAllByRole('button', { name: '查看研究简报' })[1])
-    expect(await screen.findByText('第二条冻结结论')).toBeVisible()
+    expect((await screen.findAllByText('第二条冻结结论')).length).toBeGreaterThan(0)
     expect(requests.at(-1)).toEqual({ method: 'GET', path: '/api/v1/research-runs/run-2' })
   })
 

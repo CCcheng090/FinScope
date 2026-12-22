@@ -769,6 +769,7 @@ def archived_run_detail(run: ArchivedResearchRun) -> dict[str, object]:
         "resolved_source_ids": list(snapshot.resolved_source_ids),
         "unresolved_source_ids": list(snapshot.unresolved_source_ids), "data_gaps": list(snapshot.data_gaps),
     }
+    exec_brief = brief.executive_brief
     verdict = getattr(brief, "debate_verdict", None)
     return {
         **archived_run_summary(run), "scorecard_id": run.scorecard_id,
@@ -777,6 +778,7 @@ def archived_run_detail(run: ArchivedResearchRun) -> dict[str, object]:
             "assessments": _safe_assessments(brief.assessments), "final_summary": brief.final_summary,
             "risk_level": brief.risk_level.value, "evidence_completeness": brief.evidence_completeness,
             "action": brief.action, "generated_at": _timestamp(brief.generated_at), "disclaimer": brief.disclaimer,
+            "executive_brief": exec_brief.model_dump(mode="json") if exec_brief is not None else None,
             "debate_verdict": verdict.model_dump(mode="json") if verdict is not None else None,
         }, "snapshot": snapshot_dto,
     }

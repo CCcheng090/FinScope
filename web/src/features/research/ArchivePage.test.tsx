@@ -11,7 +11,7 @@ import type { ResearchRunDetail } from '../../types/api'
 
 const run: ResearchRunDetail = {
   run_id: 'run-brief-1', ts_code: '600519.SH', name: '贵州茅台', scorecard_id: 'scorecard-1', model_name: 'deepseek-v4-pro', prompt_version: 'research-v1', created_at: '2026-07-26T18:00:00', snapshot_state: 'legacy_missing',
-  brief: { final_summary: '冻结研究结论', risk_level: '中等', evidence_completeness: 0.8, action: 'review', generated_at: '2026-07-26T18:00:00', disclaimer: '仅研究辅助', event: {}, assessments: [] },
+  brief: { final_summary: '冻结研究结论', risk_level: 'medium', evidence_completeness: 0.8, action: 'review', generated_at: '2026-07-26T18:00:00', disclaimer: '本简报仅供研究参考，不构成任何投资建议或交易指引。', event: {}, assessments: [] },
   snapshot: null,
 }
 
@@ -30,33 +30,43 @@ beforeEach(() => { calls.length = 0; archiveDeleted = false; setDataAdapter(adap
 afterEach(() => { cleanup(); resetDataAdapter(); server.resetHandlers(); server.close() })
 
 describe('ArchivePage', () => {
-  it('marks the matching research completion notification read after opening its frozen brief', async () => {
+  it('marks notification read, removes Markdown and PDF exports, and defaults to concise HTML options', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(<MemoryRouter initialEntries={['/briefs/run-brief-1']}><QueryClientProvider client={client}><Routes><Route path="/briefs/:briefId" element={<ArchivePage />} /></Routes></QueryClientProvider></MemoryRouter>)
 
-    expect(await screen.findByText('冻结研究结论')).toBeVisible()
-    expect(screen.getByText('该历史简报未保存领域结论引用链')).toBeVisible()
+    expect((await screen.findAllByText('冻结研究结论')).length).toBeGreaterThan(0)
     expect(screen.queryByRole('button', { name: /导出 Markdown/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /PDF/ })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /导出 HTML 研报/ })).toBeVisible()
-    expect(screen.getByRole('button', { name: /打印 \/ 导出 PDF/ })).toBeVisible()
     expect(screen.getByRole('button', { name: /研报预览/ })).toBeVisible()
+    expect(screen.getByRole('checkbox', { name: '附带辩论过程' })).not.toBeChecked()
+    expect(screen.getByRole('checkbox', { name: '附带溯源证据' })).not.toBeChecked()
     await waitFor(() => expect(calls).toEqual(['/api/v1/research-runs/run-brief-1/notification/read']))
   })
 
-  it('opens an isolated light-paper report preview modal from the brief toolbar', async () => {
+  it('opens an isolated interactive HTML preview modal and updates preview live when toggling optional appendices', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(<MemoryRouter initialEntries={['/briefs/run-brief-1']}><QueryClientProvider client={client}><Routes><Route path="/briefs/:briefId" element={<ArchivePage />} /></Routes></QueryClientProvider></MemoryRouter>)
 
-    expect(await screen.findByText('冻结研究结论')).toBeVisible()
+    expect((await screen.findAllByText('冻结研究结论')).length).toBeGreaterThan(0)
     fireEvent.click(screen.getByRole('button', { name: /研报预览/ }))
 
     const iframe = await screen.findByTitle('贵州茅台 研究简报预览')
     expect(iframe).toBeInTheDocument()
-    expect(screen.getByText('浅色纸感 · 同步导出样式')).toBeInTheDocument()
-    expect(iframe.getAttribute('sandbox')).toContain('allow-same-origin')
-    expect(iframe.getAttribute('sandbox')).not.toContain('allow-scripts')
+    expect(screen.getByText('精简阅读版')).toBeInTheDocument()
+    // Isolated opaque origin: scripts allowed for report interaction, never allow-same-origin
+    expect(iframe.getAttribute('sandbox')).toContain('allow-scripts')
+    expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin')
     expect(iframe.getAttribute('srcdoc')).toContain('冻结研究结论')
-    expect(iframe.getAttribute('srcdoc')).toContain('贵州茅台')
+    expect(iframe.getAttribute('srcdoc')).not.toContain('data-tab-panel="debate"')
+    expect(iframe.getAttribute('srcdoc')).not.toContain('data-tab-panel="sources"')
+
+    fireEvent.click(screen.getByRole('checkbox', { name: '附带多空辩论与分析师过程' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: '附带可溯源证据附录' }))
+
+    expect(screen.getByText('完整版（含辩论与溯源）')).toBeInTheDocument()
+    expect(iframe.getAttribute('srcdoc')).toContain('data-tab-panel="debate"')
+    expect(iframe.getAttribute('srcdoc')).toContain('data-tab-panel="sources"')
   })
 
   it('uses Chinese archive labels, shows name with code, and deletes only after confirmation', async () => {

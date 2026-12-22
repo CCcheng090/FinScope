@@ -1,6 +1,6 @@
-import { ArrowLeftOutlined, DeleteOutlined, DownloadOutlined, EyeOutlined, FileSearchOutlined, PrinterOutlined } from '@ant-design/icons'
+import { ArrowLeftOutlined, DeleteOutlined, DownloadOutlined, EyeOutlined, FileSearchOutlined } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Button, Card, Descriptions, Empty, message, Popconfirm, Space, Table, Tag, Timeline, Typography } from 'antd'
+import { Button, Card, Checkbox, Descriptions, Empty, message, Popconfirm, Space, Table, Tabs, Tag, Timeline, Typography } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { dataAdapter } from '../../app/dataBoundary'
@@ -13,10 +13,8 @@ import { DataState } from '../../components/ui/DataState'
 import type { Assessment, FrozenSnapshot, JsonRecord, ResearchRunDetail, ResearchRunListItem, Source } from '../../types/api'
 import { formatDate } from './format'
 import { BriefReportPreviewModal } from './BriefReportPreviewModal'
-import { presentBriefText } from './briefReportModel'
-import { downloadResearchHtml } from './htmlReport'
-import { downloadResearchPdf } from './pdfExport'
-import { briefStatusPresentation } from './briefStatusPresentation'
+import { buildBriefReportModel, presentBriefText } from './briefReportModel'
+import { downloadResearchHtml, type HtmlReportOptions } from './htmlReport'
 import { normalizeRatingLabel } from './attentionRatingPresentation'
 
 type AgentName = 'manager' | 'bull' | 'bear' | 'technical' | 'fundamental' | 'news'
@@ -31,9 +29,9 @@ const agentAliases: Record<string, AgentName> = {
 }
 
 const agentMeta: Record<AgentName, { title: string; color: string; empty: string }> = {
-  manager: { title: 'Manager · 分歧与待验证项', color: 'geekblue', empty: '未保存分歧或待验证项。' },
+  manager: { title: '综合研究主编 · 结论复核', color: 'geekblue', empty: '未保存复核记录。' },
   bull: { title: 'Bull · 正向依据', color: 'red', empty: '未保存正向依据。' },
-  bear: { title: 'Bear · 风险与反例', color: 'green', empty: '未保存风险反例或失效条件。' },
+  bear: { title: 'Bear · 风险反例', color: 'green', empty: '未保存风险反例或失效条件。' },
   technical: { title: '技术 Agent · 可验证结论', color: 'blue', empty: '技术结论未覆盖。' },
   fundamental: { title: '基本面 Agent · 可验证结论', color: 'purple', empty: '基本面结论未覆盖。' },
   news: { title: '新闻 Agent · 可验证结论', color: 'gold', empty: '新闻事件结论未覆盖。' },
@@ -52,8 +50,10 @@ function frozenScoreItems(snapshot: FrozenSnapshot) {
   if (typeof score === 'number') items.push({ key: 'score', label: '确定性评分', children: score.toFixed(1) })
   if (typeof scorecard.rating === 'string') items.push({ key: 'rating', label: '综合评级', children: normalizeRatingLabel(scorecard.rating) })
   if (typeof coverage === 'number') items.push({ key: 'coverage', label: '数据覆盖率', children: `${Math.round(coverage * 100)}%` })
-  if (typeof hardRisk === 'boolean') items.push({ key: 'hard-risk', label: '硬风险熔断', children: hardRisk ? '已触发' : '未触发（仅代表生成时核查范围）' })
-  if (typeof scorecard.risk_penalty === 'number') items.push({ key: 'risk-penalty', label: '风险扣分', children: String(scorecard.risk_penalty) })
+  if (typeof hardRisk === 'boolean') items.push({ key: 'hard-risk', label: '硬风险核查', children: hardRisk ? '已触发' : '未触发' })
+  if (typeof scorecard.risk_penalty === 'number' && scorecard.risk_penalty > 0) {
+    items.push({ key: 'risk-penalty', label: '软风险扣分', children: `-${scorecard.risk_penalty}` })
+  }
   return items
 }
 
@@ -77,7 +77,7 @@ function AssessmentGroup({ name, assessments }: { name: AgentName; assessments: 
             {assessment.claims.length > 0 ? <ul>{assessment.claims.map((claim) => <li key={claim}>{presentBriefText(claim)}</li>)}</ul> : null}
             {assessment.uncertainties.length > 0 ? (
               <Typography.Paragraph className="brief-assessment__uncertainty">
-                待验证 / 失效条件：{assessment.uncertainties.map(presentBriefText).join('；')}
+                待验证项：{assessment.uncertainties.map(presentBriefText).join('；')}
               </Typography.Paragraph>
             ) : null}
             <EvidenceIds ids={assessment.evidence_ids} />
@@ -89,11 +89,11 @@ function AssessmentGroup({ name, assessments }: { name: AgentName; assessments: 
 }
 
 function eventTitle(event: JsonRecord) {
-  return asText(event.title) ?? asText(event.name) ?? '已保存研究事件'
+  return asText(event.title) ?? asText(event.name) ?? '研究归档节点'
 }
 
 function eventDescription(event: JsonRecord) {
-  return asText(event.summary) ?? asText(event.description) ?? '事件详情未保存。'
+  return asText(event.summary) ?? asText(event.description) ?? '研究快照生成节点'
 }
 
 function snapshotTimeline(run: ResearchRunDetail, sources: Source[]) {
@@ -104,75 +104,129 @@ function snapshotTimeline(run: ResearchRunDetail, sources: Source[]) {
 export function ResearchBrief({ run }: { run: ResearchRunDetail }) {
   const [evidenceOpen, setEvidenceOpen] = useState(false)
   const [timelineExpanded, setTimelineExpanded] = useState(false)
+  const model = useMemo(() => buildBriefReportModel(run), [run])
   const snapshot = run.snapshot
   const sources = useMemo(() => (snapshot ? Object.values(snapshot.sources) : []), [snapshot])
   const groups = useMemo(() => {
     const initial: Record<AgentName, Assessment[]> = { manager: [], bull: [], bear: [], technical: [], fundamental: [], news: [] }
+    const hasDedicatedNews = run.brief.assessments.some(
+      (item) => item.agent_name === 'news_event_analyst' || item.agent_name === 'news',
+    )
     for (const assessment of run.brief.assessments) {
+      if (assessment.agent_name === 'event_analysis' && hasDedicatedNews) continue
       const canonicalName = agentAliases[assessment.agent_name]
       if (canonicalName) initial[canonicalName].push(assessment)
     }
     return initial
   }, [run.brief.assessments])
-  const sourceStatusByDomain = useMemo(() => Object.fromEntries(sources.map((source) => [source.source_type, '归档资料（原始状态未保存）'])), [sources])
+  const sourceStatusByDomain = useMemo(() => Object.fromEntries(sources.map((source) => [source.source_type, '归档资料'])), [sources])
   const scoreItems = snapshot ? frozenScoreItems(snapshot) : []
-  const status = useMemo(() => briefStatusPresentation(run.brief.risk_level, run.brief.evidence_completeness, groups.manager), [groups.manager, run.brief.evidence_completeness, run.brief.risk_level])
-  const hasAdversarialDebate = useMemo(
-    () =>
-      Boolean(run.brief.debate_verdict)
-      || run.brief.assessments.some(
-        (item) => typeof item.debate_round === 'number' && item.debate_round >= 1,
-      ),
-    [run.brief.assessments, run.brief.debate_verdict],
-  )
+  const hasAdversarialDebate = model.hasAdversarialDebate
+  const exec = model.executive
 
-  return (
-    <section className="research-brief" aria-label="结构化研究简报">
-      <Card className="research-brief__hero" variant="borderless">
-        <div className="research-brief__hero-top">
-          <div>
-            <Tag color="green">结构化研究简报</Tag>
-            <Typography.Title level={2}>{run.name} · {run.ts_code}</Typography.Title>
-            <Typography.Text type="secondary" className="numeric">{formatDate(run.created_at)} · {run.model_name} · {run.prompt_version}</Typography.Text>
-          </div>
-          <Space orientation="vertical" align="end" size={4}>
-            <Typography.Text className="research-brief__risk-level">{status.riskLabel}</Typography.Text>
-            <Typography.Text type="secondary">{status.evidenceLabel}</Typography.Text>
-            <Tag color={status.managerTone === 'warning' ? 'gold' : status.managerTone === 'success' ? 'green' : 'default'}>{status.managerLabel}</Tag>
-          </Space>
-        </div>
-        <Typography.Paragraph className="research-brief__summary">{presentBriefText(run.brief.final_summary)}</Typography.Paragraph>
-        {status.managerTone === 'warning' ? (
-          <Typography.Paragraph type="warning">
-            前序领域与正反结论已保存，但最终综合结论未通过结构化校验；请结合各 Agent 结论与证据链路复核。
-          </Typography.Paragraph>
-        ) : null}
-        <Typography.Text className="research-brief__disclaimer">{run.brief.disclaimer}</Typography.Text>
-      </Card>
-
-      <div className="research-brief__grid-15-9">
-        <Card title="研究结论与待验证事项" extra={<Tag color="geekblue">冻结快照</Tag>}>
-          <AssessmentGroup name="manager" assessments={groups.manager} />
-        </Card>
-        <Card
-          title="公告与新闻时间线"
-          extra={
-            <Button type="link" size="small" onClick={() => setTimelineExpanded((value) => !value)}>
-              {timelineExpanded ? '收起' : '展开全部'}
-            </Button>
-          }
-        >
-          <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
-            展示生成当时保存的评分与证据
-          </Typography.Paragraph>
-          {snapshot ? (
-            <Timeline items={timelineExpanded ? snapshotTimeline(run, sources) : snapshotTimeline(run, sources).slice(0, 3)} />
+  const summaryTab = (
+    <div className="brief-summary-tab">
+      <div className="research-brief__grid-2">
+        <Card className="brief-stance-card brief-stance-card--bull" title="核心看点与支撑">
+          {exec.keyDrivers.length > 0 ? (
+            <ul className="brief-bullet-list">
+              {exec.keyDrivers.map((item) => <li key={item}>{item}</li>)}
+            </ul>
           ) : (
-            <Typography.Paragraph type="warning">归档资料不可用：旧简报未保存证据来源。</Typography.Paragraph>
+            <Typography.Text type="secondary">暂无突出的正向支撑亮点。</Typography.Text>
+          )}
+        </Card>
+        <Card className="brief-stance-card brief-stance-card--bear" title="主要风险与压制">
+          {exec.keyRisks.length > 0 ? (
+            <ul className="brief-bullet-list">
+              {exec.keyRisks.map((item) => <li key={item}>{item}</li>)}
+            </ul>
+          ) : (
+            <Typography.Text type="secondary">当前覆盖维度未见显著负面压制。</Typography.Text>
           )}
         </Card>
       </div>
 
+      {exec.scenarios.length > 0 || exec.watchChecklist.length > 0 ? (
+        <Card title="情景推演与后续跟踪" className="research-brief__row">
+          {exec.scenarios.length > 0 ? (
+            <div className="brief-scenario-grid">
+              {exec.scenarios.map((scenario, idx) => (
+                <article key={`${scenario.label}-${idx}`} className="brief-scenario-card">
+                  <div className="brief-scenario-card__title">
+                    <Tag color="blue">{String.fromCharCode(65 + idx)}</Tag>
+                    <Typography.Text strong>{scenario.label}</Typography.Text>
+                  </div>
+                  <Typography.Paragraph className="brief-scenario-card__line">
+                    <Typography.Text type="secondary">触发条件：</Typography.Text>{scenario.condition}
+                  </Typography.Paragraph>
+                  <Typography.Paragraph className="brief-scenario-card__line">
+                    <Typography.Text type="secondary">逻辑推演：</Typography.Text>{scenario.implication}
+                  </Typography.Paragraph>
+                  <Typography.Text type="secondary" className="brief-scenario-card__metric">
+                    关键观察指标：{scenario.watchMetric}
+                  </Typography.Text>
+                </article>
+              ))}
+            </div>
+          ) : null}
+          {exec.watchChecklist.length > 0 ? (
+            <div className="brief-watch-block">
+              <Typography.Text strong>关键跟踪清单</Typography.Text>
+              <ul className="brief-bullet-list">
+                {exec.watchChecklist.map((item) => <li key={item}>{item}</li>)}
+              </ul>
+            </div>
+          ) : null}
+        </Card>
+      ) : null}
+
+      <Card
+        title="生成时量化评分快照"
+        className="research-brief__row"
+        extra={
+          snapshot ? (
+            <Button
+              aria-label="查看证据来源与引用关系"
+              icon={<span aria-hidden="true"><FileSearchOutlined /></span>}
+              onClick={() => setEvidenceOpen(true)}
+            >
+              查看证据来源与引用关系
+            </Button>
+          ) : (
+            <Tag color="default">历史归档</Tag>
+          )
+        }
+      >
+        {snapshot ? (
+          <>
+            {scoreItems.length > 0 ? (
+              <Descriptions column={4} size="small" items={scoreItems} />
+            ) : (
+              <Typography.Paragraph type="secondary">生成时的评分快照未记录分项字段。</Typography.Paragraph>
+            )}
+            {exec.coverageNote ? (
+              <Typography.Paragraph type="secondary" className="brief-coverage-foot">
+                数据覆盖备注：{exec.coverageNote}
+              </Typography.Paragraph>
+            ) : null}
+            {snapshot.unresolved_source_ids.length > 0 ? (
+              <Typography.Paragraph type="warning" style={{ marginTop: 8, marginBottom: 0 }}>
+                保存的证据资料不完整：{snapshot.unresolved_source_ids.join('、')}
+              </Typography.Paragraph>
+            ) : null}
+          </>
+        ) : (
+          <Typography.Paragraph type="warning" style={{ marginBottom: 0 }}>
+            归档资料不可用：旧简报未保存评分或证据资料；系统不会用今天的数据回填。
+          </Typography.Paragraph>
+        )}
+      </Card>
+    </div>
+  )
+
+  const debateTab = (
+    <div className="brief-detail-tab">
       {hasAdversarialDebate ? (
         <DebateTheater assessments={run.brief.assessments} verdict={run.brief.debate_verdict} />
       ) : (
@@ -190,7 +244,7 @@ export function ResearchBrief({ run }: { run: ResearchRunDetail }) {
         <ClaimLineage assessments={run.brief.assessments} />
       </Card>
 
-      <Card title="技术、基本面与新闻的可验证结论" className="research-brief__row">
+      <Card title="技术、基本面与新闻分析师结论" className="research-brief__row">
         <div className="research-brief__grid-3">
           <AssessmentGroup name="technical" assessments={groups.technical} />
           <AssessmentGroup name="fundamental" assessments={groups.fundamental} />
@@ -198,44 +252,84 @@ export function ResearchBrief({ run }: { run: ResearchRunDetail }) {
         </div>
       </Card>
 
+      {groups.manager.length > 0 ? (
+        <Card title="综合研究主编复核记录" className="research-brief__row">
+          <AssessmentGroup name="manager" assessments={groups.manager} />
+        </Card>
+      ) : null}
+    </div>
+  )
+
+  const sourcesTab = (
+    <div className="brief-sources-tab">
       <Card
-        title="生成时保存的评分与证据"
-        className="research-brief__row"
+        title="公告与新闻时间线"
         extra={
-          snapshot ? (
-            <Button
-              aria-label="查看证据来源与引用关系"
-              icon={<span aria-hidden="true"><FileSearchOutlined /></span>}
-              onClick={() => setEvidenceOpen(true)}
-            >
-              查看证据来源与引用关系
+          <Space>
+            {snapshot ? (
+              <Button
+                size="small"
+                icon={<span aria-hidden="true"><FileSearchOutlined /></span>}
+                onClick={() => setEvidenceOpen(true)}
+              >
+                打开完整来源抽屉
+              </Button>
+            ) : null}
+            <Button type="link" size="small" onClick={() => setTimelineExpanded((value) => !value)}>
+              {timelineExpanded ? '收起' : '展开全部'}
             </Button>
-          ) : (
-            <Tag color="default">归档资料不可用</Tag>
-          )
+          </Space>
         }
       >
         {snapshot ? (
-          <>
-            {scoreItems.length > 0 ? (
-              <Descriptions column={4} size="small" items={scoreItems} />
-            ) : (
-              <Typography.Paragraph type="warning">生成时的评分资料未保存可展示字段。</Typography.Paragraph>
-            )}
-            {snapshot.data_gaps.length > 0 ? (
-              <Typography.Paragraph className="research-brief__gaps">生成时的数据缺口：{snapshot.data_gaps.join('；')}</Typography.Paragraph>
-            ) : null}
-            {snapshot.unresolved_source_ids.length > 0 ? (
-              <Typography.Paragraph type="warning">
-                <span>保存的证据资料不完整：{snapshot.unresolved_source_ids.join('、')}</span>
-                <span>。缺失不代表来源不存在或风险不存在。</span>
-              </Typography.Paragraph>
-            ) : null}
-          </>
+          <Timeline items={timelineExpanded ? snapshotTimeline(run, sources) : snapshotTimeline(run, sources).slice(0, 6)} />
         ) : (
-          <Typography.Paragraph type="warning">归档资料不可用：旧简报未保存评分或证据资料；系统不会用今天的数据回填。</Typography.Paragraph>
+          <Typography.Paragraph type="warning">归档资料不可用：旧简报未保存证据来源。</Typography.Paragraph>
         )}
       </Card>
+    </div>
+  )
+
+  return (
+    <section className="research-brief" aria-label="结构化研究简报">
+      <Card className="research-brief__hero" variant="borderless">
+        <div className="research-brief__hero-top">
+          <div>
+            <Space size={8} wrap>
+              <Tag color="green">研究简报</Tag>
+              <Tag color="blue">{exec.verdictTag}</Tag>
+            </Space>
+            <Typography.Title level={2}>{run.name} · {run.ts_code}</Typography.Title>
+            <Typography.Title level={4} className="research-brief__headline">{exec.headline}</Typography.Title>
+            <Typography.Text type="secondary" className="numeric">{formatDate(run.created_at)} · {run.model_name}</Typography.Text>
+          </div>
+          <Space orientation="vertical" align="end" size={4}>
+            {model.scorecard ? (
+              <Typography.Text className="research-brief__risk-level numeric">
+                评分 {model.scorecard.scoreText} · {model.scorecard.ratingLabel}
+              </Typography.Text>
+            ) : null}
+            <Typography.Text type="secondary">研究风险：{model.riskShortLabel}</Typography.Text>
+          </Space>
+        </div>
+        {exec.coreThesis.trim() !== exec.headline.trim() ? (
+          <Typography.Paragraph className="research-brief__summary">{exec.coreThesis}</Typography.Paragraph>
+        ) : null}
+      </Card>
+
+      <Tabs
+        className="research-brief__tabs"
+        defaultActiveKey="summary"
+        items={[
+          { key: 'summary', label: '核心研报', children: summaryTab },
+          { key: 'debate', label: '多空对抗与分析师', children: debateTab },
+          { key: 'sources', label: `证据与时间线（${model.sources.length}）`, children: sourcesTab },
+        ]}
+      />
+
+      <div className="research-brief__footer-disclaimer">
+        <Typography.Text className="research-brief__disclaimer">{model.disclaimer}</Typography.Text>
+      </div>
 
       <EvidenceDrawer
         open={evidenceOpen}
@@ -324,6 +418,10 @@ function ArchiveIndex({ onOpen }: { onOpen: (id: string) => void }) {
 function DirectBrief({ runId, onBack }: { runId: string; onBack: () => void }) {
   const queryClient = useQueryClient()
   const [previewOpen, setPreviewOpen] = useState(false)
+  const [exportOptions, setExportOptions] = useState<Required<Pick<HtmlReportOptions, 'includeDebate' | 'includeSources'>>>({
+    includeDebate: false,
+    includeSources: false,
+  })
   const detailQuery = useQuery({ queryKey: ['research-run', runId], queryFn: ({ signal }) => dataAdapter.getResearchRun(runId, signal), staleTime: Infinity })
   useEffect(() => {
     if (!detailQuery.data) return
@@ -337,37 +435,51 @@ function DirectBrief({ runId, onBack }: { runId: string; onBack: () => void }) {
   const run = detailQuery.data
   const handleHtmlDownload = () => {
     try {
-      downloadResearchHtml(run)
-      void message.success('HTML 研报已开始下载，双击即可离线阅读')
+      downloadResearchHtml(run, exportOptions)
+      const edition = exportOptions.includeDebate && exportOptions.includeSources
+        ? '完整版（含辩论与溯源）'
+        : exportOptions.includeDebate
+          ? '含辩论过程版'
+          : exportOptions.includeSources
+            ? '含证据溯源版'
+            : '精简阅读版'
+      void message.success(`已开始下载 HTML 研报（${edition}）`)
     } catch (error) {
       void message.error(error instanceof Error ? error.message : 'HTML 研报导出失败，请稍后重试')
     }
   }
-  const handlePdfDownload = () => {
-    try {
-      downloadResearchPdf(run, undefined, (error) => {
-        void message.error(error.message)
-      })
-      void message.info('已准备矢量打印视图，请在打印窗口中选择「另存为 PDF」')
-    } catch (error) {
-      void message.error(error instanceof Error ? error.message : 'PDF 导出失败，请稍后重试')
-    }
-  }
   return (
     <>
-      <Space wrap className="research-brief__toolbar">
-        <Button icon={<ArrowLeftOutlined />} onClick={onBack}>返回历史简报</Button>
-        <Button icon={<EyeOutlined />} onClick={() => setPreviewOpen(true)}>研报预览</Button>
-        <Button icon={<PrinterOutlined />} onClick={handlePdfDownload}>打印 / 导出 PDF</Button>
-        <Button type="primary" icon={<DownloadOutlined />} onClick={handleHtmlDownload}>导出 HTML 研报</Button>
-      </Space>
+      <div className="research-brief__toolbar-row">
+        <Space wrap className="research-brief__toolbar">
+          <Button icon={<ArrowLeftOutlined />} onClick={onBack}>返回历史简报</Button>
+          <Button icon={<EyeOutlined />} onClick={() => setPreviewOpen(true)}>研报预览</Button>
+          <Button type="primary" icon={<DownloadOutlined />} onClick={handleHtmlDownload}>导出 HTML 研报</Button>
+        </Space>
+        <Space wrap size={14} className="research-brief__export-options">
+          <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>导出补充项：</Typography.Text>
+          <Checkbox
+            checked={exportOptions.includeDebate}
+            onChange={(event) => setExportOptions((prev) => ({ ...prev, includeDebate: event.target.checked }))}
+          >
+            附带辩论过程
+          </Checkbox>
+          <Checkbox
+            checked={exportOptions.includeSources}
+            onChange={(event) => setExportOptions((prev) => ({ ...prev, includeSources: event.target.checked }))}
+          >
+            附带溯源证据
+          </Checkbox>
+        </Space>
+      </div>
       <ResearchBrief run={run} />
       <BriefReportPreviewModal
         open={previewOpen}
         run={run}
+        options={exportOptions}
+        onOptionsChange={setExportOptions}
         onClose={() => setPreviewOpen(false)}
         onDownloadHtml={handleHtmlDownload}
-        onPrintPdf={handlePdfDownload}
       />
     </>
   )

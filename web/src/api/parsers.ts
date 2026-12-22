@@ -151,8 +151,43 @@ export function isResearchRunDeletion(value: unknown): value is ResearchRunDelet
   return isRecord(value) && has(value, 'run_id', isString) && has(value, 'deleted', isBoolean)
 }
 
+function isBoundedString(maxLen: number) {
+  return (value: unknown): value is string =>
+    typeof value === 'string' && value.trim().length > 0 && Array.from(value).length <= maxLen
+}
+
+function isBoundedStringArray(maxItems: number) {
+  return (value: unknown): value is string[] =>
+    isStringArray(value) && value.length <= maxItems
+}
+
+function isBriefScenario(value: unknown): boolean {
+  return isRecord(value)
+    && has(value, 'label', isBoundedString(60))
+    && has(value, 'condition', isBoundedString(240))
+    && has(value, 'implication', isBoundedString(240))
+    && has(value, 'watch_metric', isBoundedString(160))
+}
+
+function isExecutiveBrief(value: unknown): boolean {
+  return value === null || (
+    isRecord(value)
+    && has(value, 'headline', isBoundedString(120))
+    && has(value, 'verdict_tag', isBoundedString(40))
+    && has(value, 'core_thesis', isBoundedString(1500))
+    && has(value, 'key_drivers', isBoundedStringArray(5))
+    && has(value, 'key_risks', isBoundedStringArray(5))
+    && Array.isArray(value.scenarios)
+    && value.scenarios.length <= 3
+    && value.scenarios.every(isBriefScenario)
+    && has(value, 'watch_checklist', isBoundedStringArray(5))
+    && optional(value, 'coverage_note', (item) => item === null || (isString(item) && Array.from(item).length <= 300))
+  )
+}
+
 export function isResearchRunDetail(value: unknown): value is ResearchRunDetail {
   if (!isResearchRunListItem(value) || !isRecord(value) || !(value.scorecard_id === null || isString(value.scorecard_id)) || !isRecord(value.brief) || !has(value.brief, 'final_summary', isString) || !has(value.brief, 'risk_level', isString) || !has(value.brief, 'evidence_completeness', isNumber) || !has(value.brief, 'action', isString) || !has(value.brief, 'generated_at', isString) || !has(value.brief, 'disclaimer', isString) || !isRecord(value.brief.event) || !Array.isArray(value.brief.assessments)) return false
+  if (!optional(value.brief, 'executive_brief', isExecutiveBrief)) return false
   const assessmentsValid = value.brief.assessments.every((item) => isRecord(item) && has(item, 'agent_name', isString) && has(item, 'stance', isString) && has(item, 'summary', isString) && has(item, 'claims', isStringArray) && has(item, 'evidence_ids', isStringArray) && has(item, 'uncertainties', isStringArray) && has(item, 'confidence', isNumber))
   if (!assessmentsValid) return false
   if (value.snapshot === null) return true

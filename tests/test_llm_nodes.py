@@ -3,10 +3,11 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
-from finscope.agents.llm_nodes import request_llm_assessment, request_llm_synthesis
+from finscope.agents.llm_nodes import make_llm_synthesis_node, request_llm_assessment, request_llm_synthesis
 from finscope.graph.errors import LLMOutputError, LLMRequestError
-from finscope.models import EventType, SourceReference, StockEvent
+from finscope.models import BriefScenario, EventType, ExecutiveBrief, SourceReference, StockEvent
 
 
 def _state():
@@ -352,7 +353,7 @@ def test_synthesis_isolates_bad_debate_verdict_on_final_retry_and_preserves_audi
     assert summary == "多头结论已核验，空头未形成有效反证。"
     assert assessment.agent_name == "llm_synthesizer"
     assert len(assessment.claim_evidence) == 1
-    assert verdict is not None and verdict.issues == []
+    assert verdict is None
     assert any("多空裁决引用未通过角色核验" in u for u in assessment.uncertainties)
 
 
@@ -370,3 +371,75 @@ def test_synthesis_still_rejects_forbidden_deterministic_override_keys() -> None
     )
     assert summary.startswith("证据不足，建议人工复核")
     assert "final_reason_code=schema_invalid" in assessment.uncertainties
+
+
+def _executive():
+    return {
+        "headline": "回款承压", "verdict_tag": "经营分化", "core_thesis": "应收增速高于营收。",
+        "scenarios": [{"label": "改善", "condition": "账期缩短", "implication": "现金增加", "watch_metric": "账期"}],
+    }
+
+
+def test_executive_model_limits():
+    data = _executive()
+    assert ExecutiveBrief(**data).coverage_note is None
+    for invalid in ({"key_drivers": ["a"] * 6}, {"headline": " "}, {"scenarios": data["scenarios"] * 4}):
+        with pytest.raises(ValidationError):
+            ExecutiveBrief.model_validate({**data, **invalid})
+    with pytest.raises(ValidationError):
+        BriefScenario.model_validate({**data["scenarios"][0], "watch_metric": "量" * 161})
+
+
+def test_manager_normalizes_executive_and_isolates_invalid_verdict():
+    from finscope.models import AgentAssessment
+
+    executive = dict(_executive(), headline=["题" * 140], key_drivers="营收增长", role="manager")
+    client = _Client({"final_summary": "回款承压", "executive_brief": executive, "debate_verdict": {"issues": 42}})
+    state = _state()
+    state["assessments"] = [AgentAssessment(
+        agent_name="bull_researcher", stance="support", summary="回款承压", claims=[],
+        evidence_ids=[], confidence=0.5, debate_round=1,
+    )]
+    update = make_llm_synthesis_node(client=client, model="test")(state)
+    assert len(client.calls) == 2
+    assert "FinScope 首席研究主编与综合裁决官" in client.calls[0]["messages"][0]["content"]
+    assert update["final_summary"] == "回款承压"
+    assert update.get("debate_verdict") is None
+    assert update["executive_brief"].headline == "题" * 120
+    assert update["executive_brief"].key_drivers == ["营收增长"]
+
+
+@pytest.mark.parametrize("key", [
+    "headline", "verdict_tag", "core_thesis", "key_drivers", "key_risks", "watch_checklist",
+    "coverage_note", "label", "condition", "implication", "watch_metric", "score", "rating", "hard_risk",
+])
+def test_manager_drops_unsafe_executive_only(key):
+    executive = _executive()
+    target = executive["scenarios"][0] if key in {"label", "condition", "implication", "watch_metric", "score"} else executive
+    target[key] = "立即买入" if key not in {"score", "rating", "hard_risk"} else 1
+    client = _Client({"final_summary": "回款承压", "executive_brief": executive})
+    update = make_llm_synthesis_node(client=client, model="test")(_state())
+    assert len(client.calls) == 2
+    assert update["final_summary"] == "回款承压"
+    assert update["executive_brief"] is None
+
+
+def test_executive_cannot_override_frozen_score():
+    from test_p3_narrative_validation import _state as frozen_state
+
+    executive = dict(_executive(), watch_checklist=["评分为99分。"])
+    client = _Client({"final_summary": "评分为72分。", "executive_brief": executive})
+    update = make_llm_synthesis_node(client=client, model="test")(frozen_state())
+    assert len(client.calls) == 2
+    assert update["final_summary"] == "评分为72分。"
+    assert update["executive_brief"] is None
+
+
+@pytest.mark.parametrize("implication", ["建议半仓", "目标价100元", "股价将上涨10%"])
+def test_scenario_rejects_trading_advice_and_predictions(implication):
+    executive = _executive()
+    executive["scenarios"][0]["implication"] = implication
+    client = _Client({"final_summary": "回款承压", "executive_brief": executive})
+    update = make_llm_synthesis_node(client=client, model="test")(_state())
+    assert update["executive_brief"] is None
+    assert update["final_summary"] == "回款承压"

@@ -8,6 +8,7 @@ from typing import NotRequired, TypedDict
 from finscope.models import (
     AgentAssessment,
     DebateVerdict,
+    ExecutiveBrief,
     ResearchBrief,
     RiskLevel,
     SourceReference,
@@ -27,6 +28,7 @@ class WorkflowState(TypedDict):
     debate_round: NotRequired[int]
     max_debate_rounds: NotRequired[int]
     debate_stopped_reason: NotRequired[str]
+    executive_brief: NotRequired[ExecutiveBrief | None]
     debate_verdict: NotRequired[DebateVerdict | None]
     brief: NotRequired[ResearchBrief]
 
@@ -39,6 +41,7 @@ class NodeUpdate(TypedDict, total=False):
     debate_round: int
     max_debate_rounds: int
     debate_stopped_reason: str
+    executive_brief: ExecutiveBrief | None
     debate_verdict: DebateVerdict | None
     brief: ResearchBrief
 

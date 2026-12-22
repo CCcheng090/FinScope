@@ -1,9 +1,11 @@
 import type {
   Assessment,
+  BriefScenario,
   ClaimEvidence,
   DebateRelation,
   DebateVerdict,
   DebateVerdictOutcome,
+  ExecutiveBrief,
   FrozenSnapshot,
   JsonRecord,
   ResearchRunDetail,
@@ -153,6 +155,25 @@ export interface BriefBulkMarketArchiveSummary {
   items: BriefSourceItem[]
 }
 
+export interface BriefScenarioView {
+  label: string
+  condition: string
+  implication: string
+  watchMetric: string
+}
+
+export interface BriefExecutiveView {
+  fromStructured: boolean
+  headline: string
+  verdictTag: string
+  coreThesis: string
+  keyDrivers: string[]
+  keyRisks: string[]
+  scenarios: BriefScenarioView[]
+  watchChecklist: string[]
+  coverageNote: string | null
+}
+
 export interface BriefReportModel {
   runId: string
   tsCode: string
@@ -162,12 +183,15 @@ export interface BriefReportModel {
   modelName: string
   snapshotState: string
   snapshotStateLabel: string
+  riskLevel: string
+  riskShortLabel: string
   riskLabel: string
   evidenceLabel: string
   evidenceCompletenessPct: number
   managerLabel: string
   managerWarning: boolean
   finalSummary: string
+  executive: BriefExecutiveView
   disclaimer: string
   hasSnapshot: boolean
   scorecard: BriefScorecardView | null
@@ -208,12 +232,12 @@ const AGENT_ALIASES: Record<string, CanonicalAgentName> = {
 }
 
 const AGENT_LABELS: Record<CanonicalAgentName, string> = {
-  manager: '综合研究经理 · 结论与分歧审阅',
-  bull: '多头阵营（Bull）',
-  bear: '空头风控（Bear）',
-  technical: '技术面分析师',
-  fundamental: '基本面分析师',
-  news: '公告与事件分析师',
+  manager: '综合研究主编 · 结论复核',
+  bull: '多头视角（Bull）',
+  bear: '空头视角（Bear）',
+  technical: '技术面分析',
+  fundamental: '基本面分析',
+  news: '公告与事件分析',
 }
 
 const FACTOR_LABELS: Record<string, string> = {
@@ -229,7 +253,7 @@ const FACTOR_ORDER = ['technical', 'fundamental', 'valuation', 'liquidity_positi
 
 const FACTOR_STATUS_LABELS: Record<string, string> = {
   available: '已覆盖',
-  missing: '数据缺失',
+  missing: '未覆盖',
   stale: '数据偏旧',
   not_covered: '未覆盖',
   invalid: '校验未通过',
@@ -255,8 +279,8 @@ const INDUSTRY_KIND_LABELS: Record<string, string> = {
 
 const SNAPSHOT_STATE_LABELS: Record<string, string> = {
   valid: '归档快照完整',
-  legacy_missing: '旧简报缺少归档快照',
-  invalid: '归档快照不可读',
+  legacy_missing: '历史简报（无快照）',
+  invalid: '归档快照异常',
 }
 
 const SOURCE_TYPE_LABELS: Record<string, string> = {
@@ -271,6 +295,13 @@ const SOURCE_TYPE_LABELS: Record<string, string> = {
   technical: '技术指标',
 }
 
+const RISK_SHORT_LABELS: Record<string, string> = {
+  low: '较低',
+  medium: '中等',
+  high: '较高',
+  critical: '偏高',
+}
+
 const RELATION_LABELS: Record<DebateRelation, string> = {
   open: '独立立论',
   rebut: '交叉反驳',
@@ -280,17 +311,19 @@ const RELATION_LABELS: Record<DebateRelation, string> = {
 }
 
 const VERDICT_META: Record<DebateVerdictOutcome, { label: string; tone: BriefVerdictIssueView['verdictTone'] }> = {
-  bull_stronger: { label: '多头证据更强', tone: 'bull' },
-  bear_stronger: { label: '空头证据更强', tone: 'bear' },
+  bull_stronger: { label: '多头论据占优', tone: 'bull' },
+  bear_stronger: { label: '空头风险占优', tone: 'bear' },
   balanced: { label: '多空势均力敌', tone: 'balanced' },
-  insufficient_evidence: { label: '证据不足待核验', tone: 'warning' },
+  insufficient_evidence: { label: '待进一步验证', tone: 'warning' },
 }
 
 const STOPPED_REASON_LABELS: Record<DebateVerdict['stopped_reason'], string> = {
-  max_rounds: '完成既定辩论轮次',
-  converged: '核心证据收敛，提前结束',
-  insufficient_upstream: '上游领域证据不足',
+  max_rounds: '完成既定轮次',
+  converged: '核心论据收敛',
+  insufficient_upstream: '部分维度待补齐',
 }
+
+const DEFAULT_DISCLAIMER = '本简报仅供研究参考，不构成任何投资建议或交易指引。'
 
 export function presentBriefText(value: string): string {
   return value
@@ -298,14 +331,14 @@ export function presentBriefText(value: string): string {
       /评级为\s*(strong_bull|bull|neutral|bear|strong_bear|strong_attention|moderate_attention|cautious_avoid|watch|avoid|moderate|strong)/gi,
       (_all, rating: string) => `评级为${normalizeRatingLabel(rating)}`,
     )
-    .replace(/stage=research_manager; reason_code=structured_output_invalid; attempts=2/g, '综合 Agent 连续两次未通过结构化校验。')
-    .replace(/final_reason_code=schema_invalid/g, '最终失败原因：返回字段不符合格式。')
-    .replace(/final_reason_code=token_truncated/g, '最终失败原因：模型输出超出单次长度上限被截断（系统已按推理模式与辩论轮次自动匹配上限，请重新生成）。')
-    .replace(/final_reason_code=json_invalid/g, '最终失败原因：返回内容不是有效 JSON。')
-    .replace(/final_reason_code=source_reference_invalid/g, '最终失败原因：来源引用不符合要求。')
-    .replace(/final_reason_code=claim_reference_invalid/g, '最终失败原因：前序结论引用不符合要求。')
-    .replace(/final_reason_code=narrative_invalid/g, '最终失败原因：结论内容触发安全限制。')
-    .replace(/final_reason_code=structured_contract_invalid/g, '最终失败原因：返回内容未满足结构化契约。')
+    .replace(/stage=research_manager; reason_code=structured_output_invalid; attempts=2/g, '综合摘要在生成时未通过结构化校验。')
+    .replace(/final_reason_code=schema_invalid/g, '原因：返回字段不符合格式。')
+    .replace(/final_reason_code=token_truncated/g, '原因：输出超出单次长度上限被截断，可重新生成。')
+    .replace(/final_reason_code=json_invalid/g, '原因：返回内容不是有效 JSON。')
+    .replace(/final_reason_code=source_reference_invalid/g, '原因：来源引用校验未通过。')
+    .replace(/final_reason_code=claim_reference_invalid/g, '原因：论点引用校验未通过。')
+    .replace(/final_reason_code=narrative_invalid/g, '原因：结论措辞触发合规拦截。')
+    .replace(/final_reason_code=structured_contract_invalid/g, '原因：返回内容未满足结构化契约。')
 }
 
 export function sanitizeControlChars(value: string): string {
@@ -339,9 +372,16 @@ export function safeReportBasename(run: Pick<ResearchRunDetail, 'ts_code' | 'run
 
 export function safeReportFilename(
   run: Pick<ResearchRunDetail, 'ts_code' | 'run_id'>,
-  extension: 'html' | 'pdf',
+  options?: { includeDebate?: boolean; includeSources?: boolean },
 ): string {
-  return `${safeReportBasename(run)}.${extension}`
+  const suffix = options?.includeDebate && options?.includeSources
+    ? '-full'
+    : options?.includeDebate
+      ? '-debate'
+      : options?.includeSources
+        ? '-sources'
+        : ''
+  return `${safeReportBasename(run)}${suffix}.html`
 }
 
 function asNumber(value: unknown): number | undefined {
@@ -376,6 +416,20 @@ function dedupeStrings(items: string[]): string[] {
     }
   }
   return result
+}
+
+function trimSentence(value: string, maxLen: number): string {
+  const normalized = sanitizeControlChars(value).replace(/\s+/g, ' ').trim()
+  if (normalized.length <= maxLen) return normalized
+  return `${normalized.slice(0, maxLen - 1).trimEnd()}…`
+}
+
+function firstSentence(value: string, maxLen = 64): string {
+  const normalized = sanitizeControlChars(value).replace(/\s+/g, ' ').trim()
+  if (!normalized) return ''
+  const parts = normalized.split(/[。！？!?]/)
+  const lead = (parts[0] ?? normalized).trim()
+  return trimSentence(lead || normalized, maxLen)
 }
 
 function extractTechnicalVotes(scorecard: JsonRecord): BriefTechnicalVotesView | null {
@@ -461,7 +515,7 @@ function buildScorecardView(snapshot: FrozenSnapshot, sourceRefMap: Map<string, 
     ?? (rawStyle && STYLE_LABELS[rawStyle])
     ?? policyVersion
     ?? rawStyle
-    ?? '未记录评分策略'
+    ?? '标准策略'
 
   const rawIndustryKind = asNonEmptyString(sc.industry_kind)
   const industryKindLabel = rawIndustryKind ? (INDUSTRY_KIND_LABELS[rawIndustryKind] ?? rawIndustryKind) : null
@@ -502,10 +556,10 @@ function buildScorecardView(snapshot: FrozenSnapshot, sourceRefMap: Map<string, 
 
   const hardRiskFlags = extractHardRiskFlags(sc, sourceRefMap)
   const hardRiskLabel = hardRiskTriggered === true
-    ? `已触发熔断${hardRiskFlags.length > 0 ? `（${hardRiskFlags.length} 项）` : ''}`
+    ? `已触发${hardRiskFlags.length > 0 ? `（${hardRiskFlags.length} 项）` : ''}`
     : hardRiskTriggered === false
-      ? '未触发（仅代表生成时核查范围）'
-      : '未覆盖（生成时未记录核查结果）'
+      ? '未触发'
+      : '未覆盖'
 
   const dataGaps = dedupeStrings([...snapshot.data_gaps, ...asStringArray(sc.data_gaps)])
   const riskNotCovered = dedupeStrings(asStringArray(sc.risk_not_covered))
@@ -602,9 +656,6 @@ function buildSourceList(run: ResearchRunDetail): {
   const featuredRaw: Source[] = []
   const bulkMarketRaw: Source[] = []
   for (const source of rawSources) {
-    // Keep all non-daily sources (announcements, news, financial, valuation, moneyflow) and
-    // any explicitly cited market records in the primary appendix; group uncited bulk daily bars
-    // so PDFs stay concise without dropping provenance.
     if (isBulkDailyMarketBar(source) && !citedIds.has(source.source_id) && rawSources.length > 20) {
       bulkMarketRaw.push(source)
     } else {
@@ -612,7 +663,6 @@ function buildSourceList(run: ResearchRunDetail): {
     }
   }
 
-  // Sort featured sources: cited first, then non-market before market, then newest first
   featuredRaw.sort((a, b) => {
     const aCited = citedIds.has(a.source_id) ? 0 : 1
     const bCited = citedIds.has(b.source_id) ? 0 : 1
@@ -731,9 +781,9 @@ function buildAssessmentView(
 }
 
 function roundMeta(roundNumber: number): { title: string; badge: string } {
-  if (roundNumber === 1) return { title: 'Round 1 · 并行独立立论', badge: '独立立论' }
-  if (roundNumber === 2) return { title: 'Round 2 · 交叉质询与正面回应', badge: '点名反驳' }
-  return { title: `Round ${roundNumber} · 深度再反驳`, badge: '深度交锋' }
+  if (roundNumber === 1) return { title: '第 1 轮 · 独立立论', badge: '独立立论' }
+  if (roundNumber === 2) return { title: '第 2 轮 · 交叉质询', badge: '交叉质询' }
+  return { title: `第 ${roundNumber} 轮 · 深度反驳`, badge: '深度交锋' }
 }
 
 function buildVerdictView(verdict: DebateVerdict | null | undefined): BriefVerdictView | null {
@@ -762,12 +812,12 @@ function buildVerdictView(verdict: DebateVerdict | null | undefined): BriefVerdi
 function buildTimeline(run: ResearchRunDetail, sources: BriefSourceItem[]): BriefTimelineItemView[] {
   const event = run.brief.event
   const eventTitle = asNonEmptyString(event.title) ?? asNonEmptyString(event.name) ?? '研究触发事件'
-  const eventDesc = asNonEmptyString(event.summary) ?? asNonEmptyString(event.description) ?? '研究快照生成事件'
+  const eventDesc = asNonEmptyString(event.summary) ?? asNonEmptyString(event.description) ?? '研究快照生成节点'
   const items: BriefTimelineItemView[] = [
     {
       title: sanitizeControlChars(eventTitle),
       timeText: formatDate(run.brief.generated_at),
-      meta: '研究生成节点',
+      meta: '归档节点',
       description: sanitizeControlChars(eventDesc),
       kind: 'event',
     },
@@ -786,8 +836,247 @@ function buildTimeline(run: ResearchRunDetail, sources: BriefSourceItem[]): Brie
   return items
 }
 
+function buildMergedCoverageNote(params: {
+  hasSnapshot: boolean
+  scorecard: BriefScorecardView | null
+  unresolvedSourceIds: string[]
+  modelCoverageNote: string | null
+}): string | null {
+  const { hasSnapshot, scorecard, unresolvedSourceIds, modelCoverageNote } = params
+  const parts: string[] = []
+  if (!hasSnapshot) {
+    parts.push('历史简报未保存评分与证据快照，未用当前数据回填')
+  } else if (scorecard) {
+    const uncoveredFactors = dedupeStrings(
+      scorecard.factors.filter((f) => !f.covered).map((f) => f.label),
+    )
+    if (uncoveredFactors.length > 0) parts.push(`未覆盖维度：${uncoveredFactors.join('、')}`)
+    if (scorecard.dataGaps.length > 0) parts.push(`数据缺口：${scorecard.dataGaps.join('；')}`)
+    if (scorecard.riskNotCovered.length > 0) parts.push(`未覆盖风控：${scorecard.riskNotCovered.join('、')}`)
+    if (unresolvedSourceIds.length > 0) {
+      parts.push(`未解析来源：${dedupeStrings(unresolvedSourceIds).join('、')}`)
+    }
+  }
+
+  const normalizedModelNote = modelCoverageNote ? sanitizeControlChars(presentBriefText(modelCoverageNote)).trim() : ''
+  if (normalizedModelNote) {
+    const combinedFrozen = parts.join('；')
+    if (!combinedFrozen.includes(normalizedModelNote)) {
+      parts.push(parts.length > 0 ? `模型备注：${normalizedModelNote}` : normalizedModelNote)
+    }
+  }
+  return parts.length > 0 ? parts.join('；') : null
+}
+
+function mapStructuredExecutive(
+  raw: ExecutiveBrief,
+  coverageContext: {
+    hasSnapshot: boolean
+    scorecard: BriefScorecardView | null
+    unresolvedSourceIds: string[]
+  },
+): BriefExecutiveView {
+  return {
+    fromStructured: true,
+    headline: sanitizeControlChars(presentBriefText(raw.headline)),
+    verdictTag: sanitizeControlChars(presentBriefText(raw.verdict_tag)),
+    coreThesis: sanitizeControlChars(presentBriefText(raw.core_thesis)),
+    keyDrivers: dedupeStrings(raw.key_drivers.map((item) => presentBriefText(item))),
+    keyRisks: dedupeStrings(raw.key_risks.map((item) => presentBriefText(item))),
+    scenarios: raw.scenarios.map((item: BriefScenario) => ({
+      label: sanitizeControlChars(presentBriefText(item.label)),
+      condition: sanitizeControlChars(presentBriefText(item.condition)),
+      implication: sanitizeControlChars(presentBriefText(item.implication)),
+      watchMetric: sanitizeControlChars(presentBriefText(item.watch_metric)),
+    })),
+    watchChecklist: dedupeStrings(raw.watch_checklist.map((item) => presentBriefText(item))),
+    coverageNote: buildMergedCoverageNote({
+      ...coverageContext,
+      modelCoverageNote: raw.coverage_note ?? null,
+    }),
+  }
+}
+
+function deriveFallbackExecutive(params: {
+  stockName: string
+  finalSummary: string
+  scorecard: BriefScorecardView | null
+  verdict: BriefVerdictView | null
+  debateRounds: BriefDebateRoundView[]
+  legacyBull: BriefAssessmentView[]
+  legacyBear: BriefAssessmentView[]
+  domainAssessments: {
+    technical: BriefAssessmentView[]
+    fundamental: BriefAssessmentView[]
+    news: BriefAssessmentView[]
+  }
+  unresolvedSourceIds: string[]
+  hasSnapshot: boolean
+}): BriefExecutiveView {
+  const {
+    stockName,
+    finalSummary,
+    scorecard,
+    verdict,
+    debateRounds,
+    legacyBull,
+    legacyBear,
+    domainAssessments,
+    unresolvedSourceIds,
+    hasSnapshot,
+  } = params
+
+  const isDegradedSummary =
+    /综合模型两次未能产生可核验的结构化结论|本次未生成模型结论/.test(finalSummary)
+
+  const bullList: BriefAssessmentView[] = debateRounds
+    .map((round) => round.bull)
+    .filter((item): item is BriefAssessmentView => item !== null)
+    .concat(legacyBull)
+  const bearList: BriefAssessmentView[] = debateRounds
+    .map((round) => round.bear)
+    .filter((item): item is BriefAssessmentView => item !== null)
+    .concat(legacyBear)
+
+  // Key drivers
+  const driverCandidates: string[] = []
+  if (verdict) driverCandidates.push(...verdict.consensusPoints)
+  for (const bull of bullList) {
+    for (const claim of bull.claims) driverCandidates.push(claim.claim)
+  }
+  if (driverCandidates.length === 0) {
+    for (const item of [...domainAssessments.technical, ...domainAssessments.fundamental]) {
+      if (item.claims[0]) driverCandidates.push(item.claims[0].claim)
+      else if (item.summary) driverCandidates.push(firstSentence(item.summary, 90))
+    }
+  }
+  const keyDrivers = dedupeStrings(driverCandidates).slice(0, 4).map((text) => trimSentence(text, 120))
+
+  // Key risks
+  const riskCandidates: string[] = []
+  if (scorecard) {
+    for (const flag of scorecard.hardRiskFlags) riskCandidates.push(`硬风险触发：${flag.label}`)
+  }
+  for (const bear of bearList) {
+    for (const claim of bear.claims) riskCandidates.push(claim.claim)
+  }
+  if (verdict) {
+    for (const issue of verdict.issues) {
+      if (issue.verdict === 'bear_stronger' || issue.verdict === 'insufficient_evidence') {
+        riskCandidates.push(`${issue.topic}：${issue.evidenceAssessment}`)
+      }
+    }
+  }
+  const keyRisks = dedupeStrings(riskCandidates).slice(0, 4).map((text) => trimSentence(text, 120))
+
+  // Scenarios
+  const scenarios: BriefScenarioView[] = []
+  if (verdict && verdict.issues.length > 0) {
+    for (const issue of verdict.issues.slice(0, 3)) {
+      scenarios.push({
+        label: trimSentence(issue.topic, 32),
+        condition: trimSentence(issue.resolutionCondition, 140),
+        implication: trimSentence(issue.evidenceAssessment, 140),
+        watchMetric: `围绕「${trimSentence(issue.topic, 24)}」的后续财报、公告与量价验证`,
+      })
+    }
+  } else {
+    const bullInvalidation = bullList.flatMap((b) => b.claims).find((c) => c.invalidationCondition)?.invalidationCondition
+    const bearInvalidation = bearList.flatMap((b) => b.claims).find((c) => c.invalidationCondition)?.invalidationCondition
+    if (bearInvalidation) {
+      scenarios.push({
+        label: '乐观演化 · 压制缓解',
+        condition: trimSentence(bearInvalidation, 140),
+        implication: '当前主要风险担忧得到实质缓解，多头逻辑有望获得验证。',
+        watchMetric: '定期财报与核心量价指标',
+      })
+    }
+    if (bullInvalidation) {
+      scenarios.push({
+        label: '偏弱演化 · 支撑失效',
+        condition: trimSentence(bullInvalidation, 140),
+        implication: '现有核心正向支撑条件被打破，需重新评估基本面或趋势结构。',
+        watchMetric: '关键均线、成交额与现金流变化',
+      })
+    }
+  }
+
+  // Watch checklist
+  const watchCandidates: string[] = []
+  if (verdict) watchCandidates.push(...verdict.keyWatchTriggers)
+  if (watchCandidates.length === 0) {
+    for (const scenario of scenarios) watchCandidates.push(scenario.condition)
+  }
+  const watchChecklist = dedupeStrings(watchCandidates).slice(0, 4).map((text) => trimSentence(text, 110))
+
+  // Headline & verdict tag
+  const ratingLabel = scorecard?.ratingLabel ?? '待评'
+  const scorePart = scorecard?.score !== null && scorecard?.score !== undefined ? `${scorecard.scoreText} 分` : null
+  let headline: string
+  if (!isDegradedSummary && finalSummary) {
+    headline = firstSentence(finalSummary, 48)
+  } else if (scorePart && scorecard) {
+    const topFactor = scorecard.factors
+      .filter((f) => f.covered && f.score !== null)
+      .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))[0]
+    const lowFactor = scorecard.factors
+      .filter((f) => f.covered && f.score !== null)
+      .sort((a, b) => (a.score ?? 0) - (b.score ?? 0))[0]
+    if (topFactor && lowFactor && topFactor.key !== lowFactor.key) {
+      headline = `综合评级${ratingLabel}（${scorePart}），${topFactor.label}相对占优，${lowFactor.label}承压`
+    } else {
+      headline = `${stockName}综合评级${ratingLabel}（${scorePart}），多空逻辑分化待验证`
+    }
+  } else {
+    headline = `${stockName}阶段研究摘要`
+  }
+
+  const verdictTag = scorecard?.hardRiskTriggered
+    ? '硬风险警示'
+    : scorecard
+      ? `${ratingLabel}${scorecard.score !== null ? ` · ${scorecard.scoreText}分` : ''}`
+      : '历史归档摘要'
+
+  // Core thesis
+  let coreThesis = finalSummary
+  if (isDegradedSummary) {
+    const domainSnippets: string[] = []
+    if (domainAssessments.technical[0]?.summary) {
+      domainSnippets.push(`技术面：${firstSentence(domainAssessments.technical[0].summary, 110)}。`)
+    }
+    if (domainAssessments.fundamental[0]?.summary) {
+      domainSnippets.push(`基本面：${firstSentence(domainAssessments.fundamental[0].summary, 110)}。`)
+    }
+    if (domainAssessments.news[0]?.summary) {
+      domainSnippets.push(`事件面：${firstSentence(domainAssessments.news[0].summary, 110)}。`)
+    }
+    if (domainSnippets.length > 0) {
+      coreThesis = domainSnippets.join('\n')
+    }
+  }
+
+  const coverageNote = buildMergedCoverageNote({
+    hasSnapshot,
+    scorecard,
+    unresolvedSourceIds,
+    modelCoverageNote: null,
+  })
+
+  return {
+    fromStructured: false,
+    headline,
+    verdictTag,
+    coreThesis,
+    keyDrivers,
+    keyRisks,
+    scenarios,
+    watchChecklist,
+    coverageNote,
+  }
+}
+
 /**
- * Projects immutable archived DTO facts into a clean Chinese report model.
+ * Projects immutable archived DTO facts into a reader-first Chinese report model.
  * Internal prompts, prompt_version, and thought chains are deliberately excluded.
  */
 export function buildBriefReportModel(run: ResearchRunDetail): BriefReportModel {
@@ -872,25 +1161,53 @@ export function buildBriefReportModel(run: ResearchRunDetail): BriefReportModel 
     news: rawGroups.news.map((item) => buildAssessmentView(item, 'news', claimLookup, sourceRefMap)),
   }
 
+  const stockName = sanitizeControlChars(run.name || '未命名标的')
+  const finalSummary = sanitizeControlChars(presentBriefText(run.brief.final_summary))
+  const scorecard = run.snapshot ? buildScorecardView(run.snapshot, sourceRefMap) : null
+  const verdict = buildVerdictView(run.brief.debate_verdict)
+  const unresolvedSourceIds = run.snapshot ? [...run.snapshot.unresolved_source_ids] : []
+
+  const executive = run.brief.executive_brief
+    ? mapStructuredExecutive(run.brief.executive_brief, {
+        hasSnapshot: run.snapshot !== null,
+        scorecard,
+        unresolvedSourceIds,
+      })
+    : deriveFallbackExecutive({
+        stockName,
+        finalSummary,
+        scorecard,
+        verdict,
+        debateRounds,
+        legacyBull,
+        legacyBear,
+        domainAssessments,
+        unresolvedSourceIds,
+        hasSnapshot: run.snapshot !== null,
+      })
+
   return {
     runId: run.run_id,
     tsCode: sanitizeControlChars(run.ts_code),
-    stockName: sanitizeControlChars(run.name || '未命名标的'),
+    stockName,
     createdAtText: formatDate(run.created_at),
     generatedAtText: formatDate(run.brief.generated_at),
     modelName: sanitizeControlChars(run.model_name),
     snapshotState: run.snapshot_state,
     snapshotStateLabel: SNAPSHOT_STATE_LABELS[run.snapshot_state] ?? '归档状态未知',
+    riskLevel: run.brief.risk_level,
+    riskShortLabel: RISK_SHORT_LABELS[run.brief.risk_level] ?? run.brief.risk_level,
     riskLabel: status.riskLabel,
     evidenceLabel: status.evidenceLabel,
     evidenceCompletenessPct: Math.round(run.brief.evidence_completeness * 100),
     managerLabel: status.managerLabel,
     managerWarning: status.managerTone === 'warning',
-    finalSummary: sanitizeControlChars(presentBriefText(run.brief.final_summary)),
-    disclaimer: sanitizeControlChars(run.brief.disclaimer || '仅用于研究辅助，不构成任何投资建议。'),
+    finalSummary,
+    executive,
+    disclaimer: sanitizeControlChars(run.brief.disclaimer || DEFAULT_DISCLAIMER),
     hasSnapshot: run.snapshot !== null,
-    scorecard: run.snapshot ? buildScorecardView(run.snapshot, sourceRefMap) : null,
-    verdict: buildVerdictView(run.brief.debate_verdict),
+    scorecard,
+    verdict,
     hasAdversarialDebate,
     debateRounds,
     legacyBull,
@@ -901,7 +1218,7 @@ export function buildBriefReportModel(run: ResearchRunDetail): BriefReportModel 
     sources,
     bulkMarketArchive,
     totalSourceCount,
-    unresolvedSourceIds: run.snapshot ? [...run.snapshot.unresolved_source_ids] : [],
+    unresolvedSourceIds,
     snapshotDataGaps: run.snapshot ? dedupeStrings(run.snapshot.data_gaps) : [],
   }
 }

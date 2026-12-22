@@ -14,6 +14,7 @@ from finscope.graph.validation import validate_evidence_chain
 from finscope.models import (
     AgentAssessment,
     DebateVerdict,
+    ExecutiveBrief,
     ResearchBrief,
     RiskLevel,
     SourceReference,
@@ -39,6 +40,7 @@ class LiveWorkflowState(TypedDict):
     max_debate_rounds: NotRequired[int]
     debate_stopped_reason: NotRequired[str]
     debate_continue: NotRequired[bool]
+    executive_brief: NotRequired[ExecutiveBrief | None]
     debate_verdict: NotRequired[DebateVerdict | None]
     brief: NotRequired[ResearchBrief]
 

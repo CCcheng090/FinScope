@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from finscope.data.models import DailyBar, Security
-from finscope.models import AgentAssessment, ClaimEvidence, ResearchBrief, SourceReference
+from finscope.models import AgentAssessment, ClaimEvidence, ExecutiveBrief, ResearchBrief, SourceReference
 from finscope.research import AttentionRating, IndustryKind, ResearchScorecard, ResearchStyle
 from finscope.services.scorecard_research import build_scorecard_research_context
 from finscope.services.technical_research_facts import MoneyFlowCollection, build_technical_research_evidence
@@ -14,7 +14,7 @@ from finscope.services.technical_research_facts import MoneyFlowCollection, buil
 NOW = datetime(2026, 7, 25, 18, 0)
 
 
-def _archive(repository, *, source_url: str | None = None, technical_evidence=None) -> str:
+def _archive(repository, *, source_url: str | None = None, technical_evidence=None, executive=None) -> str:
     source = SourceReference(
         source_id="market-1", source_type="market", title="冻结行情", published_at=NOW, url=source_url,
     )
@@ -30,6 +30,7 @@ def _archive(repository, *, source_url: str | None = None, technical_evidence=No
         repository, card, "贵州茅台", technical_evidence=technical_evidence,
     )
     brief = ResearchBrief(
+        executive_brief=executive,
         brief_id="brief-api", event=context.event, final_summary="冻结结论", risk_level="medium",
         evidence_completeness=1, action="review", assessments=[
             AgentAssessment(
@@ -71,6 +72,7 @@ def test_research_history_and_notifications_are_local_read_only(api_client, api_
     assert history.status_code == detail.status_code == notifications.status_code == scan.status_code == 200
     assert history.json()["data"]["items"][0]["run_id"] == run_id
     assert history.json()["data"]["items"][0]["name"] == "贵州茅台"
+    assert detail.json()["data"]["brief"]["executive_brief"] is None
     assert detail.json()["data"]["name"] == "贵州茅台"
     assert detail.json()["data"]["snapshot_state"] == "valid"
     assert detail.json()["data"]["snapshot"]["scorecard"]["score"] == 50.0
@@ -150,3 +152,16 @@ def test_deleting_one_research_archive_preserves_other_archives_and_market_cache
 
 def test_deleting_unknown_research_archive_returns_not_found(api_client) -> None:
     assert api_client.delete("/api/v1/research-runs/missing-run").status_code == 404
+
+
+def test_archive_returns_frozen_executive_brief(api_client, api_repository) -> None:
+    executive = ExecutiveBrief(
+        headline="回款承压", verdict_tag="经营分化", core_thesis="应收增速高于营收。",
+        key_drivers=["营收增长"], key_risks=["应收增加"], watch_checklist=["经营现金流"],
+        scenarios=[{"label": "回款改善", "condition": "账期缩短", "implication": "现金增加", "watch_metric": "账期"}],
+        coverage_note="估值未覆盖",
+    )
+    run_id = _archive(api_repository, executive=executive)
+    response = api_client.get(f"/api/v1/research-runs/{run_id}")
+    assert response.status_code == 200
+    assert response.json()["data"]["brief"]["executive_brief"] == executive.model_dump(mode="json")

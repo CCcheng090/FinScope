@@ -14,13 +14,46 @@ const richRun: ResearchRunDetail = {
   created_at: '2026-12-18T16:30:00',
   snapshot_state: 'valid',
   brief: {
-    final_summary: '评级为 strong_bull，基本面现金流稳健且技术面呈多头排列，但需关注批价波动与估值分位。',
+    final_summary: '评级为 strong_bull，基本面现金流稳健且技术面呈多头排列，短期关注批价与旺季动销验证。',
     risk_level: 'medium',
     evidence_completeness: 0.86,
     action: 'review',
     generated_at: '2026-12-18T16:30:00',
-    disclaimer: '仅用于研究辅助，不构成任何投资建议。',
+    disclaimer: '本简报仅供研究参考，不构成任何投资建议或交易指引。',
     event: { title: '主动发起深度研究', summary: '多空 2 轮对抗辩论' },
+    executive_brief: {
+      headline: '现金流与高分红筑底，旺季批价是下一阶段核心风向标',
+      verdict_tag: '基本面稳健 · 观察批价',
+      core_thesis: '公司盈利质量与现金流仍居行业前列，近一期营收同比 +12.5%、ROE 保持 30% 以上，叠加未来三年 75% 分红底线形成估值锚。\n当前核心分歧集中在高端酒渠道批价节奏与终端动销弹性，技术面均线偏多但仍需业绩窗口验证。',
+      key_drivers: [
+        '近一期财报营收同比 +12.5%，ROE 维持 30% 以上，现金流充沛',
+        '未来三年现金分红率不低于 75%，股息回报提供较强防御底线',
+        '技术面 26 项指标 18 项偏多，20 日均额保持 48.5 亿元高流动性',
+      ],
+      key_risks: [
+        '宏观消费复苏斜率偏缓可能压制高端白酒批价弹性',
+        '若单季增速换挡，高分红难以完全对冲估值中枢波动',
+      ],
+      scenarios: [
+        {
+          label: '旺季动销回暖',
+          condition: '连续 4 周飞天批价企稳回升且季报合同负债环比增加',
+          implication: '盈利增速预期稳固，估值中枢具备向上修复基础。',
+          watch_metric: '飞天批价周度走势与季报合同负债',
+        },
+        {
+          label: '渠道去库延续',
+          condition: '批价持续走弱且单季营收增速回落至个位数',
+          implication: '市场将转向防御定价，短期股价波动加大。',
+          watch_metric: '渠道库存周转与单季营收同比',
+        },
+      ],
+      watch_checklist: [
+        '跟踪春节前飞天批价与核心经销商回款进度',
+        '复核下一期定期报告的合同负债与经营现金流净额',
+      ],
+      coverage_note: '暂缺低波回撤因子与股权质押明细',
+    },
     debate_verdict: {
       rounds_completed: 2,
       stopped_reason: 'converged',
@@ -163,6 +196,8 @@ const richRun: ResearchRunDetail = {
       },
       factor_details: {
         technical: {
+          weight: 40,
+          contribution: 32.8,
           osc_bull: 5,
           osc_neutral: 5,
           osc_bear: 1,
@@ -212,50 +247,92 @@ const richRun: ResearchRunDetail = {
   },
 }
 
-describe('briefReportModel & htmlReport', () => {
-  it('renders structured Chinese HTML without [object Object], escaped backslashes, raw slugs, or prompt_version', () => {
+describe('briefReportModel & interactive htmlReport v2', () => {
+  it('renders a concise reader-first HTML report by default without debate logs, source table, or repetitive boilerplate', () => {
     const model = buildBriefReportModel(richRun)
+    expect(model.executive.fromStructured).toBe(true)
     expect(model.scorecard?.ratingLabel).toBe('强烈看多')
+    expect(model.scorecard?.hardRiskLabel).toBe('未触发')
     expect(model.scorecard?.factors.find((item) => item.key === 'risk_lowvol')?.scoreText).toBe('未覆盖')
     expect(model.sources.find((item) => item.sourceId === 'src-fin-1')?.url).toMatch(/^https:\/\//)
     expect(model.sources.find((item) => item.sourceId === 'src-ann-1')?.url).toBeNull()
 
     const html = renderResearchHtmlDocument(richRun)
 
-    // No raw object dumps, backslash clutter, raw English agent/rating slugs, or internal prompt_version
+    // Clean reader-first executive sections
+    expect(html).toContain('贵州茅台')
+    expect(html).toContain('600519.SH')
+    expect(html).toContain('现金流与高分红筑底，旺季批价是下一阶段核心风向标')
+    expect(html).toContain('基本面稳健 · 观察批价')
+    expect(html).toContain('核心看点 vs 主要风险')
+    expect(html).toContain('情景推演与跟踪清单')
+    expect(html).toContain('旺季动销回暖')
+    expect(html).toContain('后续跟踪清单（可点击勾选）')
+    expect(html).toContain('技术指标多空投票分布')
+    expect(html).toContain('看多 18')
+    expect(html).toContain('未覆盖')
+    expect(html).toContain('暂缺低波回撤因子与股权质押明细')
+    expect(html).toContain('本简报仅供研究参考，不构成任何投资建议或交易指引。')
+
+    // Default concise edition omits debate panel and source table
+    expect(html).not.toContain('data-tab-panel="debate"')
+    expect(html).not.toContain('data-tab-panel="sources"')
+    expect(html).not.toContain('仅代表生成时核查范围')
+    expect(html).not.toContain('缺失不代表来源不存在或风险不存在')
+
+    // Zero raw dumps, slugs, or prompt leaks
     expect(html).not.toContain('[object Object]')
     expect(html).not.toContain('600519\\.SH')
     expect(html).not.toContain('strong_bull')
     expect(html).not.toContain('bull_researcher')
     expect(html).not.toContain('technical_analyst')
     expect(html).not.toContain('debate-v3-r2@secret-prompt-tag')
-    expect(html).not.toContain('<script')
-
-    // Rich Chinese structure present
-    expect(html).toContain('贵州茅台')
-    expect(html).toContain('600519.SH')
-    expect(html).toContain('评级为强烈看多')
-    expect(html).toContain('中线防追高均衡')
-    expect(html).toContain('技术指标多空投票分布')
-    expect(html).toContain('看多 18')
-    expect(html).toContain('低波回撤')
-    expect(html).toContain('未覆盖')
-    expect(html).toContain('股权质押明细')
-    expect(html).toContain('src-missing-9')
-    expect(html).toContain('缺失不代表来源不存在或风险不存在')
-    expect(html).toContain('裁判分议题裁决与盯盘清单')
-    expect(html).toContain('多空势均力敌')
-    expect(html).toContain('Round 1 · 并行独立立论')
-    expect(html).toContain('交叉反驳')
-    const finRef = model.sources.find((item) => item.sourceId === 'src-fin-1')?.refCode
-    expect(finRef).toBeTruthy()
-    expect(html).toContain(`href="#source-${finRef}"`)
-    expect(html).toContain('https://www.cninfo.com.cn/new/disclosure/detail?stockCode=600519')
-    expect(html).not.toContain('javascript:alert(1)')
-    expect(html).toContain('@media print')
   })
 
-  it('escapes hostile HTML/XSS payloads and builds path-safe filenames', () => {
+  it('includes interactive debate and searchable source tabs only when requested', () => {
+    const model = buildBriefReportModel(richRun)
+    const finRef = model.sources.find((item) => item.sourceId === 'src-fin-1')?.refCode
+    expect(finRef).toBeTruthy()
+
+    const fullHtml = renderResearchHtmlDocument(richRun, {
+      includeDebate: true,
+      includeSources: true,
+    })
+
+    expect(fullHtml).toContain('data-tab-panel="debate"')
+    expect(fullHtml).toContain('data-tab-panel="sources"')
+    expect(fullHtml).toContain('裁判分议题裁决')
+    expect(fullHtml).toContain('第 1 轮 · 独立立论')
+    expect(fullHtml).toContain('交叉反驳')
+    expect(fullHtml).toContain('可溯源证据库')
+    expect(fullHtml).toContain('data-source-search="true"')
+    expect(fullHtml).toContain(`data-jump-source="${finRef}"`)
+    expect(fullHtml).toContain('https://www.cninfo.com.cn/new/disclosure/detail?stockCode=600519')
+    expect(fullHtml).not.toContain('javascript:alert(1)')
+    expect(fullHtml).toContain('src-missing-9')
+  })
+
+  it('gracefully derives readable summary for legacy archives without executive_brief or degraded manager output', () => {
+    const degradedLegacy: ResearchRunDetail = {
+      ...richRun,
+      brief: {
+        ...richRun.brief,
+        executive_brief: null,
+        final_summary: '证据不足，建议人工复核。综合模型两次未能产生可核验的结构化结论；本次未生成模型结论。',
+      },
+    }
+
+    const model = buildBriefReportModel(degradedLegacy)
+    expect(model.executive.fromStructured).toBe(false)
+    expect(model.executive.headline).not.toContain('综合模型两次未能产生')
+    expect(model.executive.headline).toContain('强烈看多')
+    expect(model.executive.keyDrivers.length).toBeGreaterThan(0)
+    expect(model.executive.keyRisks.length).toBeGreaterThan(0)
+    expect(model.executive.scenarios.length).toBeGreaterThan(0)
+    expect(model.executive.coreThesis).toContain('技术面：')
+  })
+
+  it('escapes hostile HTML/XSS payloads and builds path-safe edition filenames', () => {
     const hostile: ResearchRunDetail = {
       ...richRun,
       ts_code: '../../<script>alert(1)</script>',
@@ -264,40 +341,33 @@ describe('briefReportModel & htmlReport', () => {
       model_name: '<b>bad</b>',
       brief: {
         ...richRun.brief,
-        final_summary: '结论 <script>window.pwned=1</script> & "引号"',
+        executive_brief: {
+          ...richRun.brief.executive_brief!,
+          headline: '标题 <script>window.pwned=1</script>',
+          core_thesis: '正文 <img src=x onerror=alert(2)> & "引号"',
+        },
       },
     }
 
-    const html = renderResearchHtmlDocument(hostile)
+    const html = renderResearchHtmlDocument(hostile, { includeDebate: true, includeSources: true })
     expect(html).not.toContain('<script>alert(1)</script>')
     expect(html).not.toContain('<script>window.pwned=1</script>')
     expect(html).not.toContain('<img src=x onerror=alert(1)>')
+    expect(html).not.toContain('<img src=x onerror=alert(2)>')
     expect(html).toContain('&lt;script&gt;window.pwned=1&lt;/script&gt;')
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;')
 
-    const filename = safeReportFilename(hostile, 'html')
-    expect(filename).toMatch(/^finscope-[A-Za-z0-9_-]+\.html$/)
-    expect(filename).not.toContain('..')
-    expect(filename).not.toContain('/')
-    expect(filename).not.toContain('\\')
+    expect(safeReportFilename(hostile)).toMatch(/^finscope-[A-Za-z0-9_-]+\.html$/)
+    expect(safeReportFilename(hostile, { includeDebate: true, includeSources: true })).toMatch(/^finscope-[A-Za-z0-9_-]+-full\.html$/)
+    expect(safeReportFilename(hostile)).not.toContain('..')
+    expect(safeReportFilename(hostile)).not.toContain('/')
+    expect(safeReportFilename(hostile)).not.toContain('\\')
   })
 
-  it('explicitly labels legacy briefs with null snapshots as unavailable without fabricating data', () => {
-    const legacy: ResearchRunDetail = {
-      ...richRun,
-      snapshot_state: 'legacy_missing',
-      snapshot: null,
-    }
-    const html = renderResearchHtmlDocument(legacy)
-    expect(html).toContain('归档资料不可用')
-    expect(html).toContain('不会使用当前行情或最新财报回填历史简报')
-    expect(html).toContain('未覆盖')
-  })
-
-  it('downloads a UTF-8 HTML file and revokes object URL without external requests', () => {
+  it('downloads UTF-8 HTML with edition suffix and revokes object URL without external requests', () => {
     const click = vi.fn()
     const anchor = { href: '', download: '', click } as unknown as HTMLAnchorElement
-    const createObjectURL = vi.fn(() => 'blob:finscope-html-1')
+    const createObjectURL = vi.fn(() => 'blob:finscope-html-v2')
     const revokeObjectURL = vi.fn()
     const env: HtmlDownloadEnvironment = {
       createObjectURL,
@@ -306,17 +376,19 @@ describe('briefReportModel & htmlReport', () => {
     }
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
 
-    const filename = downloadResearchHtml(richRun, env)
-
-    expect(filename).toBe('finscope-600519_SH-run-rich-2026.html')
+    const conciseName = downloadResearchHtml(richRun, {}, env)
+    expect(conciseName).toBe('finscope-600519_SH-run-rich-2026.html')
     expect(anchor.download).toBe('finscope-600519_SH-run-rich-2026.html')
-    expect(anchor.href).toBe('blob:finscope-html-1')
-    expect(click).toHaveBeenCalledOnce()
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:finscope-html-1')
+
+    const fullName = downloadResearchHtml(richRun, { includeDebate: true, includeSources: true }, env)
+    expect(fullName).toBe('finscope-600519_SH-run-rich-2026-full.html')
+    expect(click).toHaveBeenCalledTimes(2)
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:finscope-html-v2')
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 
-  it('collapses uncited bulk daily market bars, omits duplicate event_analysis scaffold, and shows factor weights', () => {
+  it('collapses uncited bulk daily bars, omits duplicate event_analysis scaffold, and compacts long ID runs', () => {
+    const repeatedIds = Array.from({ length: 12 }, (_, idx) => `tushare-daily-600121.SH-202607${String(idx + 10).padStart(2, '0')}`).join('、')
     const bulkSources: Record<string, { source_id: string; source_type: string; title: string; published_at: string; excerpt: string }> = {
       'src-ann-1': {
         source_id: 'src-ann-1',
@@ -324,6 +396,13 @@ describe('briefReportModel & htmlReport', () => {
         title: '三季报公告',
         published_at: '2026-10-30T08:00:00',
         excerpt: '归母净利润同比增长',
+      },
+      'derived-scorecard-1': {
+        source_id: 'derived-scorecard-1',
+        source_type: 'financial',
+        title: '确定性关注评分 600121.SH',
+        published_at: '2026-12-14T00:00:00',
+        excerpt: `technical：来源 ${repeatedIds}，权重 40`,
       },
       'tushare-daily-600121.SH-20261214': {
         source_id: 'tushare-daily-600121.SH-20261214',
@@ -393,41 +472,69 @@ describe('briefReportModel & htmlReport', () => {
     }
 
     const model = buildBriefReportModel(realisticRun)
-    expect(model.totalSourceCount).toBe(37)
-    expect(model.sources).toHaveLength(2)
+    expect(model.totalSourceCount).toBe(38)
+    expect(model.sources).toHaveLength(3)
     expect(model.bulkMarketArchive?.count).toBe(35)
     expect(model.domainAssessments.news).toHaveLength(1)
-    expect(model.domainAssessments.news[0].summary).toContain('三季报显示主营稳健')
 
-    const html = renderResearchHtmlDocument(realisticRun)
-    expect(html).toContain('批量历史日线行情归档摘要')
-    expect(html).toContain('核心引用证据 2 条')
-    expect(html).toContain('归档总来源 37 条')
-    expect(html).toContain('权重 / 贡献')
-    expect(html).toContain('40% / +28.4')
+    const html = renderResearchHtmlDocument(realisticRun, { includeDebate: true, includeSources: true })
+    expect(html).toContain('历史日线批量归档')
+    expect(html).toContain('tushare-daily-600121.SH-20260710 … tushare-daily-600121.SH-20260721（共 12 条日线来源）')
+    expect(html).not.toContain('tushare-daily-600121.SH-20260715')
     expect(html).not.toContain('触发评分卡研究请求监控规则')
   })
 
-  it('compacts long runs of daily source IDs inside derived scorecard excerpts while keeping bounds', () => {
-    const repeatedIds = Array.from({ length: 12 }, (_, idx) => `tushare-daily-600121.SH-202607${String(idx + 10).padStart(2, '0')}`).join('、')
-    const runWithScorecardSource: ResearchRunDetail = {
-      ...richRun,
-      snapshot: {
-        ...richRun.snapshot!,
-        sources: {
-          'derived-scorecard-1': {
-            source_id: 'derived-scorecard-1',
-            source_type: 'financial',
-            title: '确定性关注评分 600121.SH',
-            published_at: '2026-12-14T00:00:00',
-            excerpt: `technical：来源 ${repeatedIds}，权重 40`,
-          },
-        },
+  it('never drops or truncates frozen data_gaps, risk_not_covered, or unresolved sources in new or legacy reports', () => {
+    const fourUncoveredRisks = ['ST/退市风险', '股权质押明细', '大股东减持计划', '重大诉讼与仲裁']
+    const fiveGaps = ['缺口一', '缺口二', '缺口三', '缺口四', '缺口五']
+    const fourUnresolved = ['miss-1', 'miss-2', 'miss-3', 'miss-4']
+    const baseSnapshot = {
+      ...richRun.snapshot!,
+      scorecard: {
+        ...richRun.snapshot!.scorecard,
+        data_gaps: fiveGaps,
+        risk_not_covered: fourUncoveredRisks,
       },
+      data_gaps: ['快照缺口六'],
+      unresolved_source_ids: fourUnresolved,
     }
 
-    const html = renderResearchHtmlDocument(runWithScorecardSource)
-    expect(html).toContain('tushare-daily-600121.SH-20260710 … tushare-daily-600121.SH-20260721（共 12 条日线来源）')
-    expect(html).not.toContain('tushare-daily-600121.SH-20260715')
+    // 1. Structured executive_brief with a short model coverage_note must still preserve all frozen gaps/risks
+    const newRunWithShortNote: ResearchRunDetail = {
+      ...richRun,
+      brief: {
+        ...richRun.brief,
+        executive_brief: {
+          ...richRun.brief.executive_brief!,
+          coverage_note: '模型补充说明：渠道动销为高频口径',
+        },
+      },
+      snapshot: baseSnapshot,
+    }
+    const newHtml = renderResearchHtmlDocument(newRunWithShortNote)
+    for (const item of [...fourUncoveredRisks, ...fiveGaps, '快照缺口六', ...fourUnresolved]) {
+      expect(newHtml).toContain(item)
+    }
+    expect(newHtml).toContain('模型补充说明：渠道动销为高频口径')
+
+    // 2. Legacy brief without executive_brief must also preserve all frozen gaps/risks without truncation
+    const legacyRun: ResearchRunDetail = {
+      ...richRun,
+      brief: { ...richRun.brief, executive_brief: null },
+      snapshot: baseSnapshot,
+    }
+    const legacyHtml = renderResearchHtmlDocument(legacyRun)
+    for (const item of [...fourUncoveredRisks, ...fiveGaps, '快照缺口六', ...fourUnresolved]) {
+      expect(legacyHtml).toContain(item)
+    }
+
+    // 3. Sources-only export (includeSources=true, includeDebate=false) includes manager citation anchors in thesis
+    const sourcesOnlyHtml = renderResearchHtmlDocument(richRun, { includeDebate: false, includeSources: true })
+    expect(sourcesOnlyHtml).toContain('核心引用依据：')
+    expect(sourcesOnlyHtml).toContain('data-jump-source="S')
+
+    // 4. Legacy brief with null snapshot keeps #sec-quant anchor for navigation
+    const noSnapshotHtml = renderResearchHtmlDocument({ ...richRun, snapshot: null })
+    expect(noSnapshotHtml).toContain('id="sec-quant"')
   })
 })

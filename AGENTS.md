@@ -77,3 +77,29 @@ docker compose ps
 - **缺失即"未覆盖"**：没有数据必须如实显示"未覆盖"，严禁当作无风险或低风险；"未发现已验证硬风险"不等于"无风险"。
 - **读写边界**：GET 请求只读 SQLite 或冻结归档，不触发外部 Provider、LLM 或扫描；强制刷新、生成简报、缓存扫描只允许由显式 POST 触发。
 - **解释器隔离**：所有 Python/pip/pytest/uvicorn 命令统一走 `.venv\Scripts\`。
+
+## 多 Agent 协作规范（Orca + Antigravity + Codex）
+
+### 角色与目录归属
+
+| 角色 | 默认负责范围 | 典型产出 |
+| --- | --- | --- |
+| Antigravity (`agy`) | 需求澄清、架构与 Spec、`web/` 前端与交互、`docs/` 文档、浏览器联调验收 | `docs/specs/*.md`、前端实现、联调验收结论 |
+| Codex (`codex`) | `src/finscope/` 后端核心逻辑、`alembic/` 迁移、`tests/`、`scripts/`、合并前独立 Code Review | 后端与测试实现、二级审查清单 |
+| 人工（负责人） | 需求拍板、凭据与 `.env`、分歧裁决、最终提交与合并放行 | 合并与发布决策 |
+
+- **跨端共享边界**：修改 `src/finscope/models.py`、`/api/v1` 接口契约、`pyproject.toml`、`requirements.txt`、`web/package.json`、锁文件或 Docker 配置前，必须先在 `docs/specs/*.md` 明确契约并确认。
+- **依赖变更限制**：未经用户确认，禁止新增外部依赖、修改锁文件或删除已有功能。
+
+### 多 Agent Git 安全红线
+
+- 默认假设仓库存在多个 Agent 并行工作，只显式操作自己修改的文件，禁止覆盖无关未暂存改动。
+- 严禁执行：`git add -A`、`git add .`、`git checkout .`、`git reset --hard`、`git clean -fd`、`git stash`、`git push --force`。
+- 除非用户明确要求，否则不要执行 `git commit` 或 `git push`。
+- 同一 Worktree 内同一时刻只允许一个 Agent 写代码；并行改动必须拆分到独立 Worktree，开新 Worktree 前先确保当前分支具备干净的提交点（`HEAD`）。
+
+### 并行 Worktree 环境隔离（Windows）
+
+- **禁止跨 Worktree 共享 `.venv`**：本项目使用 `pip install -e .`，共享 `.venv` 会把导入路径绑定到主仓 `src`，导致新 Worktree 跑测命中旧代码。新 Worktree 应独立建 `.venv`（或在运行前确认实际导入的是当前 Worktree 的 `src`）。
+- **端口与 SQLite 隔离**：并行 Worktree 启动服务须使用独立端口（如后端 `8001`、前端 `5174`），并通过环境变量 `FINSCOPE_DATABASE_PATH` 指向独立 SQLite 文件；严禁多个 Worktree 并发写入主仓 `data/finscope.db`。
+- **交接与审查**：两个 Agent 通过 `docs/specs/*.md` 和 `git diff` 对齐上下文；合并前由 Codex 执行二级 Code Review（Blocker / Suggestion），仅 Blocker 阻断合并，同一 Diff 返工上限 2 轮，超过 2 轮交由用户裁决。

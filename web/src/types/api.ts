@@ -381,6 +381,24 @@ export interface FrozenSnapshot {
   data_gaps: string[]
 }
 
+export interface BriefScenario {
+  label: string
+  condition: string
+  implication: string
+  watch_metric: string
+}
+
+export interface ExecutiveBrief {
+  headline: string
+  verdict_tag: string
+  core_thesis: string
+  key_drivers: string[]
+  key_risks: string[]
+  scenarios: BriefScenario[]
+  watch_checklist: string[]
+  coverage_note?: string | null
+}
+
 export interface ResearchRunDetail extends ResearchRunListItem {
   scorecard_id: string | null
   brief: {
@@ -392,6 +410,7 @@ export interface ResearchRunDetail extends ResearchRunListItem {
     disclaimer: string
     event: JsonRecord
     assessments: Assessment[]
+    executive_brief?: ExecutiveBrief | null
     debate_verdict?: DebateVerdict | null
   }
   snapshot: FrozenSnapshot | null

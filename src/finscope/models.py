@@ -140,6 +140,32 @@ class DebateVerdict(BaseModel):
     key_watch_triggers: list[str] = Field(default_factory=list)
 
 
+class BriefScenario(BaseModel):
+    """Conditional forward-looking research scenario without trade prescriptions."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    label: str = Field(min_length=1, max_length=60)
+    condition: str = Field(min_length=1, max_length=240)
+    implication: str = Field(min_length=1, max_length=240)
+    watch_metric: str = Field(min_length=1, max_length=160)
+
+
+class ExecutiveBrief(BaseModel):
+    """Reader-first synthesized research report sections."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    headline: str = Field(min_length=1, max_length=120)
+    verdict_tag: str = Field(min_length=1, max_length=40)
+    core_thesis: str = Field(min_length=1, max_length=1500)
+    key_drivers: list[str] = Field(default_factory=list, max_length=5)
+    key_risks: list[str] = Field(default_factory=list, max_length=5)
+    scenarios: list[BriefScenario] = Field(default_factory=list, max_length=3)
+    watch_checklist: list[str] = Field(default_factory=list, max_length=5)
+    coverage_note: str | None = Field(default=None, max_length=300)
+
+
 class ResearchBrief(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -151,7 +177,8 @@ class ResearchBrief(BaseModel):
     evidence_completeness: float = Field(ge=0, le=1)
     action: Literal["monitor", "review", "ignore"] = "monitor"
     generated_at: datetime = Field(default_factory=datetime.now)
-    disclaimer: str = "仅用于研究辅助，不构成任何投资建议。"
+    disclaimer: str = "本简报仅供研究参考，不构成任何投资建议或交易指引。"
+    executive_brief: ExecutiveBrief | None = None
     debate_verdict: DebateVerdict | None = None
 
     @model_validator(mode="after")
