@@ -416,9 +416,18 @@ export interface ResearchRunDetail extends ResearchRunListItem {
   snapshot: FrozenSnapshot | null
 }
 
-export type CredentialSource = 'saved' | 'env' | 'unset'
+export type CredentialSource = 'saved' | 'env' | 'platform' | 'unset'
+export type TushareCredentialSource = 'saved' | 'env' | 'unset'
 
 export type ThinkingMode = 'auto' | 'enabled' | 'disabled'
+
+export interface BriefQuota {
+  total: number
+  used: number
+  reserved: number
+  remaining: number | null
+  unlimited: boolean
+}
 
 export interface LLMProviderPreset {
   id: string
@@ -436,6 +445,12 @@ export interface RuntimeConfig {
   has_llm_api_key: boolean
   llm_api_key_masked: string | null
   llm_api_key_source: CredentialSource
+  deployment_mode?: 'local' | 'cloud'
+  llm_managed_by_platform?: boolean
+  max_debate_rounds?: number
+  can_manage_credentials?: boolean
+  can_customize_strategies?: boolean
+  brief_quota?: BriefQuota | null
   llm_timeout_seconds: number
   llm_max_tokens: number
   llm_thinking_mode?: ThinkingMode
@@ -444,7 +459,7 @@ export interface RuntimeConfig {
   scoring_strategy_id?: string
   has_tushare_token: boolean
   tushare_token_masked: string | null
-  tushare_token_source: CredentialSource
+  tushare_token_source: TushareCredentialSource
   updated_at: string | null
   presets: LLMProviderPreset[]
 }
@@ -519,6 +534,9 @@ export interface AgentStrategies {
   role_labels: Record<string, string>
   role_overrides: Record<string, AgentRoleOverride>
   packs: AgentStrategyPack[]
+  can_customize?: boolean
+  can_export?: boolean
+  ota_managed?: boolean
 }
 
 export interface AgentStrategyActivatePayload {
@@ -567,4 +585,7 @@ export interface ScoringStrategies {
   registered_calculators: string[]
   strategies: ScoringStrategy[]
   recomputed_count?: number | null
+  can_customize?: boolean
+  can_export?: boolean
+  ota_managed?: boolean
 }

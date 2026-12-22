@@ -36,14 +36,26 @@ function downloadScoringJson(strategy: ScoringStrategy) {
   URL.revokeObjectURL(url)
 }
 
-export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringStrategies; canMutate?: boolean }) {
+export function ScoringStrategyCard({
+  data,
+  canMutate: canMutateProp,
+  canExport: canExportProp,
+}: {
+  data: ScoringStrategies
+  canMutate?: boolean
+  canExport?: boolean
+}) {
+  const canMutate = canMutateProp ?? data.can_customize ?? true
+  const canExport = canExportProp ?? data.can_export ?? canMutate
+  const otaManaged = data.ota_managed ?? !canMutate
   const queryClient = useQueryClient()
   const [messageApi, contextHolder] = message.useMessage()
   const [selectedId, setSelectedId] = useState(data.active_strategy_id)
   const [importOpen, setImportOpen] = useState(false)
   const [importJson, setImportJson] = useState('')
 
-  const selected = data.strategies.find((s) => s.strategy_id === selectedId) ?? data.strategies[0]
+  const visibleStrategies = canMutate ? data.strategies : data.strategies.filter((s) => s.builtin)
+  const selected = visibleStrategies.find((s) => s.strategy_id === selectedId) ?? visibleStrategies[0]
   const canActivateSelected = Boolean(selected && (selected.builtin || canMutate))
 
   const activateMutation = useMutation({
@@ -93,6 +105,7 @@ export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringS
       title={<Space><SlidersOutlined /><span>确定性评分策略</span></Space>}
       extra={
         <Space size={6}>
+          {otaManaged ? <Tag color="blue">云端 OTA 统一维护</Tag> : null}
           <Tag color="green">{data.active_policy_version}</Tag>
           <Tag className="numeric">{data.active_fingerprint}</Tag>
         </Space>
@@ -100,8 +113,14 @@ export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringS
     >
       {contextHolder}
       <div className="settings-form-stack">
+        {otaManaged ? (
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            云端内置评分策略由维护者统一回测并 OTA 更新，不支持导入或导出策略配方；如需定制因子权重与阈值，请使用本地部署工作台。
+          </Typography.Text>
+        ) : null}
+
         <div className="strategy-pack-grid">
-          {data.strategies.map((strategy) => {
+          {visibleStrategies.map((strategy) => {
             const active = strategy.strategy_id === selectedId
             const isLive = strategy.strategy_id === data.active_strategy_id
             return (
@@ -150,7 +169,7 @@ export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringS
             >
               切换为此策略
             </Button>
-            {selected ? (
+            {canExport && selected ? (
               <Button
                 icon={<DownloadOutlined aria-hidden="true" />}
                 onClick={() => downloadScoringJson(selected)}
@@ -170,25 +189,27 @@ export function ScoringStrategyCard({ data, canMutate = true }: { data: ScoringS
         </div>
       </div>
 
-      <Modal
-        open={importOpen}
-        title="导入确定性评分策略包（JSON）"
-        okText="校验并导入"
-        cancelText="取消"
-        confirmLoading={importMutation.isPending}
-        onOk={handleImport}
-        onCancel={() => setImportOpen(false)}
-      >
-        <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-          可基于导出的策略 JSON 修改权重、因子参数或阈值并指定新的 strategy_id 导入；硬风险熔断与低覆盖率降档红线不可绕过。
-        </Typography.Paragraph>
-        <Input.TextArea
-          rows={10}
-          value={importJson}
-          onChange={(event) => setImportJson(event.target.value)}
-          placeholder='{"strategy_id": "v4_my_strategy", "version": "4.0.0", ...}'
-        />
-      </Modal>
+      {canMutate ? (
+        <Modal
+          open={importOpen}
+          title="导入确定性评分策略包（JSON）"
+          okText="校验并导入"
+          cancelText="取消"
+          confirmLoading={importMutation.isPending}
+          onOk={handleImport}
+          onCancel={() => setImportOpen(false)}
+        >
+          <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+            可基于导出的策略 JSON 修改权重、因子参数或阈值并指定新的 strategy_id 导入；硬风险熔断与低覆盖率降档红线不可绕过。
+          </Typography.Paragraph>
+          <Input.TextArea
+            rows={10}
+            value={importJson}
+            onChange={(event) => setImportJson(event.target.value)}
+            placeholder='{"strategy_id": "v4_my_strategy", "version": "4.0.0", ...}'
+          />
+        </Modal>
+      ) : null}
     </Card>
   )
 }

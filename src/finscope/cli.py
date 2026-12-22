@@ -157,6 +157,7 @@ def _run_create_invite(
     expires_days: int | None,
     note: str,
     code: str | None,
+    brief_quota: int | None = None,
 ) -> int:
     repository = create_repository(settings)
     creator_id = DEFAULT_LOCAL_USER_ID
@@ -169,11 +170,13 @@ def _run_create_invite(
         expires_days=expires_days,
         note=note,
         code=code,
+        initial_brief_quota=brief_quota,
     )
     print(
         json.dumps(
             {
                 "code": record.code,
+                "initial_brief_quota": record.initial_brief_quota,
                 "max_uses": record.max_uses,
                 "expires_at": record.expires_at.isoformat() if record.expires_at else None,
                 "note": record.note,
@@ -229,6 +232,13 @@ def main(argv: list[str] | None = None) -> int:
     invite_command.add_argument("--max-uses", type=int, default=5, help="maximum redemptions")
     invite_command.add_argument("--expires-days", type=int, default=30, help="validity in days (0 = never)")
     invite_command.add_argument("--note", default="", help="internal note")
+    grant = subcommands.add_parser("grant-quota", help="adjust a user trial quota")
+    grant.add_argument("--email", required=True)
+    amount = grant.add_mutually_exclusive_group(required=True)
+    amount.add_argument("--add", type=int)
+    amount.add_argument("--set-total", type=int)
+    grant.add_argument("--note", default="")
+    invite_command.add_argument("--brief-quota", type=int)
     invite_command.add_argument("--code", default=None, help="optional explicit invite code")
 
     arguments = parser.parse_args(argv)
@@ -251,7 +261,26 @@ def main(argv: list[str] | None = None) -> int:
             password=arguments.password,
             display_name=arguments.name,
         )
+    if arguments.command == "grant-quota":
+        from finscope.services.auth import brief_quota
+
+        repository = create_repository(settings)
+        user = repository.get_user_by_email(arguments.email)
+        if user is None:
+            parser.error("user not found")
+        try:
+            user = repository.adjust_user_brief_quota(
+                user.user_id, delta=arguments.add, set_total=arguments.set_total,
+                note=arguments.note, actor_user_id="cli",
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(dict(user_id=user.user_id, email=user.email,
+                              brief_quota=brief_quota(user, cloud=True))))
+        return 0
     if arguments.command == "create-invite":
+        if arguments.brief_quota is not None and not 0 <= arguments.brief_quota <= 1000:
+            parser.error("--brief-quota must be between 0 and 1000")
         expires_days = arguments.expires_days if arguments.expires_days > 0 else None
         return _run_create_invite(
             settings,
@@ -260,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
             expires_days=expires_days,
             note=arguments.note,
             code=arguments.code,
+            brief_quota=arguments.brief_quota,
         )
     if arguments.command != "scheduler":  # pragma: no cover - argparse owns this boundary
         return 2

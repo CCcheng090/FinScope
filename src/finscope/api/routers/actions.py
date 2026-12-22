@@ -21,7 +21,7 @@ from finscope.api.schemas.common import ApiEnvelope
 from finscope.api.schemas.market_rankings import MarketRankingsDTO
 from finscope.config import Settings
 from finscope.infra.redis_client import RedisService
-from finscope.services.actions import ActionService
+from finscope.services.actions import ActionService, generate_claimed_research
 from finscope.services.auth import AuthError, CurrentUser
 from finscope.services.csi300_cache_refresh import Csi300CacheRefreshService
 from finscope.storage import (
@@ -367,25 +367,15 @@ def _run_async_research_job(
     action_service: ActionService,
     user_id: str = DEFAULT_LOCAL_USER_ID,
 ) -> None:
+    if not repository.claim_research_job(job_id, user_id=user_id, ts_code=ts_code):
+        return
     try:
-        repository.update_research_job(
-            job_id, status="running", stage="generating", started_at=datetime.now(),
+        if not repository.begin_research_generation(job_id, user_id=user_id):
+            return
+        outcome = generate_claimed_research(
+            action_service, repository, job_id, ts_code, enrich_if_needed=True,
         )
-        try:
-            outcome = action_service.generate_research(ts_code, enrich_if_needed=True)
-        except TypeError:
-            outcome = action_service.generate_research(ts_code)
-        if outcome.status == "succeeded":
-            details = outcome.details or {}
-            repository.update_research_job(
-                job_id,
-                status="succeeded",
-                stage="completed",
-                run_id=str(details["run_id"]) if details.get("run_id") else None,
-                notification_id=str(details["notification_id"]) if details.get("notification_id") else None,
-                completed_at=datetime.now(),
-            )
-        else:
+        if outcome.status not in ("succeeded", "aborted"):
             resolved_error_code = outcome.error_code or outcome.status
             notification_id = _persist_research_failure_notification(
                 repository=repository,
@@ -437,12 +427,14 @@ def generate_research(
 ) -> ApiEnvelope[ActionOutcomeDTO]:
     code = _canonical_ts_code(ts_code)
     actions = _actions(request, repository, settings, user_id=user.user_id)
-    if not async_mode:
-        return _outcome_or_not_found(actions.generate_research(code))
 
     from finscope.services.actions import ActionOutcome
 
-    # Verify security exists before queuing
+    has_injected_service = getattr(request.app.state, "action_service", None) is not None
+    if not async_mode and not settings.auth_required and has_injected_service:
+        return _outcome_or_not_found(actions.generate_research(code))
+
+    # Verify security exists before reserving quota
     security = None
     try:
         security = repository.get_watchlist_entry(code, user_id=user.user_id)
@@ -450,61 +442,91 @@ def generate_research(
         security = repository.get_security(code)
     if security is None:
         raise HTTPException(status_code=404)
-    has_injected_service = getattr(request.app.state, "action_service", None) is not None
-    if not has_injected_service and not actions.settings.can_use_llm:
+    if (not has_injected_service or hasattr(actions, "settings")) and not actions.settings.can_use_llm:
         return _outcome_or_not_found(ActionOutcome("research", "unavailable", "llm_not_configured"))
 
-    active_count = repository.count_active_research_jobs(user_id=user.user_id)
-    if active_count >= settings.max_concurrent_jobs_per_user:
-        raise AuthError(
-            "too_many_active_jobs",
-            f"当前已有 {active_count} 个深度简报任务正在执行，请等待完成后再提交。",
-            status_code=429,
-        )
+    limited = settings.auth_required and not user.is_admin
+    if not async_mode and not limited:
+        return _outcome_or_not_found(actions.generate_research(code))
 
-    job = repository.create_research_job(
-        job_id=f"research-job-{uuid4().hex[:12]}",
-        ts_code=code,
-        name=security.name,
-        user_id=user.user_id,
-    )
+    reference = f"research-job-{uuid4().hex}" if async_mode else f"sync-{uuid4().hex}"
+    try:
+        if async_mode:
+            limit = settings.max_concurrent_jobs_per_user
+            if repository.count_active_research_jobs(user_id=user.user_id) >= limit:
+                raise ValueError("too_many_active_jobs")
+            params = dict(job_id=reference, ts_code=code, name=security.name, user_id=user.user_id)
+            if limited:
+                job = repository.create_research_job_with_quota(**params, max_active_jobs=limit)
+            else:
+                job = repository.create_research_job(**params)
+        else:
+            repository.reserve_brief_quota(user.user_id, reference)
+    except ValueError as exc:
+        if str(exc) == "too_many_active_jobs":
+            raise AuthError("too_many_active_jobs", "在途简报任务已达上限，请等待完成后再提交。", status_code=429) from exc
+        if str(exc) == "trial_quota_exhausted":
+            raise AuthError("trial_quota_exhausted", "免费试用研究简报次数已用完，请联系管理员获取更多额度，或使用本地部署工作台配合自有 API Key 无限生成。", status_code=403) from exc
+        raise
 
-    if settings.task_backend == "celery" and not has_injected_service:
-        from finscope.workers.tasks import run_research_job_task
+    if not async_mode:
+        succeeded = False
+        try:
+            if isinstance(actions, ActionService):
+                outcome = actions.generate_research(code, quota_reference=reference)
+            else:
+                outcome = actions.generate_research(code)
+            succeeded = outcome.status == "succeeded"
+            return _outcome_or_not_found(outcome)
+        finally:
+            if not succeeded:
+                repository.refund_reserved_brief_quota(user.user_id, reference)
+            elif not isinstance(actions, ActionService):
+                repository.consume_reserved_brief_quota(user.user_id, reference)
 
-        run_research_job_task.apply_async(
-            kwargs={
-                "job_id": job.job_id,
-                "user_id": user.user_id,
-                "ts_code": code,
-                "stock_name": security.name,
-            },
-            queue="llm.research",
-        )
-    else:
-        def _thread_runner() -> None:
-            _run_async_research_job(
-                job_id=job.job_id,
-                ts_code=code,
-                stock_name=security.name,
-                repository=repository,
-                action_service=actions,
-                user_id=user.user_id,
+    try:
+        if settings.task_backend == "celery" and not has_injected_service:
+            from finscope.workers.tasks import run_research_job_task
+
+            run_research_job_task.apply_async(
+                kwargs={
+                    "job_id": job.job_id,
+                    "user_id": user.user_id,
+                    "ts_code": code,
+                    "stock_name": security.name,
+                },
+                queue="llm.research",
             )
-            try:
-                latest = repository.get_research_job(job.job_id, user_id=user.user_id)
-                if latest is not None:
-                    from finscope.services.read_models import research_job_dto
+        else:
+            def _thread_runner() -> None:
+                _run_async_research_job(
+                    job_id=job.job_id,
+                    ts_code=code,
+                    stock_name=security.name,
+                    repository=repository,
+                    action_service=actions,
+                    user_id=user.user_id,
+                )
+                try:
+                    latest = repository.get_research_job(job.job_id, user_id=user.user_id)
+                    if latest is not None:
+                        from finscope.services.read_models import research_job_dto
 
-                    redis.publish_job_event(job.job_id, research_job_dto(latest))
-            except Exception:
-                pass
+                        redis.publish_job_event(job.job_id, research_job_dto(latest))
+                except Exception:
+                    pass
 
-        Thread(
-            target=_thread_runner,
-            daemon=True,
-            name=f"finscope-research-{job.job_id[:16]}",
-        ).start()
+            Thread(
+                target=_thread_runner,
+                daemon=True,
+                name=f"finscope-research-{job.job_id[:16]}",
+            ).start()
+    except Exception:
+        repository.update_research_job(
+            job.job_id, status="failed", stage="failed", error_code="research_failed",
+            completed_at=datetime.now(),
+        )
+        raise
     return _outcome_or_not_found(
         ActionOutcome(
             "research",

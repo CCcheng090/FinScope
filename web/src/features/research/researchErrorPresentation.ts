@@ -5,7 +5,21 @@ export interface ResearchErrorPresentation {
   actionTo?: string
 }
 
+export interface ResearchErrorContext {
+  isCloudRegularUser?: boolean
+}
+
 const RESEARCH_ERROR_MAP: Record<string, ResearchErrorPresentation> = {
+  trial_quota_exhausted: {
+    title: '免费试用次数已用完',
+    description: '当前账号的免费试用研究简报次数已用完，请联系管理员增加额度，或使用本地部署工作台配合自有 API Key 无限生成。',
+    actionLabel: '查看额度详情',
+    actionTo: '/settings',
+  },
+  too_many_active_jobs: {
+    title: '在途简报任务已达上限',
+    description: '当前已有多个深度研究简报正在后台生成，请等待完成后再提交新任务。',
+  },
   llm_insufficient_balance: {
     title: '模型账号余额不足',
     description: '当前 API Key 余额不足（HTTP 402），请前往模型服务商充值，或在系统设置中更换 API Key。原有评分卡与缓存未被修改。',
@@ -76,6 +90,57 @@ const RESEARCH_ERROR_MAP: Record<string, ResearchErrorPresentation> = {
   },
 }
 
+const CLOUD_USER_RESEARCH_ERROR_OVERRIDES: Record<string, ResearchErrorPresentation> = {
+  llm_not_configured: {
+    title: '云端大模型服务暂未开放',
+    description: '云端托管大模型服务暂未开启，请联系项目维护者启用后再试（本次未扣减试用额度）。',
+    actionLabel: '查看云端状态',
+    actionTo: '/settings',
+  },
+  llm_unavailable: {
+    title: '云端大模型服务暂不可用',
+    description: '云端托管大模型服务暂时不可用，请稍后重试或联系维护者（本次未扣减试用额度）。',
+  },
+  llm_insufficient_balance: {
+    title: '云端模型服务暂不可用',
+    description: '云端托管算力配额暂时受限，请联系维护者处理；本次预扣的试用额度已自动退还。',
+  },
+  llm_auth_failed: {
+    title: '云端模型服务认证异常',
+    description: '云端托管模型凭证校验未通过，请联系维护者处理；本次预扣的试用额度已自动退还。',
+  },
+  llm_model_not_found: {
+    title: '云端模型服务暂不可用',
+    description: '云端托管模型配置异常，请联系维护者处理；本次预扣的试用额度已自动退还。',
+  },
+  llm_timeout: {
+    title: '模型响应超时',
+    description: '本次多智能体推理耗时超出上限，预扣的试用额度已自动退还；可稍后重试或在系统设置中将辩论深度调整为 1 轮。',
+    actionLabel: '调整辩论深度',
+    actionTo: '/settings',
+  },
+  llm_connection_failed: {
+    title: '云端模型连接异常',
+    description: '云端模型服务暂时无法连接，本次预扣的试用额度已自动退还，请稍后重试。',
+  },
+  llm_bad_request: {
+    title: '云端模型请求异常',
+    description: '云端模型接口拒绝了本次请求，本次预扣的试用额度已自动退还，请稍后重试或联系维护者。',
+  },
+  llm_rate_limited: {
+    title: '云端推理请求繁忙',
+    description: '当前云端模型触发上游限流，本次预扣的试用额度已自动退还，请稍后重试。',
+  },
+  llm_provider_unavailable: {
+    title: '云端模型服务暂时不可用',
+    description: '上游模型服务出现临时故障，本次预扣的试用额度已自动退还，请稍后重试。',
+  },
+  llm_output_invalid: {
+    title: '模型输出未通过结构校验',
+    description: '本次推理未能通过证据契约校验，预扣的试用额度已自动退还，请稍后重试。',
+  },
+}
+
 const DEFAULT_RESEARCH_ERROR: ResearchErrorPresentation = {
   title: '研究简报未能完成',
   description: '模型接口请求失败，请在系统设置中点击「测试连接」排查 API Key、余额与网络状态。原有评分卡与缓存未被修改。',
@@ -83,7 +148,24 @@ const DEFAULT_RESEARCH_ERROR: ResearchErrorPresentation = {
   actionTo: '/settings',
 }
 
-export function presentResearchError(errorCode: string | null | undefined): ResearchErrorPresentation {
+const DEFAULT_CLOUD_USER_RESEARCH_ERROR: ResearchErrorPresentation = {
+  title: '研究简报未能完成',
+  description: '云端研究简报生成未完成，本次预扣的试用额度已自动退还；原有评分卡与缓存未被修改，请稍后重试。',
+}
+
+export function presentResearchError(
+  errorCode: string | null | undefined,
+  context?: ResearchErrorContext,
+): ResearchErrorPresentation {
+  if (context?.isCloudRegularUser) {
+    if (errorCode && errorCode in CLOUD_USER_RESEARCH_ERROR_OVERRIDES) {
+      return CLOUD_USER_RESEARCH_ERROR_OVERRIDES[errorCode]
+    }
+    if (errorCode && errorCode in RESEARCH_ERROR_MAP) {
+      return RESEARCH_ERROR_MAP[errorCode]
+    }
+    return DEFAULT_CLOUD_USER_RESEARCH_ERROR
+  }
   if (errorCode && errorCode in RESEARCH_ERROR_MAP) {
     return RESEARCH_ERROR_MAP[errorCode]
   }

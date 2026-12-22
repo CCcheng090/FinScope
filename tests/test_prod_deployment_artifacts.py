@@ -161,3 +161,8 @@ def test_production_template_has_https_defaults_and_only_placeholders() -> None:
     assert values["FINSCOPE_COOKIE_SECURE"] == "true"
     assert values["CELERY_LLM_CONCURRENCY"] == "4"
     assert values["CELERY_MARKET_CONCURRENCY"] == "1"
+
+
+def test_backend_default_trial_quota(compose):
+    assert "FINSCOPE_DEFAULT_TRIAL_BRIEF_QUOTA=5" in _read(".env.prod.example").splitlines()
+    assert compose["x-backend-env"]["FINSCOPE_DEFAULT_TRIAL_BRIEF_QUOTA"] == "${FINSCOPE_DEFAULT_TRIAL_BRIEF_QUOTA:-5}"

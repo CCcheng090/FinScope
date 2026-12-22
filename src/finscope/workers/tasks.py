@@ -12,7 +12,7 @@ from typing import Any
 
 from finscope.config import Settings
 from finscope.infra.redis_client import RedisService
-from finscope.services.actions import ActionService
+from finscope.services.actions import ActionService, generate_claimed_research
 from finscope.services.read_models import research_job_dto
 from finscope.services.runtime_settings import (
     describe_research_error,
@@ -82,13 +82,11 @@ def execute_research_job(
     repo = repository or create_repository(base_settings)
     redis_client = redis or RedisService(base_settings.redis_url)
 
+    if not repo.claim_research_job(job_id, user_id=user_id, ts_code=ts_code):
+        existing = repo.get_research_job(job_id, user_id=user_id)
+        return {"job_id": job_id, "status": existing.status if existing else "not_found"}
+
     try:
-        repo.update_research_job(
-            job_id,
-            status="running",
-            stage="enriching",
-            started_at=datetime.now(),
-        )
         _publish_job_state(redis_client, repo, job_id, user_id)
 
         if action_service is None:
@@ -106,33 +104,21 @@ def execute_research_job(
                             service._enrich_stock_before_research(entry)
                         except Exception:
                             pass
-            repo.update_research_job(job_id, status="running", stage="generating")
-            _publish_job_state(redis_client, repo, job_id, user_id)
-            outcome = service.generate_research(ts_code, enrich_if_needed=False)
         else:
-            repo.update_research_job(job_id, status="running", stage="generating")
-            _publish_job_state(redis_client, repo, job_id, user_id)
-            try:
-                outcome = action_service.generate_research(ts_code, enrich_if_needed=True)
-            except TypeError:
-                outcome = action_service.generate_research(ts_code)
-
+            service = action_service
+        if not repo.begin_research_generation(job_id, user_id=user_id):
+            current = repo.get_research_job(job_id, user_id=user_id)
+            return {"job_id": job_id, "status": current.status if current else "not_found"}
+        _publish_job_state(redis_client, repo, job_id, user_id)
+        outcome = generate_claimed_research(
+            service, repo, job_id, ts_code, enrich_if_needed=action_service is not None,
+        )
+        if outcome.status == "aborted":
+            current = repo.get_research_job(job_id, user_id=user_id)
+            return {"job_id": job_id, "status": current.status if current else "not_found"}
         if outcome.status == "succeeded":
-            details = outcome.details or {}
-            run_id = str(details["run_id"]) if details.get("run_id") else None
-            notification_id = (
-                str(details["notification_id"]) if details.get("notification_id") else None
-            )
-            repo.update_research_job(
-                job_id,
-                status="succeeded",
-                stage="completed",
-                run_id=run_id,
-                notification_id=notification_id,
-                completed_at=datetime.now(),
-            )
             _publish_job_state(redis_client, repo, job_id, user_id)
-            return {"job_id": job_id, "status": "succeeded", "run_id": run_id}
+            return {"job_id": job_id, "status": "succeeded", "run_id": (outcome.details or {}).get("run_id")}
 
         resolved_error_code = outcome.error_code or outcome.status
         notification_id = persist_research_failure_notification(
@@ -214,11 +200,18 @@ def recover_stale_research_jobs(
 ) -> int:
     """Mark stale queued/running jobs as timed-out so user concurrency slots never leak."""
 
-    stale_jobs = repository.list_stale_active_research_jobs(
-        older_than=datetime.now() - timedelta(minutes=max(1, int(stale_minutes)))
-    )
+    cutoff = datetime.now() - timedelta(minutes=max(1, int(stale_minutes)))
+    stale_jobs = repository.list_stale_active_research_jobs(older_than=cutoff)
     recovered = 0
     for job in stale_jobs:
+        # Recheck freshness under the same lock that refunds the reservation.
+        completed = datetime.now()
+        result = repository.update_research_job(
+            job.job_id, status="failed", stage="failed", error_code="llm_timeout",
+            completed_at=completed, stale_before=cutoff,
+        )
+        if result.status != "failed" or result.completed_at != completed:
+            continue
         notification_id = persist_research_failure_notification(
             repository=repository,
             job_id=job.job_id,
@@ -227,14 +220,8 @@ def recover_stale_research_jobs(
             error_code="llm_timeout",
             user_id=job.user_id,
         )
-        repository.update_research_job(
-            job.job_id,
-            status="failed",
-            stage="failed",
-            notification_id=notification_id,
-            error_code="llm_timeout",
-            completed_at=datetime.now(),
-        )
+        if notification_id:
+            repository.update_research_job(job.job_id, notification_id=notification_id)
         _publish_job_state(redis, repository, job.job_id, job.user_id)
         recovered += 1
     return recovered

@@ -196,8 +196,24 @@ def test_cli_create_admin_and_create_invite(tmp_path, monkeypatch, capsys) -> No
     assert admin_out["email"] == "ops@example.com"
     assert admin_out["role"] == "admin"
 
-    rc2 = cli_main(["create-invite", "--created-by", "ops@example.com", "--max-uses", "3", "--note", "首批"])
+    rc2 = cli_main(["create-invite", "--created-by", "ops@example.com", "--max-uses", "3", "--brief-quota", "7", "--note", "首批"])
     assert rc2 == 0
     invite_out = json.loads(capsys.readouterr().out)
     assert invite_out["code"].startswith("FS-")
     assert invite_out["max_uses"] == 3
+
+    assert invite_out["initial_brief_quota"] == 7
+    repo = SQLiteRepository(db_path)
+    user = repo.redeem_invite_and_create_user(
+        email="trial@example.com", display_name="Trial", password_hash="unused",
+        invite_code=invite_out["code"],
+    )
+    for option, amount, total in [("--add", "2", 9), ("--set-total", "1", 1)]:
+        assert cli_main(["grant-quota", "--email", user.email, option, amount]) == 0
+        assert json.loads(capsys.readouterr().out)["brief_quota"]["remaining"] == total
+
+
+@pytest.mark.parametrize("invalid", [-1, True, 0.5])
+def test_invalid_default_quota(invalid):
+    with pytest.raises(ValueError):
+        Settings(default_trial_brief_quota=invalid)

@@ -34,7 +34,18 @@ function downloadStrategyJson(pack: AgentStrategyPack) {
   URL.revokeObjectURL(url)
 }
 
-export function AgentStrategyCard({ data }: { data: AgentStrategies }) {
+export function AgentStrategyCard({
+  data,
+  canCustomize: canCustomizeProp,
+  canExport: canExportProp,
+}: {
+  data: AgentStrategies
+  canCustomize?: boolean
+  canExport?: boolean
+}) {
+  const canCustomize = canCustomizeProp ?? data.can_customize ?? true
+  const canExport = canExportProp ?? data.can_export ?? canCustomize
+  const otaManaged = data.ota_managed ?? !canCustomize
   const queryClient = useQueryClient()
   const [messageApi, contextHolder] = message.useMessage()
   const [selectedPackId, setSelectedPackId] = useState(data.active_pack_id)
@@ -51,18 +62,23 @@ export function AgentStrategyCard({ data }: { data: AgentStrategies }) {
   const [importOpen, setImportOpen] = useState(false)
   const [importJson, setImportJson] = useState('')
 
-  const selectedPack = data.packs.find((p) => p.pack_id === selectedPackId) ?? data.packs[0]
+  const visiblePacks = canCustomize ? data.packs : data.packs.filter((p) => p.builtin)
+  const selectedPack = visiblePacks.find((p) => p.pack_id === selectedPackId) ?? visiblePacks[0]
 
   const saveMutation = useMutation({
     mutationFn: activateAgentStrategy,
     onSuccess: async (updated) => {
       queryClient.setQueryData(['agent-strategies'], updated)
-      messageApi.success('Agent 预设策略已保存并生效')
+      messageApi.success(canCustomize ? 'Agent 预设策略已保存并生效' : 'Agent 分析风格已切换生效')
       await queryClient.invalidateQueries({ queryKey: ['agent-strategies'] })
       await queryClient.invalidateQueries({ queryKey: ['runtime-config'] })
     },
     onError: () => {
-      messageApi.error('保存失败：请检查自定义要点是否触发风控护栏（禁止买卖指令或绕过边界）')
+      messageApi.error(
+        canCustomize
+          ? '保存失败：请检查自定义要点是否触发风控护栏（禁止买卖指令或绕过边界）'
+          : '切换分析风格失败，请稍后重试',
+      )
     },
   })
 
@@ -92,6 +108,10 @@ export function AgentStrategyCard({ data }: { data: AgentStrategies }) {
   })
 
   const handleSave = () => {
+    if (!canCustomize) {
+      saveMutation.mutate({ pack_id: selectedPackId })
+      return
+    }
     const overrides: Record<string, AgentRoleOverride> = {}
     for (const role of ROLE_ORDER) {
       const draft = roleDrafts[role]
@@ -119,18 +139,33 @@ export function AgentStrategyCard({ data }: { data: AgentStrategies }) {
   return (
     <Card
       className="content-panel settings-config-card"
-      title={<Space><ExperimentOutlined /><span>Agent 预设策略与角色配置</span></Space>}
+      title={
+        <Space>
+          <ExperimentOutlined />
+          <span>{canCustomize ? 'Agent 预设策略与角色配置' : 'Agent 分析风格预设'}</span>
+        </Space>
+      }
       extra={
         <Space size={6}>
-          <Tag color="green">独立于 API Key · 换人自动沿用</Tag>
+          {otaManaged ? (
+            <Tag color="blue">云端 OTA 统一维护</Tag>
+          ) : (
+            <Tag color="green">独立于 API Key · 换人自动沿用</Tag>
+          )}
           <Tag className="numeric">{data.active_version_tag}</Tag>
         </Space>
       }
     >
       {contextHolder}
       <div className="settings-form-stack">
+        {otaManaged ? (
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            云端内置分析风格由项目维护者通过 OTA 持续迭代升级，可在以下内置风格间自由切换；如需导入自定义预设或微调 6 角色提示词，请使用本地部署工作台。
+          </Typography.Text>
+        ) : null}
+
         <div className="strategy-pack-grid">
-          {data.packs.map((pack) => {
+          {visiblePacks.map((pack) => {
             const active = pack.pack_id === selectedPackId
             return (
               <button
@@ -151,7 +186,7 @@ export function AgentStrategyCard({ data }: { data: AgentStrategies }) {
           })}
         </div>
 
-        {selectedPack ? (
+        {canCustomize && selectedPack ? (
           <Collapse
             size="small"
             items={[
@@ -216,11 +251,12 @@ export function AgentStrategyCard({ data }: { data: AgentStrategies }) {
               type="primary"
               icon={<CheckCircleOutlined aria-hidden="true" />}
               loading={saveMutation.isPending}
+              disabled={!selectedPack}
               onClick={handleSave}
             >
-              保存 Agent 策略
+              {canCustomize ? '保存 Agent 策略' : '切换为此分析风格'}
             </Button>
-            {selectedPack ? (
+            {canExport && selectedPack ? (
               <Button
                 icon={<DownloadOutlined aria-hidden="true" />}
                 onClick={() => downloadStrategyJson(selectedPack)}
@@ -228,46 +264,52 @@ export function AgentStrategyCard({ data }: { data: AgentStrategies }) {
                 导出策略包 JSON
               </Button>
             ) : null}
-            <Button
-              icon={<UploadOutlined aria-hidden="true" />}
-              onClick={() => setImportOpen(true)}
-            >
-              导入策略包 JSON
-            </Button>
-            <Popconfirm
-              title="恢复仓库内置默认 Agent 策略？"
-              description="将切回机构均衡研报派并清空本地角色微调。"
-              okText="确认恢复"
-              cancelText="取消"
-              onConfirm={() => resetMutation.mutate()}
-            >
-              <Button type="text" icon={<ReloadOutlined aria-hidden="true" />} loading={resetMutation.isPending}>
-                恢复默认
-              </Button>
-            </Popconfirm>
+            {canCustomize ? (
+              <>
+                <Button
+                  icon={<UploadOutlined aria-hidden="true" />}
+                  onClick={() => setImportOpen(true)}
+                >
+                  导入策略包 JSON
+                </Button>
+                <Popconfirm
+                  title="恢复仓库内置默认 Agent 策略？"
+                  description="将切回机构均衡研报派并清空本地角色微调。"
+                  okText="确认恢复"
+                  cancelText="取消"
+                  onConfirm={() => resetMutation.mutate()}
+                >
+                  <Button type="text" icon={<ReloadOutlined aria-hidden="true" />} loading={resetMutation.isPending}>
+                    恢复默认
+                  </Button>
+                </Popconfirm>
+              </>
+            ) : null}
           </Space>
         </div>
       </div>
 
-      <Modal
-        open={importOpen}
-        title="导入 Agent 预设策略包（JSON）"
-        okText="校验并导入"
-        cancelText="取消"
-        confirmLoading={importMutation.isPending}
-        onOk={handleImport}
-        onCancel={() => setImportOpen(false)}
-      >
-        <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-          请粘贴导出的 FinScope Agent 策略包 JSON（需使用与内置包不同的 pack_id；导入时自动执行风控护栏校验，不含任何 API Key）。
-        </Typography.Paragraph>
-        <Input.TextArea
-          rows={10}
-          value={importJson}
-          onChange={(event) => setImportJson(event.target.value)}
-          placeholder='{"pack_id": "my_custom_v1", "version": "1.0.0", ...}'
-        />
-      </Modal>
+      {canCustomize ? (
+        <Modal
+          open={importOpen}
+          title="导入 Agent 预设策略包（JSON）"
+          okText="校验并导入"
+          cancelText="取消"
+          confirmLoading={importMutation.isPending}
+          onOk={handleImport}
+          onCancel={() => setImportOpen(false)}
+        >
+          <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+            请粘贴导出的 FinScope Agent 策略包 JSON（需使用与内置包不同的 pack_id；导入时自动执行风控护栏校验，不含任何 API Key）。
+          </Typography.Paragraph>
+          <Input.TextArea
+            rows={10}
+            value={importJson}
+            onChange={(event) => setImportJson(event.target.value)}
+            placeholder='{"pack_id": "my_custom_v1", "version": "1.0.0", ...}'
+          />
+        </Modal>
+      ) : null}
     </Card>
   )
 }

@@ -355,6 +355,7 @@ class ResearchJob:
     completed_at: datetime | None
     updated_at: datetime
     user_id: str = DEFAULT_LOCAL_USER_ID
+    quota_state: Literal["none", "reserved", "consumed", "refunded"] = "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,6 +371,13 @@ class UserRecord:
     invited_by_code: str | None
     created_at: datetime
     last_login_at: datetime | None = None
+    brief_quota_total: int = 5
+    brief_quota_used: int = 0
+    brief_quota_reserved: int = 0
+
+    @property
+    def brief_quota_remaining(self) -> int:
+        return max(0, self.brief_quota_total - self.brief_quota_used - self.brief_quota_reserved)
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,6 +392,7 @@ class InviteCodeRecord:
     expires_at: datetime | None
     revoked_at: datetime | None
     created_at: datetime
+    initial_brief_quota: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -878,6 +887,7 @@ class SQLiteRepository:
                 );
 
                 CREATE TABLE IF NOT EXISTS research_jobs (
+                    quota_state TEXT NOT NULL DEFAULT 'none' CHECK (quota_state IN ('none', 'reserved', 'consumed', 'refunded')),
                     job_id TEXT PRIMARY KEY,
                     ts_code TEXT NOT NULL,
                     name TEXT NOT NULL,
@@ -899,6 +909,9 @@ class SQLiteRepository:
                 );
 
                 CREATE TABLE IF NOT EXISTS users (
+                    brief_quota_total INTEGER NOT NULL DEFAULT 5 CHECK (brief_quota_total >= 0),
+                    brief_quota_used INTEGER NOT NULL DEFAULT 0 CHECK (brief_quota_used >= 0),
+                    brief_quota_reserved INTEGER NOT NULL DEFAULT 0 CHECK (brief_quota_reserved >= 0),
                     user_id TEXT PRIMARY KEY,
                     email TEXT NOT NULL UNIQUE,
                     display_name TEXT NOT NULL,
@@ -910,7 +923,19 @@ class SQLiteRepository:
                     last_login_at TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS brief_quota_ledger (
+                    entry_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                    delta INTEGER NOT NULL,
+                    reason TEXT NOT NULL CHECK (reason IN ('initial_trial', 'reserve', 'consume', 'refund', 'admin_adjust')),
+                    reference_id TEXT,
+                    note TEXT NOT NULL DEFAULT '',
+                    actor_user_id TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_brief_quota_ledger_user_created ON brief_quota_ledger(user_id, created_at DESC);
                 CREATE TABLE IF NOT EXISTS invite_codes (
+                    initial_brief_quota INTEGER CHECK (initial_brief_quota IS NULL OR initial_brief_quota >= 0),
                     code TEXT PRIMARY KEY,
                     created_by_user_id TEXT NOT NULL,
                     max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1),
@@ -1006,6 +1031,18 @@ class SQLiteRepository:
                 connection.execute(
                     f"ALTER TABLE notifications ADD COLUMN user_id TEXT NOT NULL DEFAULT '{DEFAULT_LOCAL_USER_ID}'"
                 )
+            quota_columns = (
+                ("users", "brief_quota_total INTEGER NOT NULL DEFAULT 5 CHECK (brief_quota_total >= 0)"),
+                ("users", "brief_quota_used INTEGER NOT NULL DEFAULT 0 CHECK (brief_quota_used >= 0)"),
+                ("users", "brief_quota_reserved INTEGER NOT NULL DEFAULT 0 CHECK (brief_quota_reserved >= 0)"),
+                ("invite_codes", "initial_brief_quota INTEGER CHECK (initial_brief_quota IS NULL OR initial_brief_quota >= 0)"),
+                ("research_jobs", "quota_state TEXT NOT NULL DEFAULT 'none' CHECK (quota_state IN ('none', 'reserved', 'consumed', 'refunded'))"),
+            )
+            for table, definition in quota_columns:
+                columns = connection.execute(f"PRAGMA table_info({table})").fetchall()
+                if definition.split()[0] not in {row["name"] for row in columns}:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
+
             research_job_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(research_jobs)").fetchall()
@@ -2807,12 +2844,30 @@ class SQLiteRepository:
         self, brief: ResearchBrief, *, context: Any, model_name: str,
         prompt_version: str = "tradingagents-lite-v1",
         user_id: str = DEFAULT_LOCAL_USER_ID,
-    ) -> str:
+        job_id: str | None = None,
+        quota_reference: str | None = None,
+    ) -> str | None:
         """Persist a successful LLM run with frozen scorecard/source inputs."""
 
         snapshot = self._snapshot_from_context(brief, context)
         run_id = uuid.uuid4().hex
-        with self._connection() as connection:
+        if job_id is not None and quota_reference is not None:
+            raise ValueError("ambiguous_quota_reference")
+        with self._quota_transaction() as connection:
+            if job_id is not None:
+                lock = " FOR UPDATE" if self._dialect == "postgresql" else ""
+                job = connection.execute(
+                    """SELECT status, quota_state FROM research_jobs
+                       WHERE job_id = ? AND user_id = ? AND ts_code = ?""" + lock,
+                    (job_id, user_id, brief.event.ts_code),
+                ).fetchone()
+                if (job is None or job["status"] != "running"
+                        or job["quota_state"] not in ("none", "reserved")):
+                    return None
+            elif quota_reference is not None:
+                if not self._sync_quota_in_transaction(connection, user_id, quota_reference, "consume"):
+                    return None
+
             connection.execute(
                 """INSERT INTO research_runs (
                     run_id, user_id, ts_code, scorecard_id, model_name, prompt_version, brief_json,
@@ -2821,7 +2876,15 @@ class SQLiteRepository:
                 (run_id, user_id, brief.event.ts_code, snapshot.scorecard_id, model_name, prompt_version,
                  brief.model_dump_json(), snapshot.model_dump_json(), self._timestamp(brief.generated_at)),
             )
-            connection.commit()
+            if job_id is not None:
+                stamp = self._timestamp(datetime.now())
+                connection.execute(
+                    """UPDATE research_jobs SET status = 'succeeded', stage = 'completed',
+                       run_id = ?, completed_at = ?, updated_at = ? WHERE job_id = ?""",
+                    (run_id, stamp, stamp, job_id),
+                )
+                if job["quota_state"] == "reserved" and not self._settle_job(connection, job_id, "consumed"):
+                    raise RuntimeError("quota_settlement_failed")
         return run_id
 
     @classmethod
@@ -4309,6 +4372,147 @@ class SQLiteRepository:
                 return result
         return result
 
+    @contextmanager
+    def _quota_transaction(self):
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def _locked_user(self, conn, user_id: str):
+        # SQLite already holds the write lock. PostgreSQL serializes per account.
+        lock = " FOR UPDATE" if self._dialect == "postgresql" else ""
+        return conn.execute("SELECT * FROM users WHERE user_id = ?" + lock, (user_id,)).fetchone()
+
+    def _ledger(self, conn, user_id, delta, reason, reference_id=None, note="", actor_user_id=None):
+        conn.execute(
+            """INSERT INTO brief_quota_ledger
+               (entry_id, user_id, delta, reason, reference_id, note, actor_user_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (uuid.uuid4().hex, user_id, delta, reason, reference_id, note, actor_user_id,
+             self._timestamp(datetime.now())),
+        )
+
+    def list_users(self, limit: int = 200) -> list[UserRecord]:
+        with self._connection() as conn:
+            rows = conn.execute("SELECT * FROM users ORDER BY created_at DESC LIMIT ?", (limit,))
+            return [self._user_from_row(row) for row in rows.fetchall()]
+
+    def adjust_user_brief_quota(
+        self, user_id: str, *, delta: int | None = None, set_total: int | None = None,
+        actor_user_id: str, note: str = "",
+    ) -> UserRecord:
+        if (delta is None) == (set_total is None) or delta == 0:
+            raise ValueError("invalid_quota_adjustment")
+        with self._quota_transaction() as conn:
+            row = self._locked_user(conn, user_id)
+            if row is None:
+                raise KeyError(user_id)
+            old = row["brief_quota_total"]
+            total = old + delta if delta is not None else set_total
+            if type(total) is not int or total < row["brief_quota_used"] + row["brief_quota_reserved"]:
+                raise ValueError("quota_below_consumed")
+            conn.execute("UPDATE users SET brief_quota_total = ? WHERE user_id = ?", (total, user_id))
+            self._ledger(conn, user_id, total - old, "admin_adjust", note=note, actor_user_id=actor_user_id)
+            return self._user_from_row(self._locked_user(conn, user_id))
+
+    @staticmethod
+    def _reserve(conn, user_id: str) -> None:
+        updated = conn.execute(
+            """UPDATE users SET brief_quota_reserved = brief_quota_reserved + 1
+               WHERE user_id = ? AND is_active = 1
+               AND brief_quota_used + brief_quota_reserved < brief_quota_total""", (user_id,),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("trial_quota_exhausted")
+
+    def create_research_job_with_quota(
+        self, *, job_id: str, user_id: str, ts_code: str, name: str,
+        max_active_jobs: int, created_at: datetime | None = None,
+    ) -> ResearchJob:
+        stamp = self._timestamp(created_at or datetime.now())
+        with self._quota_transaction() as conn:
+            self._locked_user(conn, user_id)
+            count = conn.execute(
+                """SELECT COUNT(*) AS count FROM research_jobs
+                   WHERE user_id = ? AND status IN ('queued', 'running')""", (user_id,),
+            ).fetchone()["count"]
+            if count >= max_active_jobs:
+                raise ValueError("too_many_active_jobs")
+            self._reserve(conn, user_id)
+            conn.execute(
+                """INSERT INTO research_jobs
+                   (job_id, user_id, ts_code, name, status, stage, created_at, updated_at, quota_state)
+                   VALUES (?, ?, ?, ?, 'queued', 'queued', ?, ?, 'reserved')""",
+                (job_id, user_id, ts_code, name, stamp, stamp),
+            )
+            self._ledger(conn, user_id, -1, "reserve", job_id)
+            row = conn.execute("SELECT * FROM research_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return self._research_job_from_row(row)
+
+    def _release(self, conn, user_id, reference_id, consumed, note=""):
+        conn.execute(
+            """UPDATE users SET brief_quota_reserved = CASE WHEN brief_quota_reserved > 0
+               THEN brief_quota_reserved - 1 ELSE 0 END, brief_quota_used = brief_quota_used + ?
+               WHERE user_id = ?""", (int(consumed), user_id),
+        )
+        self._ledger(conn, user_id, 0 if consumed else 1, "consume" if consumed else "refund",
+                     reference_id, note)
+
+    def settle_research_job_quota(
+        self, job_id: str, *, outcome: Literal["consumed", "refunded"], note: str = "",
+    ) -> bool:
+        with self._quota_transaction() as conn:
+            return self._settle_job(conn, job_id, outcome, note)
+
+    def _settle_job(self, conn, job_id, outcome, note="") -> bool:
+        if outcome not in ("consumed", "refunded"):
+            raise ValueError("invalid_quota_outcome")
+        updated = conn.execute(
+            """UPDATE research_jobs SET quota_state = ?, updated_at = ?
+               WHERE job_id = ? AND quota_state = 'reserved'""",
+            (outcome, self._timestamp(datetime.now()), job_id),
+        )
+        if updated.rowcount != 1:
+            return False
+        row = conn.execute("SELECT user_id FROM research_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        self._release(conn, row["user_id"], job_id, outcome == "consumed", note)
+        return True
+
+    def _sync_quota(self, user_id: str, reference_id: str, reason: str) -> bool:
+        with self._quota_transaction() as conn:
+            return self._sync_quota_in_transaction(conn, user_id, reference_id, reason)
+
+    def _sync_quota_in_transaction(self, conn, user_id: str, reference_id: str, reason: str) -> bool:
+        self._locked_user(conn, user_id)
+        entries = conn.execute(
+            "SELECT reason FROM brief_quota_ledger WHERE user_id = ? AND reference_id = ?",
+            (user_id, reference_id),
+        ).fetchall()
+        if reason == "reserve":
+            if entries:
+                return False
+            self._reserve(conn, user_id)
+            self._ledger(conn, user_id, -1, reason, reference_id)
+        elif len(entries) == 1 and entries[0]["reason"] == "reserve":
+            self._release(conn, user_id, reference_id, reason == "consume")
+        else:
+            return False
+        return True
+
+    def reserve_brief_quota(self, user_id: str, reference_id: str) -> bool:
+        return self._sync_quota(user_id, reference_id, "reserve")
+
+    def consume_reserved_brief_quota(self, user_id: str, reference_id: str) -> bool:
+        return self._sync_quota(user_id, reference_id, "consume")
+
+    def refund_reserved_brief_quota(self, user_id: str, reference_id: str) -> bool:
+        return self._sync_quota(user_id, reference_id, "refund")
+
     def create_research_job(
         self, *, job_id: str, ts_code: str, name: str,
         created_at: datetime | None = None, user_id: str = DEFAULT_LOCAL_USER_ID,
@@ -4331,6 +4535,29 @@ class SQLiteRepository:
             user_id=user_id,
         )
 
+    def claim_research_job(self, job_id: str, *, user_id: str, ts_code: str) -> bool:
+        """Only the worker that changes queued to running may call the model."""
+        stamp = self._timestamp(datetime.now())
+        with self._quota_transaction() as conn:
+            result = conn.execute(
+                """UPDATE research_jobs SET status = 'running', stage = 'enriching',
+                   started_at = ?, updated_at = ?
+                   WHERE job_id = ? AND status = 'queued' AND user_id = ? AND ts_code = ?
+                   AND quota_state IN ('none', 'reserved')""",
+                (stamp, stamp, job_id, user_id, ts_code),
+            )
+            return result.rowcount == 1
+
+    def begin_research_generation(self, job_id: str, *, user_id: str) -> bool:
+        with self._quota_transaction() as conn:
+            result = conn.execute(
+                """UPDATE research_jobs SET stage = 'generating', updated_at = ?
+                   WHERE job_id = ? AND user_id = ? AND status = 'running'
+                   AND stage = 'enriching' AND quota_state IN ('none', 'reserved')""",
+                (self._timestamp(datetime.now()), job_id, user_id),
+            )
+            return result.rowcount == 1
+
     def update_research_job(
         self,
         job_id: str,
@@ -4343,14 +4570,23 @@ class SQLiteRepository:
         started_at: datetime | None = None,
         completed_at: datetime | None = None,
         updated_at: datetime | None = None,
+        stale_before: datetime | None = None,
     ) -> ResearchJob:
         now = updated_at or datetime.now()
-        with self._connection() as connection:
+        with self._quota_transaction() as connection:
+            lock = " FOR UPDATE" if self._dialect == "postgresql" else ""
             row = connection.execute(
-                "SELECT * FROM research_jobs WHERE job_id = ?", (job_id,)
+                "SELECT * FROM research_jobs WHERE job_id = ?" + lock, (job_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(f"unknown research job: {job_id}")
+            if stale_before is not None and (
+                row["status"] not in ("queued", "running")
+                or self._parse_timestamp(row["updated_at"]) >= stale_before
+            ):
+                return self._research_job_from_row(row)
+            if row["status"] in ("succeeded", "failed") and status and status != row["status"]:
+                return self._research_job_from_row(row)
             new_status = status or row["status"]
             new_stage = stage or row["stage"]
             new_run_id = run_id if run_id is not None else row["run_id"]
@@ -4368,10 +4604,12 @@ class SQLiteRepository:
                     new_started, new_completed, self._timestamp(now), job_id,
                 ),
             )
+            # Terminal state and quota must survive crashes together.
+            if status in ("succeeded", "failed") and row["quota_state"] == "reserved":
+                self._settle_job(connection, job_id, "consumed" if status == "succeeded" else "refunded")
             updated = connection.execute(
                 "SELECT * FROM research_jobs WHERE job_id = ?", (job_id,)
             ).fetchone()
-            connection.commit()
         return self._research_job_from_row(updated)
 
     def get_research_job(
@@ -4441,6 +4679,7 @@ class SQLiteRepository:
     def _research_job_from_row(cls, row: Any) -> ResearchJob:
         keys = row.keys()
         return ResearchJob(
+            quota_state=row["quota_state"] if "quota_state" in keys else "none",
             job_id=row["job_id"],
             ts_code=row["ts_code"],
             name=row["name"],
@@ -4584,6 +4823,9 @@ class SQLiteRepository:
     @classmethod
     def _user_from_row(cls, row: Any) -> UserRecord:
         return UserRecord(
+            brief_quota_total=row["brief_quota_total"],
+            brief_quota_used=row["brief_quota_used"],
+            brief_quota_reserved=row["brief_quota_reserved"],
             user_id=str(row["user_id"]),
             email=str(row["email"]),
             display_name=str(row["display_name"]),
@@ -4598,6 +4840,7 @@ class SQLiteRepository:
     @classmethod
     def _invite_from_row(cls, row: Any) -> InviteCodeRecord:
         return InviteCodeRecord(
+            initial_brief_quota=row["initial_brief_quota"],
             code=str(row["code"]),
             created_by_user_id=str(row["created_by_user_id"]),
             max_uses=int(row["max_uses"]),
@@ -4684,6 +4927,7 @@ class SQLiteRepository:
         note: str = "",
         expires_at: datetime | None = None,
         now: datetime | None = None,
+        initial_brief_quota: int | None = None,
     ) -> InviteCodeRecord:
         normalized_code = code.strip().upper()
         stamp = self._timestamp(now or datetime.now())
@@ -4691,9 +4935,9 @@ class SQLiteRepository:
         with self._connection() as connection:
             connection.execute(
                 """INSERT INTO invite_codes (
-                    code, created_by_user_id, max_uses, used_count, note, expires_at, revoked_at, created_at
-                ) VALUES (?, ?, ?, 0, ?, ?, NULL, ?)""",
-                (normalized_code, created_by_user_id, max(1, int(max_uses)), note.strip(), exp, stamp),
+                    code, created_by_user_id, max_uses, used_count, note, expires_at, revoked_at, created_at, initial_brief_quota
+                ) VALUES (?, ?, ?, 0, ?, ?, NULL, ?, ?)""",
+                (normalized_code, created_by_user_id, max(1, int(max_uses)), note.strip(), exp, stamp, initial_brief_quota),
             )
             row = connection.execute(
                 "SELECT * FROM invite_codes WHERE code = ?", (normalized_code,)
@@ -4724,6 +4968,7 @@ class SQLiteRepository:
         self,
         *,
         invite_code: str,
+        default_trial_brief_quota: int = 5,
         email: str,
         display_name: str,
         password_hash: str,
@@ -4763,13 +5008,17 @@ class SQLiteRepository:
                 if int(updated.rowcount) != 1:
                     raise ValueError("invite_code_exhausted")
 
+                granted = inv["initial_brief_quota"]
+                if granted is None:
+                    granted = default_trial_brief_quota
                 connection.execute(
                     """INSERT INTO users (
                         user_id, email, display_name, password_hash, role, is_active,
-                        invited_by_code, created_at, last_login_at
-                    ) VALUES (?, ?, ?, ?, 'user', 1, ?, ?, NULL)""",
-                    (uid, normalized_email, display_name.strip(), password_hash, normalized_code, stamp),
+                        invited_by_code, created_at, last_login_at, brief_quota_total
+                    ) VALUES (?, ?, ?, ?, 'user', 1, ?, ?, NULL, ?)""",
+                    (uid, normalized_email, display_name.strip(), password_hash, normalized_code, stamp, granted),
                 )
+                self._ledger(connection, uid, granted, "initial_trial", normalized_code)
                 row = connection.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
                 connection.commit()
             except BaseException:

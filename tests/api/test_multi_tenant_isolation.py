@@ -1,4 +1,4 @@
-"""End-to-end multi-tenant isolation, RBAC, IDOR, BYOK encryption, and concurrency cap tests."""
+"""End-to-end multi-tenant isolation, RBAC, IDOR, platform encryption, and concurrency cap tests."""
 
 from __future__ import annotations
 
@@ -189,7 +189,7 @@ def _auth_header(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def test_multi_tenant_auth_isolation_byok_encryption_rbac_and_idor(tmp_path) -> None:
+def test_multi_tenant_auth_isolation_platform_encryption_rbac_and_idor(tmp_path) -> None:
     app, repo, _ = _build_multi_tenant_env(tmp_path)
 
     with TestClient(app) as admin_client, TestClient(app) as client_a, TestClient(app) as client_b:
@@ -239,6 +239,7 @@ def test_multi_tenant_auth_isolation_byok_encryption_rbac_and_idor(tmp_path) -> 
             },
         )
         assert reg_a.status_code == 200
+        assert reg_a.json()["data"]["user"]["brief_quota"]["remaining"] == 5
         token_a = reg_a.json()["data"]["access_token"]
         user_a_id = reg_a.json()["data"]["user"]["user_id"]
 
@@ -279,7 +280,7 @@ def test_multi_tenant_auth_isolation_byok_encryption_rbac_and_idor(tmp_path) -> 
         assert wb_a["identity"]["enabled"] is True
         assert wb_b["identity"]["enabled"] is False
 
-        # 5. Pure BYOK encryption & isolation + Tushare hidden from regular users
+        # 5. Managed platform credentials + Tushare hidden from regular users
         cfg_a_before = client_a.get("/api/v1/operations/runtime-config", headers=_auth_header(token_a)).json()["data"]
         assert cfg_a_before["has_llm_api_key"] is False
         assert cfg_a_before["has_tushare_token"] is False
@@ -294,29 +295,17 @@ def test_multi_tenant_auth_isolation_byok_encryption_rbac_and_idor(tmp_path) -> 
             headers=_auth_header(token_a),
             json={"llm_enabled": True, "llm_api_key": "sk-user-a-secret-1111", "llm_model": "deepseek-flash"},
         )
-        assert save_a.status_code == 200
-        assert save_a.json()["data"]["llm_api_key_masked"] == "sk-u****1111"
-        assert save_a.json()["data"]["llm_api_key_source"] == "saved"
-
-        save_b = client_b.post(
-            "/api/v1/operations/runtime-config",
-            headers=_auth_header(token_b),
-            json={"llm_enabled": True, "llm_api_key": "sk-user-b-secret-2222", "llm_model": "qwen-plus"},
-        )
-        assert save_b.status_code == 200
-        assert save_b.json()["data"]["llm_api_key_masked"] == "sk-u****2222"
-
-        # Verify keys are AES-256-GCM encrypted at rest in user_settings
-        raw_a, _ = repo.get_user_settings(user_a_id)
-        raw_b, _ = repo.get_user_settings(user_b_id)
-        assert is_encrypted_secret(raw_a["llm_api_key"])
-        assert is_encrypted_secret(raw_b["llm_api_key"])
-        assert "sk-user-a" not in raw_a["llm_api_key"]
-        assert "sk-user-b" not in raw_b["llm_api_key"]
-
-        # Re-read confirms zero cross-user leakage
-        assert client_a.get("/api/v1/operations/runtime-config", headers=_auth_header(token_a)).json()["data"]["llm_model"] == "deepseek-flash"
-        assert client_b.get("/api/v1/operations/runtime-config", headers=_auth_header(token_b)).json()["data"]["llm_model"] == "qwen-plus"
+        assert save_a.status_code == 403
+        assert admin_client.post(
+            "/api/v1/operations/runtime-config", headers=_auth_header(admin_token),
+            json={"llm_enabled": True, "llm_api_key": "sk-platform-test", "llm_model": "deepseek-flash"},
+        ).status_code == 200
+        assert is_encrypted_secret(repo.get_runtime_settings()[0]["llm_api_key"])
+        for token in (token_a, token_b):
+            config = client_a.get("/api/v1/operations/runtime-config", headers=_auth_header(token)).json()["data"]
+            assert config["llm_enabled"] and config["llm_api_key_source"] == "platform"
+            assert config["llm_model"] == "云端托管模型"
+            assert config["llm_api_key_masked"] is None
 
         # 6. Admin-only RBAC guards return 403 for ordinary users
         for method, path, body in (
@@ -381,6 +370,7 @@ def test_multi_tenant_auth_isolation_byok_encryption_rbac_and_idor(tmp_path) -> 
             headers=_auth_header(token_a),
         )
         assert cap_res.status_code == 429
+        assert repo.get_user_by_id(user_a_id).brief_quota_remaining == 5
         assert cap_res.json()["error"]["code"] == "too_many_active_jobs"
 
         # 10. Refresh cookie rotation & logout

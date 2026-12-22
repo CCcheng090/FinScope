@@ -6,6 +6,7 @@ import { http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
 import { MemoryRouter } from 'react-router-dom'
 
+import { useAuthStore } from '../../app/authStore'
 import { OperationsPage } from './OperationsPage'
 
 const calls: Array<{ method: string; path: string }> = []
@@ -22,8 +23,8 @@ function renderPage() {
   return { client, ...render(<MemoryRouter><QueryClientProvider client={client}><OperationsPage /></QueryClientProvider></MemoryRouter>) }
 }
 
-beforeEach(() => { calls.length = 0; server.listen({ onUnhandledRequest: 'error' }) })
-afterEach(() => { cleanup(); server.resetHandlers(); server.close() })
+beforeEach(() => { calls.length = 0; useAuthStore.getState().reset(); server.listen({ onUnhandledRequest: 'error' }) })
+afterEach(() => { cleanup(); useAuthStore.getState().reset(); server.resetHandlers(); server.close() })
 
 describe('OperationsPage', () => {
   it('loads with GET requests only and retains the uncovered CSI 300 status', async () => {
@@ -63,5 +64,18 @@ describe('OperationsPage', () => {
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ['health'] })
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ['latest-scan'] })
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ['workbench'] })
+  })
+
+  it('guards operations page for non-admin cloud users without issuing admin queries', async () => {
+    useAuthStore.getState().setAuthMode(true, 'cloud', 5)
+    useAuthStore.getState().setSession('user-jwt', {
+      user_id: 'u-2', email: 'bob@example.com', display_name: 'Bob', role: 'user',
+      brief_quota: { total: 5, used: 0, reserved: 0, remaining: 5, unlimited: false },
+    })
+
+    renderPage()
+    expect(await screen.findByText('运维台账仅限管理员或本地工作台访问')).toBeVisible()
+    expect(screen.queryByRole('button', { name: '手动运行缓存扫描' })).toBeNull()
+    expect(calls.some((call) => call.path === '/api/v1/operations/health')).toBe(false)
   })
 })

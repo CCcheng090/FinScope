@@ -26,6 +26,7 @@ class Settings:
     redis_url: str | None = None
     celery_broker_url: str | None = None
     task_backend: str = "thread"
+    default_trial_brief_quota: int = 5
     auth_required: bool = False
     jwt_secret: str | None = None
     jwt_access_ttl_minutes: int = 15
@@ -51,6 +52,8 @@ class Settings:
     auto_warmup: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.default_trial_brief_quota) is not int or self.default_trial_brief_quota < 0:
+            raise ValueError("default_trial_brief_quota must be a non-negative integer")
         if (
             not isinstance(self.scheduled_scan_stale_lease_minutes, int)
             or isinstance(self.scheduled_scan_stale_lease_minutes, bool)
@@ -117,6 +120,7 @@ class Settings:
                 or ""
             ).strip() or None,
             task_backend=task_backend,
+            default_trial_brief_quota=int(os.getenv("FINSCOPE_DEFAULT_TRIAL_BRIEF_QUOTA", "5")),
             auth_required=os.getenv("FINSCOPE_AUTH_REQUIRED", "false").strip().lower()
             in {"1", "true", "yes", "on"},
             jwt_secret=(os.getenv("FINSCOPE_JWT_SECRET") or "").strip() or None,

@@ -61,9 +61,11 @@ class AgentStrategyService:
 
     def __init__(
         self, repository: Any | None = None, *, user_id: str = DEFAULT_LOCAL_USER_ID,
+        allow_custom: bool = True,
     ) -> None:
         self.repository = repository
         self.user_id = user_id or DEFAULT_LOCAL_USER_ID
+        self.allow_custom = allow_custom
         self._builtin_packs = load_builtin_agent_strategy_packs()
 
     def _read_runtime_overrides(self) -> dict[str, str]:
@@ -74,6 +76,8 @@ class AgentStrategyService:
             if callable(user_getter):
                 try:
                     overrides, _ = user_getter(self.user_id)
+                    if not self.allow_custom:
+                        return {_KEY_ACTIVE_PACK: overrides.get(_KEY_ACTIVE_PACK, "")}
                     return dict(overrides)
                 except Exception:
                     return {}
@@ -205,7 +209,7 @@ class AgentStrategyService:
 
         packs = self.list_packs()
         effective = self.resolve_effective(fallback_pack_id=fallback_pack_id)
-        return {
+        data = {
             "active_pack_id": effective.pack.pack_id,
             "active_version_tag": effective.version_tag,
             "role_labels": dict(AGENT_ROLE_LABELS),
@@ -223,6 +227,16 @@ class AgentStrategyService:
             ],
         }
 
+        if not self.allow_custom:
+            data.update(can_customize=False, can_export=False, ota_managed=True, role_overrides={})
+            for pack in data["packs"]:
+                pack["roles"] = {
+                    name: dict(role_name=role["role_name"], persona_title=role["persona_title"],
+                               methodology="")
+                    for name, role in pack["roles"].items()
+                }
+        return data
+
     def save_active_selection(
         self,
         *,
@@ -239,6 +253,11 @@ class AgentStrategyService:
 
         if pack_id is not None:
             cleaned = pack_id.strip()
+            if not self.allow_custom and cleaned not in self._builtin_packs:
+                for settings, _ in (self.repository.get_user_settings(self.user_id),
+                                    self.repository.get_runtime_settings()):
+                    if cleaned in self._load_custom_packs(settings):
+                        raise PermissionError("admin_required")
             if cleaned not in all_packs:
                 raise ValueError(f"Unknown agent strategy pack: {cleaned}")
             updates[_KEY_ACTIVE_PACK] = cleaned

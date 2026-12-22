@@ -31,4 +31,21 @@ describe('presentResearchError', () => {
     expect(presentRefreshError('provider_request_failed')).toContain('行情数据源暂不可用')
     expect(presentRefreshError(null)).toContain('保留原有本地缓存')
   })
+
+  it('maps trial quota exhaustion and cloud regular user errors without API key instructions', () => {
+    const quotaErr = presentResearchError('trial_quota_exhausted', { isCloudRegularUser: true })
+    expect(quotaErr.title).toBe('免费试用次数已用完')
+    expect(quotaErr.actionTo).toBe('/settings')
+
+    const notReady = presentResearchError('llm_not_configured', { isCloudRegularUser: true })
+    expect(notReady.title).toBe('云端大模型服务暂未开放')
+    expect(notReady.description).not.toContain('API Key')
+
+    const timeout = presentResearchError('llm_timeout', { isCloudRegularUser: true })
+    expect(timeout.description).toContain('自动退还')
+
+    const fallback = presentResearchError('llm_request_failed', { isCloudRegularUser: true })
+    expect(fallback.description).not.toContain('API Key')
+    expect(fallback.description).toContain('自动退还')
+  })
 })

@@ -55,12 +55,22 @@ export class ApiRequestError extends Error {
 
 export type ResponseParser<T> = (value: unknown) => value is T
 
+function isBriefQuota(value: unknown): boolean {
+  return isRecord(value)
+    && typeof value.total === 'number'
+    && typeof value.used === 'number'
+    && typeof value.reserved === 'number'
+    && (value.remaining === null || typeof value.remaining === 'number')
+    && typeof value.unlimited === 'boolean'
+}
+
 function isUserProfile(value: unknown): value is UserProfile {
   return isRecord(value)
     && typeof value.user_id === 'string'
     && typeof value.email === 'string'
     && typeof value.display_name === 'string'
     && (value.role === 'user' || value.role === 'admin')
+    && (value.brief_quota === undefined || isBriefQuota(value.brief_quota))
 }
 
 async function tryRefreshAccessToken(): Promise<string | null> {

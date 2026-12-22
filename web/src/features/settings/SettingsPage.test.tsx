@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 
 import { SettingsPage } from './SettingsPage'
+import { isRuntimeConfig } from '../../api/parsers'
 import { setDataAdapter, resetDataAdapter, type DataAdapter } from '../../app/dataBoundary'
 import type { RuntimeConfig } from '../../types/api'
 
@@ -285,7 +286,8 @@ afterEach(() => {
 describe('SettingsPage', () => {
   it('loads cache health and masked LLM/Tushare settings via GET only without calling probes', async () => {
     renderPage()
-    expect(await screen.findByText('大模型与 API Key 配置')).toBeVisible()
+    expect(await screen.findByText('本地部署工作台 · 自有凭证模式')).toBeVisible()
+    expect(screen.getByText('大模型与 API Key 配置')).toBeVisible()
     expect(screen.getByText(/sk-d\*\*\*\*9999/)).toBeVisible()
     expect(screen.getByText(/ts-e\*\*\*\*1234/)).toBeVisible()
     expect(screen.getByText('42')).toBeVisible()
@@ -365,5 +367,20 @@ describe('SettingsPage', () => {
         body: expect.objectContaining({ strategy_id: 'attention_v4_short_momentum' }),
       }))
     })
+  })
+
+  it('validates RuntimeConfig brief_quota.remaining presence and rejects platform tushare_token_source', () => {
+    expect(isRuntimeConfig({
+      ...initialConfig,
+      brief_quota: { total: 5, used: 1, reserved: 0, remaining: 4, unlimited: false },
+    })).toBe(true)
+    expect(isRuntimeConfig({
+      ...initialConfig,
+      brief_quota: { total: 5, used: 1, reserved: 0, unlimited: false },
+    })).toBe(false)
+    expect(isRuntimeConfig({
+      ...initialConfig,
+      tushare_token_source: 'platform',
+    })).toBe(false)
   })
 })

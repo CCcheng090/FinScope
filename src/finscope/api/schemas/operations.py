@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
+from finscope.api.schemas.auth import BriefQuotaDTO
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -75,7 +76,13 @@ class RuntimeConfigDTO(BaseModel):
     llm_model: str
     has_llm_api_key: bool
     llm_api_key_masked: str | None = None
-    llm_api_key_source: Literal["saved", "env", "unset"]
+    deployment_mode: Literal["local", "cloud"] = "local"
+    llm_managed_by_platform: bool = False
+    max_debate_rounds: int = 3
+    can_manage_credentials: bool = True
+    can_customize_strategies: bool = True
+    brief_quota: BriefQuotaDTO | None = None
+    llm_api_key_source: Literal["saved", "env", "platform", "unset"]
     llm_timeout_seconds: float
     llm_max_tokens: int
     llm_thinking_mode: Literal["auto", "enabled", "disabled"] = "auto"
@@ -214,6 +221,9 @@ class AgentStrategyPackDTO(BaseModel):
 
 
 class AgentStrategiesDTO(BaseModel):
+    can_customize: bool = True
+    can_export: bool = True
+    ota_managed: bool = False
     model_config = ConfigDict(frozen=True)
 
     active_pack_id: str
@@ -271,6 +281,9 @@ class ScoringStrategyDTO(BaseModel):
 
 
 class ScoringStrategiesDTO(BaseModel):
+    can_customize: bool = True
+    can_export: bool = True
+    ota_managed: bool = False
     model_config = ConfigDict(frozen=True)
 
     active_strategy_id: str

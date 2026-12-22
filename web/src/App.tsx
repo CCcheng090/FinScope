@@ -52,7 +52,7 @@ function AuthGate({ children }: { children: ReactNode }) {
       try {
         const mode = await getAuthMode(controller.signal)
         if (!active) return
-        setAuthMode(mode.auth_required)
+        setAuthMode(mode.auth_required, mode.deployment_mode, mode.default_trial_brief_quota)
         if (mode.auth_required) {
           try {
             const session = await refreshAuthSession()

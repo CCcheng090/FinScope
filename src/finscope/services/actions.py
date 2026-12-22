@@ -65,6 +65,9 @@ class ActionService:
         self.repository = repository
         self.settings = settings
         self.user_id = user_id or DEFAULT_LOCAL_USER_ID
+        self._allow_custom = True
+        if settings.auth_required and self.user_id != DEFAULT_LOCAL_USER_ID:
+            self._allow_custom = getattr(repository.get_user_by_id(self.user_id), "role", None) == "admin"
         self._workflow_factory = workflow_factory
         self._market_spot_fetcher = market_spot_fetcher
         self._market_spot_fetchers = market_spot_fetchers
@@ -429,7 +432,10 @@ class ActionService:
             "intraday_refresh", "succeeded", details={"bars_written": result.bars_written},
         )
 
-    def generate_research(self, ts_code: str, *, enrich_if_needed: bool = False) -> ActionOutcome:
+    def generate_research(
+        self, ts_code: str, *, enrich_if_needed: bool = False,
+        job_id: str | None = None, quota_reference: str | None = None,
+    ) -> ActionOutcome:
         """Build a frozen scorecard context, then run and persist one LLM brief."""
 
         entry = self._resolve_stock_entry(ts_code)
@@ -509,12 +515,16 @@ class ActionService:
                 self.repository, scorecard, entry.name, technical_evidence=technical_evidence,
                 fundamental_evidence=fundamental_evidence, news_evidence=news_evidence,
             )
+            if job_id is not None:
+                job = self.repository.get_research_job(job_id, user_id=self.user_id)
+                if job is None or job.status != "running" or job.ts_code != ts_code:
+                    return ActionOutcome("research", "aborted", "research_job_inactive")
             workflow = self._make_workflow()
             brief = workflow.invoke(context.event, context.sources, boundary=context.boundary())
             from finscope.services.agent_strategies import AgentStrategyService
 
             effective_strategy = AgentStrategyService(
-                self.repository, user_id=self.user_id,
+                self.repository, user_id=self.user_id, allow_custom=self._allow_custom,
             ).resolve_effective(
                 fallback_pack_id=self.settings.agent_strategy_pack_id,
             )
@@ -523,10 +533,20 @@ class ActionService:
                 self.repository.save_scorecard_research_run,
                 brief,
                 context=context,
-                model_name=self.settings.llm_model,
+                model_name=self.settings.llm_model if self._allow_custom else "云端托管模型",
                 prompt_version=prompt_version,
                 user_id=self.user_id,
+                job_id=job_id,
+                quota_reference=quota_reference,
             )
+            if run_id is None:
+                return ActionOutcome("research", "aborted", "research_job_inactive")
+        except Exception as exc:
+            return ActionOutcome("research", "failed", self._research_error_code(exc))
+
+        # The archive and charge are already committed. Notification is best effort.
+        notification_id = None
+        try:
             notification = _call_scoped(
                 self.repository.add_notification,
                 ts_code=entry.ts_code,
@@ -539,11 +559,14 @@ class ActionService:
                 dedupe_key=f"research-complete:{run_id}",
                 user_id=self.user_id,
             )
-        except Exception as exc:
-            return ActionOutcome("research", "failed", self._research_error_code(exc))
+            notification_id = notification.notification_id
+            if job_id is not None:
+                self.repository.update_research_job(job_id, notification_id=notification_id)
+        except Exception:
+            notification_id = None
         return ActionOutcome(
             "research", "succeeded",
-            details={"run_id": run_id, "notification_id": notification.notification_id},
+            details={"run_id": run_id, "notification_id": notification_id},
         )
 
     def _enrich_stock_before_research(self, entry) -> None:
@@ -935,7 +958,7 @@ class ActionService:
         )
 
         effective_strategy = AgentStrategyService(
-            self.repository, user_id=self.user_id,
+            self.repository, user_id=self.user_id, allow_custom=self._allow_custom,
         ).resolve_effective(
             fallback_pack_id=self.settings.agent_strategy_pack_id,
         )
@@ -1565,3 +1588,31 @@ class ActionService:
         if isinstance(exc, ValueError):
             return "research_context_invalid"
         return "research_failed"
+
+
+def generate_claimed_research(
+    service: ActionService, repository: SQLiteRepository, job_id: str, ts_code: str,
+    *, enrich_if_needed: bool,
+) -> ActionOutcome:
+    # Keep lightweight host adapters compatible without retrying an internal TypeError.
+    if isinstance(service, ActionService):
+        return service.generate_research(ts_code, job_id=job_id, enrich_if_needed=enrich_if_needed)
+
+    from inspect import signature
+
+    generate = service.generate_research
+    try:
+        signature(generate).bind(ts_code, enrich_if_needed=enrich_if_needed)
+    except TypeError:
+        outcome = generate(ts_code)
+    else:
+        outcome = generate(ts_code, enrich_if_needed=enrich_if_needed)
+    if outcome.status == "succeeded":
+        details = outcome.details or {}
+        job = repository.update_research_job(
+            job_id, status="succeeded", stage="completed", run_id=details.get("run_id"),
+            notification_id=details.get("notification_id"), completed_at=datetime.now(),
+        )
+        if job.status != "succeeded":
+            return ActionOutcome("research", "aborted", "research_job_inactive")
+    return outcome

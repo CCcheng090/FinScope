@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
+import { useAuthStore } from '../../app/authStore'
 import { ArchivePage } from './ArchivePage'
 import { safeReportFilename } from './briefReportModel'
 import { renderResearchHtmlDocument } from './htmlReport'
@@ -106,8 +107,8 @@ function renderWithQuery(ui: React.ReactNode, route = '/') {
   return render(<MemoryRouter initialEntries={[route]}><QueryClientProvider client={client}><Routes><Route path="/workbench/:tsCode" element={ui} /><Route path="/briefs/:briefId" element={ui} /><Route path="*" element={ui} /></Routes></QueryClientProvider></MemoryRouter>)
 }
 
-beforeEach(() => { requests.length = 0; server.listen({ onUnhandledRequest: 'error' }) })
-afterEach(() => { cleanup(); server.resetHandlers(); server.close() })
+beforeEach(() => { requests.length = 0; useAuthStore.getState().reset(); server.listen({ onUnhandledRequest: 'error' }) })
+afterEach(() => { cleanup(); useAuthStore.getState().reset(); server.resetHandlers(); server.close() })
 
 describe('WorkbenchPage', () => {
   it('keeps two clean primary actions in the workbench toolbar and demotes single-stock refresh to a subtle icon', async () => {
@@ -428,5 +429,102 @@ describe('ArchivePage', () => {
     renderWithQuery(<ArchivePage />)
     await screen.findByText('deepseek-v4-pro')
     expect(screen.queryByRole('link', { name: '候选列表' })).not.toBeInTheDocument()
+  })
+
+  it('displays remaining trial brief quota in workbench and blocks submission with modal when exhausted', async () => {
+    server.use(
+      http.get(/\/api\/v1\/auth\/me$/, () => HttpResponse.json({
+        data: {
+          user_id: 'u-cloud',
+          email: 'cloud@example.com',
+          display_name: 'CloudUser',
+          role: 'user',
+          brief_quota: { total: 5, used: 5, reserved: 0, remaining: 0, unlimited: false },
+        },
+        error: null,
+      })),
+    )
+    useAuthStore.getState().setAuthMode(true, 'cloud', 5)
+    useAuthStore.getState().setSession('user-jwt', {
+      user_id: 'u-cloud',
+      email: 'cloud@example.com',
+      display_name: 'CloudUser',
+      role: 'user',
+      brief_quota: { total: 5, used: 5, reserved: 0, remaining: 0, unlimited: false },
+    })
+
+    renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
+    await screen.findByText('贵州茅台')
+    expect(screen.getByText('试用额度已用完')).toBeVisible()
+    expect(screen.getByText('0/5')).toBeVisible()
+
+    fireEvent.click(screen.getByRole('button', { name: '生成深度研究简报' }))
+    expect((await screen.findAllByText('免费试用次数已用完')).length).toBeGreaterThan(0)
+    expect(requests.some((r) => r.method === 'POST' && r.path.includes('research-runs'))).toBe(false)
+  })
+
+  it('refreshes refunded cloud quota on workbench entry and ignores stale /auth/me responses after account switch', async () => {
+    let resolveFirstMe!: () => void
+    let meCalls = 0
+    server.use(
+      http.get(/\/api\/v1\/auth\/me$/, async () => {
+        meCalls += 1
+        if (meCalls === 1) {
+          await new Promise<void>((resolve) => { resolveFirstMe = resolve })
+          return HttpResponse.json({
+            data: {
+              user_id: 'u-alice',
+              email: 'alice@example.com',
+              display_name: 'Alice',
+              role: 'user',
+              brief_quota: { total: 5, used: 4, reserved: 0, remaining: 1, unlimited: false },
+            },
+            error: null,
+          })
+        }
+        return HttpResponse.json({
+          data: {
+            user_id: 'u-bob',
+            email: 'bob@example.com',
+            display_name: 'Bob',
+            role: 'user',
+            brief_quota: { total: 5, used: 1, reserved: 0, remaining: 4, unlimited: false },
+          },
+          error: null,
+        })
+      }),
+    )
+
+    useAuthStore.getState().setAuthMode(true, 'cloud', 5)
+    useAuthStore.getState().setSession('jwt-alice', {
+      user_id: 'u-alice',
+      email: 'alice@example.com',
+      display_name: 'Alice',
+      role: 'user',
+      brief_quota: { total: 5, used: 4, reserved: 1, remaining: 0, unlimited: false },
+    })
+
+    renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
+    await screen.findByText('贵州茅台')
+    await waitFor(() => expect(meCalls).toBe(1))
+
+    // Switch account to Bob BEFORE Alice's in-flight /auth/me resolves
+    useAuthStore.getState().setSession('jwt-bob', {
+      user_id: 'u-bob',
+      email: 'bob@example.com',
+      display_name: 'Bob',
+      role: 'user',
+      brief_quota: { total: 5, used: 1, reserved: 1, remaining: 3, unlimited: false },
+    })
+
+    // Bob's workbench effect refreshes his refunded quota (3 -> 4)
+    await waitFor(() => expect(useAuthStore.getState().user?.brief_quota?.remaining).toBe(4))
+
+    // Now Alice's stale /auth/me finally resolves — must NOT overwrite Bob's profile or quota
+    resolveFirstMe()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(useAuthStore.getState().user?.user_id).toBe('u-bob')
+    expect(useAuthStore.getState().user?.display_name).toBe('Bob')
+    expect(useAuthStore.getState().user?.brief_quota?.remaining).toBe(4)
   })
 })

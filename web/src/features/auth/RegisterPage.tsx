@@ -79,7 +79,7 @@ export function RegisterPage() {
           <div>
             <h1 className="auth-title">创建内测账号</h1>
             <Typography.Text type="secondary" className="auth-subtitle">
-              独立自选池与个人 BYOK 模型密钥空间
+              云端托管行情与大模型 · 注册即享免费试用研究简报
             </Typography.Text>
           </div>
         </div>

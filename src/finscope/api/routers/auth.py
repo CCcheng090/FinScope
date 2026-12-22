@@ -24,6 +24,9 @@ from finscope.api.schemas.auth import (
     LogoutDTO,
     RegisterRequest,
     UserProfileDTO,
+    UserListDTO,
+    UserAdminSummaryDTO,
+    UserQuotaAdjustRequest,
 )
 from finscope.api.schemas.common import ApiEnvelope
 from finscope.config import Settings
@@ -32,6 +35,7 @@ from finscope.services.auth import (
     REFRESH_COOKIE_NAME,
     AuthError,
     AuthService,
+    brief_quota,
     CurrentUser,
 )
 from finscope.storage import InviteCodeRecord, SQLiteRepository, UserRecord
@@ -71,8 +75,9 @@ def _clear_refresh_cookie(response: Response, settings: Settings) -> None:
     )
 
 
-def _user_profile_dto(user: UserRecord | CurrentUser) -> UserProfileDTO:
+def _user_profile_dto(user: UserRecord | CurrentUser, settings: Settings) -> UserProfileDTO:
     return UserProfileDTO(
+        brief_quota=brief_quota(user, cloud=settings.auth_required),
         user_id=user.user_id,
         email=user.email,
         display_name=user.display_name,
@@ -89,6 +94,7 @@ def _invite_dto(invite: InviteCodeRecord) -> InviteCodeDTO:
     )
     return InviteCodeDTO(
         code=invite.code,
+        initial_brief_quota=invite.initial_brief_quota,
         max_uses=invite.max_uses,
         used_count=invite.used_count,
         note=invite.note,
@@ -108,6 +114,8 @@ def auth_mode(
     return ApiEnvelope(
         data=AuthModeDTO(
             auth_required=bool(settings.auth_required),
+            deployment_mode="cloud" if settings.auth_required else "local",
+            default_trial_brief_quota=settings.default_trial_brief_quota,
             registration_mode="invite_only",
         )
     )
@@ -143,7 +151,7 @@ def register(
         data=AuthSessionDTO(
             access_token=access_token,
             expires_in=expires_in,
-            user=_user_profile_dto(user),
+            user=_user_profile_dto(user, settings),
         )
     )
 
@@ -176,7 +184,7 @@ def login(
         data=AuthSessionDTO(
             access_token=access_token,
             expires_in=expires_in,
-            user=_user_profile_dto(user),
+            user=_user_profile_dto(user, settings),
         )
     )
 
@@ -200,7 +208,7 @@ def refresh_session(
         data=AuthSessionDTO(
             access_token=access_token,
             expires_in=expires_in,
-            user=_user_profile_dto(user),
+            user=_user_profile_dto(user, settings),
         )
     )
 
@@ -220,9 +228,15 @@ def logout(
 
 @router.get("/me", response_model=ApiEnvelope[UserProfileDTO])
 def get_me(
+    request: Request,
     user: CurrentUser = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
 ) -> ApiEnvelope[UserProfileDTO]:
-    return ApiEnvelope(data=_user_profile_dto(user))
+    if settings.auth_required:
+        user = get_repository(request).get_user_by_id(user.user_id)
+        if user is None or not user.is_active:
+            raise AuthError("account_disabled", "账号已停用。", status_code=403)
+    return ApiEnvelope(data=_user_profile_dto(user, settings))
 
 
 @router.get("/invites", response_model=ApiEnvelope[InviteCodeListDTO])
@@ -243,6 +257,7 @@ def create_invite(
 ) -> ApiEnvelope[InviteCodeDTO]:
     record = AuthService(repository, settings).create_invite(
         created_by_user_id=admin.user_id,
+        initial_brief_quota=payload.initial_brief_quota,
         max_uses=payload.max_uses,
         expires_days=payload.expires_days,
         note=payload.note,
@@ -261,3 +276,40 @@ def revoke_invite(
     if not revoked:
         raise HTTPException(status_code=404)
     return ApiEnvelope(data=InviteRevokeDTO(code=normalized, revoked=True))
+
+
+def _summary(user: UserRecord, settings: Settings) -> UserAdminSummaryDTO:
+    return UserAdminSummaryDTO(
+        **_user_profile_dto(user, settings).model_dump(),
+        is_active=user.is_active, invited_by_code=user.invited_by_code,
+        created_at=user.created_at.isoformat(),
+        last_login_at=user.last_login_at.isoformat() if user.last_login_at else None,
+    )
+
+
+@router.get("/users", response_model=ApiEnvelope[UserListDTO])
+def list_users(
+    _: CurrentUser = Depends(require_admin),
+    repository: SQLiteRepository = Depends(get_repository),
+    settings: Settings = Depends(get_settings),
+) -> ApiEnvelope[UserListDTO]:
+    return ApiEnvelope(data=UserListDTO(items=[_summary(u, settings) for u in repository.list_users()]))
+
+
+@router.post("/users/{user_id}/quota", response_model=ApiEnvelope[UserAdminSummaryDTO])
+def adjust_quota(
+    user_id: str,
+    payload: UserQuotaAdjustRequest,
+    admin: CurrentUser = Depends(require_admin),
+    repository: SQLiteRepository = Depends(get_repository),
+    settings: Settings = Depends(get_settings),
+) -> ApiEnvelope[UserAdminSummaryDTO]:
+    try:
+        user = repository.adjust_user_brief_quota(
+            user_id, actor_user_id=admin.user_id, **payload.model_dump(),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404) from exc
+    except ValueError as exc:
+        raise AuthError(str(exc), "总额度不能低于已用和预扣次数之和。", status_code=422) from exc
+    return ApiEnvelope(data=_summary(user, settings))

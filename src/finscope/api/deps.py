@@ -93,7 +93,14 @@ def get_current_user(request: Request) -> CurrentUser:
     token = auth_header[7:].strip()
     if not token:
         raise AuthError("auth_required", "请先登录后再访问。", status_code=401)
-    return decode_access_token(token, settings=settings)
+    claims = decode_access_token(token, settings=settings)
+    account = get_repository(request).get_user_by_id(claims.user_id)
+    if account is None or not account.is_active:
+        raise AuthError("account_disabled", "当前账号不可用。", status_code=403)
+    return CurrentUser(
+        user_id=account.user_id, role=account.role,
+        email=account.email, display_name=account.display_name,
+    )
 
 
 def require_admin(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:

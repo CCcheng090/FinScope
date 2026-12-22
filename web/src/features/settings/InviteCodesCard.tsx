@@ -14,6 +14,7 @@ import {
   Typography,
   message,
 } from 'antd'
+import { useAuthStore } from '../../app/authStore'
 import {
   createInviteCode,
   listInviteCodes,
@@ -28,10 +29,12 @@ function formatExpiry(value: string | null): string {
 
 export function InviteCodesCard() {
   const queryClient = useQueryClient()
+  const defaultTrialBriefQuota = useAuthStore((state) => state.defaultTrialBriefQuota)
   const [messageApi, contextHolder] = message.useMessage()
   const [modalOpen, setModalOpen] = useState(false)
   const [maxUses, setMaxUses] = useState<number>(5)
   const [expiresDays, setExpiresDays] = useState<number>(30)
+  const [initialBriefQuota, setInitialBriefQuota] = useState<number | null>(null)
   const [note, setNote] = useState('')
 
   const invitesQuery = useQuery({
@@ -45,6 +48,7 @@ export function InviteCodesCard() {
     onSuccess: async (created) => {
       setModalOpen(false)
       setNote('')
+      setInitialBriefQuota(null)
       messageApi.success(`邀请码 ${created.code} 已生成`)
       await queryClient.invalidateQueries({ queryKey: ['auth-invites'] })
     },
@@ -119,6 +123,16 @@ export function InviteCodesCard() {
             render: (_, row) => `${row.used_count} / ${row.max_uses}`,
           },
           {
+            title: '初始简报额度',
+            dataIndex: 'initial_brief_quota',
+            className: 'numeric',
+            render: (val: number | null | undefined) => (
+              val === null || val === undefined
+                ? `默认（${defaultTrialBriefQuota} 次）`
+                : `${val} 次`
+            ),
+          },
+          {
             title: '有效期至',
             dataIndex: 'expires_at',
             className: 'numeric',
@@ -179,6 +193,7 @@ export function InviteCodesCard() {
             max_uses: maxUses,
             expires_days: expiresDays > 0 ? expiresDays : null,
             note: note.trim(),
+            initial_brief_quota: initialBriefQuota,
           })
         }}
       >
@@ -202,6 +217,21 @@ export function InviteCodesCard() {
               max={365}
               value={expiresDays}
               onChange={(val) => { if (typeof val === 'number') setExpiresDays(val) }}
+              style={{ width: '100%' }}
+            />
+          </div>
+          <div className="settings-field">
+            <label htmlFor="invite-brief-quota" className="settings-field-label">
+              赠送免费简报次数（留空采用系统默认 {defaultTrialBriefQuota} 次）
+            </label>
+            <InputNumber
+              id="invite-brief-quota"
+              min={0}
+              max={1000}
+              precision={0}
+              value={initialBriefQuota}
+              onChange={(val) => setInitialBriefQuota(typeof val === 'number' ? val : null)}
+              placeholder={`留空默认 ${defaultTrialBriefQuota} 次`}
               style={{ width: '100%' }}
             />
           </div>

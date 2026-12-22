@@ -152,16 +152,28 @@ class ScoringStrategyService:
             "fingerprint": spec.fingerprint,
         }
 
-    def build_projection(self, *, fallback_strategy_id: str | None = None) -> dict[str, Any]:
+    def build_projection(self, *, fallback_strategy_id: str | None = None, allow_custom: bool = True) -> dict[str, Any]:
         strategies = self.list_strategies()
         active = self.resolve_active(fallback_strategy_id=fallback_strategy_id)
-        return {
+        if not allow_custom:
+            strategies = [spec for spec in strategies if spec.builtin]
+            if not active.builtin:
+                active = self._builtin[DEFAULT_SCORING_STRATEGY_ID]
+        data = {
             "active_strategy_id": active.strategy_id,
             "active_policy_version": active.policy_version,
             "active_fingerprint": active.fingerprint,
             "registered_calculators": list(DEFAULT_FACTOR_REGISTRY.list_ids()),
             "strategies": [self._spec_dto(spec) for spec in strategies],
         }
+
+        if not allow_custom:
+            data.update(can_customize=False, can_export=False, ota_managed=True, registered_calculators=[])
+            for spec in data["strategies"]:
+                spec.update(factors=[], event_modifier={}, rating_thresholds={}, coverage_caps={},
+                            neutral_anchor=50.0, deep_research_threshold=0.0, risk_penalty_max=0.0,
+                            hard_risk_policy_version="")
+        return data
 
     def import_strategy(
         self, raw_spec: dict[str, Any], *, activate: bool = False,
@@ -431,7 +443,7 @@ class ScoringStrategyService:
                     self.repository.bulk_upsert_screener_snapshots(updated_rows)
                     recomputed = len(updated_rows)
 
-        projection = self.build_projection(fallback_strategy_id=cleaned)
+        projection = self.build_projection(fallback_strategy_id=cleaned, allow_custom=allow_custom)
         if recomputed is not None:
             projection["recomputed_count"] = recomputed
         return projection

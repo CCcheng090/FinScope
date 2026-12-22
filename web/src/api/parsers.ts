@@ -295,9 +295,20 @@ export function isResearchJobList(value: unknown): value is ResearchJobList {
   return isRecord(value) && Array.isArray(value.items) && value.items.every(isResearchJob)
 }
 
-const credentialSources = new Set(['saved', 'env', 'unset'])
+const credentialSources = new Set(['saved', 'env', 'platform', 'unset'])
+const tushareCredentialSources = new Set(['saved', 'env', 'unset'])
 
 const thinkingModes = new Set(['auto', 'enabled', 'disabled'])
+const deploymentModes = new Set(['local', 'cloud'])
+
+function isBriefQuota(value: unknown): boolean {
+  return isRecord(value)
+    && has(value, 'total', isNumber)
+    && has(value, 'used', isNumber)
+    && has(value, 'reserved', isNumber)
+    && has(value, 'remaining', isNullableNumber)
+    && has(value, 'unlimited', isBoolean)
+}
 
 function isLLMProviderPreset(value: unknown): value is LLMProviderPreset {
   return isRecord(value)
@@ -318,6 +329,12 @@ export function isRuntimeConfig(value: unknown): value is RuntimeConfig {
     && has(value, 'has_llm_api_key', isBoolean)
     && optional(value, 'llm_api_key_masked', isNullableString)
     && has(value, 'llm_api_key_source', (s) => isString(s) && credentialSources.has(s))
+    && optional(value, 'deployment_mode', (m) => isString(m) && deploymentModes.has(m))
+    && optional(value, 'llm_managed_by_platform', isBoolean)
+    && optional(value, 'max_debate_rounds', isNumber)
+    && optional(value, 'can_manage_credentials', isBoolean)
+    && optional(value, 'can_customize_strategies', isBoolean)
+    && optional(value, 'brief_quota', (q) => q === null || isBriefQuota(q))
     && has(value, 'llm_timeout_seconds', isNumber)
     && has(value, 'llm_max_tokens', isNumber)
     && optional(value, 'llm_thinking_mode', (m) => isString(m) && thinkingModes.has(m))
@@ -326,7 +343,7 @@ export function isRuntimeConfig(value: unknown): value is RuntimeConfig {
     && optional(value, 'scoring_strategy_id', isString)
     && has(value, 'has_tushare_token', isBoolean)
     && optional(value, 'tushare_token_masked', isNullableString)
-    && has(value, 'tushare_token_source', (s) => isString(s) && credentialSources.has(s))
+    && has(value, 'tushare_token_source', (s) => isString(s) && tushareCredentialSources.has(s))
     && optional(value, 'updated_at', isNullableString)
     && Array.isArray(value.presets)
     && value.presets.every(isLLMProviderPreset)
@@ -349,6 +366,9 @@ export function isAgentStrategies(value: unknown): value is AgentStrategies {
     && has(value, 'active_version_tag', isString)
     && isRecord(value.role_labels)
     && isRecord(value.role_overrides)
+    && optional(value, 'can_customize', isBoolean)
+    && optional(value, 'can_export', isBoolean)
+    && optional(value, 'ota_managed', isBoolean)
     && Array.isArray(value.packs)
     && value.packs.every((pack) => isRecord(pack) && has(pack, 'pack_id', isString) && has(pack, 'display_name', isString) && isRecord(pack.roles))
 }
@@ -358,6 +378,9 @@ export function isScoringStrategies(value: unknown): value is ScoringStrategies 
     && has(value, 'active_strategy_id', isString)
     && has(value, 'active_policy_version', isString)
     && has(value, 'active_fingerprint', isString)
+    && optional(value, 'can_customize', isBoolean)
+    && optional(value, 'can_export', isBoolean)
+    && optional(value, 'ota_managed', isBoolean)
     && Array.isArray(value.registered_calculators)
     && Array.isArray(value.strategies)
     && value.strategies.every((s) => isRecord(s) && has(s, 'strategy_id', isString) && has(s, 'display_name', isString))

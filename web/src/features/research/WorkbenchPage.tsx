@@ -1,11 +1,14 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { AuditOutlined, FileTextOutlined, ReloadOutlined, RightOutlined, StarFilled, StarOutlined } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card, Col, Descriptions, Divider, Modal, Row, Space, Tag, Tooltip, Typography, message, notification } from 'antd'
 import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
 import { generateResearchAsync, refreshStock } from '../../api/actions'
+import { getCurrentUser } from '../../api/auth'
+import { ApiRequestError } from '../../api/client'
 import { getResearchJob } from '../../api/research'
 import { addWatchlistStock, getStockScreener, removeWatchlistStock } from '../../api/stocks'
+import { useAuthStore } from '../../app/authStore'
 import { dataAdapter } from '../../app/dataBoundary'
 import { StockKlineChart } from '../../components/charts/StockKlineChart'
 import { AppShell } from '../../components/layout/AppShell'
@@ -643,6 +646,7 @@ function ActionControls({
   onJobStarted,
   onResearchImmediateSuccess,
   onResearchFailure,
+  onRefreshQuota,
 }: {
   tsCode: string
   name: string
@@ -651,8 +655,17 @@ function ActionControls({
   onJobStarted: (jobId: string) => void
   onResearchImmediateSuccess: (runId?: string) => void
   onResearchFailure: (errorCode?: string | null) => void
+  onRefreshQuota: () => void
 }) {
   const queryClient = useQueryClient()
+  const authRequired = useAuthStore((state) => state.authRequired)
+  const user = useAuthStore((state) => state.user)
+  const isCloudRegularUser = authRequired && user?.role === 'user'
+  const briefQuota = isCloudRegularUser && user?.brief_quota && !user.brief_quota.unlimited
+    ? user.brief_quota
+    : null
+  const quotaRemaining = briefQuota ? (briefQuota.remaining ?? 0) : null
+  const quotaExhausted = quotaRemaining !== null && quotaRemaining <= 0
   const [messageApi, contextHolder] = message.useMessage()
   const watchlist = useMutation({
     mutationFn: () => (inWatchlist ? removeWatchlistStock(tsCode) : addWatchlistStock({ ts_code: tsCode, name })),
@@ -669,9 +682,11 @@ function ActionControls({
     mutationFn: () => generateResearchAsync(tsCode),
     onSuccess: async (outcome) => {
       if (outcome.status === 'queued' && typeof outcome.details?.job_id === 'string') {
+        onRefreshQuota()
         onJobStarted(outcome.details.job_id)
       } else if (['success', 'succeeded', 'completed'].includes(outcome.status)) {
         const runId = typeof outcome.details?.run_id === 'string' ? outcome.details.run_id : undefined
+        onRefreshQuota()
         onResearchImmediateSuccess(runId)
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ['research-runs'] }),
@@ -679,15 +694,29 @@ function ActionControls({
           queryClient.invalidateQueries({ queryKey: ['workbench', tsCode] }),
         ])
       } else {
+        onRefreshQuota()
         onResearchFailure(outcome.error_code ?? outcome.status)
       }
     },
-    onError: () => onResearchFailure('llm_request_failed'),
+    onError: (error) => {
+      onRefreshQuota()
+      onResearchFailure(error instanceof ApiRequestError ? error.code : 'llm_request_failed')
+    },
   })
   const confirmResearch = () => {
+    if (quotaExhausted) {
+      Modal.info({
+        title: '免费试用次数已用完',
+        content: '当前账号的免费试用研究简报次数已全部使用，请联系项目维护者增加额度，或部署本地工作台配合自有 API Key 无限生成。',
+        okText: '我知道了',
+      })
+      return
+    }
     Modal.confirm({
       title: '生成深度研究简报？',
-      content: '将在后台补齐单股证据并调用大模型，提交后可自由浏览其他股票，完成后通过通知提醒。',
+      content: isCloudRegularUser
+        ? `将在后台补齐单股证据并调用云端托管大模型，本次预扣 1 次免费试用额度${quotaRemaining !== null ? `（当前剩余 ${quotaRemaining} 次）` : ''}，若生成失败或超时将自动退还。`
+        : '将在后台补齐单股证据并调用大模型，提交后可自由浏览其他股票，完成后通过通知提醒。',
       okText: '确认生成',
       cancelText: '取消',
       onOk: () => research.mutateAsync(),
@@ -697,6 +726,11 @@ function ActionControls({
     <>
       {contextHolder}
       <Space className="workbench-action-controls">
+        {briefQuota ? (
+          <Tag color={quotaExhausted ? 'warning' : 'cyan'} className="workbench-quota-tag numeric">
+            {quotaExhausted ? '试用额度已用完' : `试用剩余 ${quotaRemaining} / ${briefQuota.total}`}
+          </Tag>
+        ) : null}
         <Button
           icon={inWatchlist ? <StarFilled style={{ color: '#f7c948' }} /> : <StarOutlined />}
           onClick={() => watchlist.mutate()}
@@ -715,11 +749,51 @@ function ActionControls({
 function WorkbenchContent({ workbench }: { workbench: Workbench }) {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
+  const authRequired = useAuthStore((state) => state.authRequired)
+  const user = useAuthStore((state) => state.user)
+  const isCloudRegularUser = authRequired && user?.role === 'user'
   const [notificationApi, notificationContextHolder] = notification.useNotification()
   const [evidenceOpen, setEvidenceOpen] = useState(false)
   const [eventsExpanded, setEventsExpanded] = useState(false)
   const [activeJobId, setActiveJobId] = useState<string | null>(null)
   const notifiedJobsRef = useRef<Set<string>>(new Set())
+  const quotaRequestSeqRef = useRef(0)
+
+  const refreshCloudQuota = useCallback((signal?: AbortSignal) => {
+    const snapshot = useAuthStore.getState()
+    if (!snapshot.authRequired || snapshot.user?.role !== 'user' || !snapshot.accessToken) return
+    const expectedUserId = snapshot.user.user_id
+    const expectedToken = snapshot.accessToken
+    const seq = ++quotaRequestSeqRef.current
+    void queryClient.invalidateQueries({ queryKey: ['runtime-config'] })
+    void getCurrentUser(signal)
+      .then((fresh) => {
+        if (seq !== quotaRequestSeqRef.current) return
+        const current = useAuthStore.getState()
+        if (
+          !current.accessToken
+          || current.accessToken !== expectedToken
+          || current.user?.user_id !== expectedUserId
+          || fresh.user_id !== expectedUserId
+        ) {
+          return
+        }
+        if (fresh.brief_quota) {
+          current.updateBriefQuota(fresh.brief_quota)
+        }
+      })
+      .catch(() => { /* ignore transient sync error */ })
+  }, [queryClient])
+
+  useEffect(() => {
+    if (!isCloudRegularUser) return
+    const controller = new AbortController()
+    refreshCloudQuota(controller.signal)
+    return () => {
+      quotaRequestSeqRef.current += 1
+      controller.abort()
+    }
+  }, [isCloudRegularUser, user?.user_id, workbench.identity.ts_code, refreshCloudQuota])
 
   const jobQuery = useQuery({
     queryKey: ['research-job', activeJobId],
@@ -754,7 +828,7 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
   }
 
   const notifyResearchFailure = (stockName: string, errorCode?: string | null, key?: string) => {
-    const detail = presentResearchError(errorCode)
+    const detail = presentResearchError(errorCode, { isCloudRegularUser })
     notificationApi.warning({
       key,
       placement: 'topRight',
@@ -792,6 +866,7 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
         queryClient.invalidateQueries({ queryKey: ['notifications'] }),
         queryClient.invalidateQueries({ queryKey: ['workbench', job.ts_code || workbench.identity.ts_code] }),
       ])
+      refreshCloudQuota()
       notificationApi.success({
         key: job.job_id,
         placement: 'topRight',
@@ -815,7 +890,8 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
       })
     } else {
       void queryClient.invalidateQueries({ queryKey: ['notifications'] })
-      const detail = presentResearchError(job.error_code)
+      refreshCloudQuota()
+      const detail = presentResearchError(job.error_code, { isCloudRegularUser })
       notificationApi.warning({
         key: job.job_id,
         placement: 'topRight',
@@ -839,7 +915,7 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
       })
     }
     setActiveJobId(null)
-  }, [activeJobId, jobQuery.data, navigate, notificationApi, queryClient, workbench.identity.name, workbench.identity.ts_code])
+  }, [activeJobId, isCloudRegularUser, jobQuery.data, navigate, notificationApi, queryClient, refreshCloudQuota, workbench.identity.name, workbench.identity.ts_code])
 
   const isGeneratingCurrentStock = Boolean(
     activeJobId
@@ -898,6 +974,7 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
           }}
           onResearchImmediateSuccess={(runId) => notifyResearchSuccess(workbench.identity.name, runId)}
           onResearchFailure={(errorCode) => notifyResearchFailure(workbench.identity.name, errorCode)}
+          onRefreshQuota={refreshCloudQuota}
         />
       </section>
 

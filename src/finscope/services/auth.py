@@ -168,6 +168,7 @@ class AuthService:
         try:
             user = self.repository.redeem_invite_and_create_user(
                 invite_code=invite_code,
+                default_trial_brief_quota=self.settings.default_trial_brief_quota,
                 email=normalized_email,
                 display_name=cleaned_name,
                 password_hash=pw_hash,
@@ -248,6 +249,7 @@ class AuthService:
         expires_days: int | None = 30,
         note: str = "",
         code: str | None = None,
+        initial_brief_quota: int | None = None,
     ) -> InviteCodeRecord:
         expires_at = (
             datetime.now() + timedelta(days=int(expires_days))
@@ -255,6 +257,7 @@ class AuthService:
             else None
         )
         return self.repository.create_invite_code(
+            initial_brief_quota=initial_brief_quota,
             code=(code or generate_invite_code()).strip().upper(),
             created_by_user_id=created_by_user_id,
             max_uses=max_uses,
@@ -276,3 +279,13 @@ class AuthService:
             ip_address=ip_address,
         )
         return access_token, expires_in, raw_refresh
+
+
+def brief_quota(user: UserRecord | CurrentUser, *, cloud: bool) -> dict[str, int | bool | None]:
+    if not cloud or user.role == "admin":
+        return dict(total=0, used=0, reserved=0, remaining=None, unlimited=True)
+    if not isinstance(user, UserRecord):
+        raise ValueError("Quota requires a persisted user")
+    return dict(total=user.brief_quota_total, used=user.brief_quota_used,
+                reserved=user.brief_quota_reserved, remaining=user.brief_quota_remaining,
+                unlimited=False)

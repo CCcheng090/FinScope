@@ -314,25 +314,35 @@ def decrypt_user_api_key(
     return cleaned
 
 
+def encrypt_platform_secret(raw_value: str, *, settings: Settings, key_name: str) -> str:
+    value = raw_value.strip()
+    if value and settings.master_encryption_key:
+        return encrypt_secret(value, master_key=settings.master_encryption_key, aad=f"platform:{key_name}")
+    if value and settings.auth_required:
+        raise ValueError("Missing platform encryption key")
+    return value
+
+
+def decrypt_platform_secret(stored_value: str | None, *, settings: Settings, key_name: str) -> str | None:
+    value = (stored_value or "").strip()
+    if not is_encrypted_secret(value):
+        return value or None
+    if not settings.master_encryption_key:
+        return None
+    try:
+        return decrypt_secret(value, master_key=settings.master_encryption_key, aad=f"platform:{key_name}")
+    except ValueError:
+        return None
+
+
 def resolve_effective_settings(
     base: Settings,
     repository: Any | None,
     *,
     user_id: str = DEFAULT_LOCAL_USER_ID,
+    user_role: str | None = None,
 ) -> tuple[Settings, dict[str, str], datetime | None]:
-    """Read persisted global + per-user overrides safely and merge over base settings.
-
-    For real multi-tenant users (``user_id != DEFAULT_LOCAL_USER_ID``), pure BYOK
-    isolation is strictly enforced: LLM settings, API keys, Agent packs, and
-    ``scoring_strategy_id`` preference come exclusively from ``user_settings``
-    (never inherited from ``.env`` or another user), while global ``tushare_token``
-    comes from ``runtime_settings``.
-    """
-
-    if repository is None:
-        if user_id != DEFAULT_LOCAL_USER_ID:
-            return replace(base, llm_api_key=None, llm_enabled=False), {}, None
-        return base, {}, None
+    """Resolve platform credentials separately from tenant preferences."""
 
     global_overrides: dict[str, str] = {}
     global_updated_at: datetime | None = None
@@ -352,31 +362,52 @@ def resolve_effective_settings(
         except Exception:
             user_overrides, user_updated_at = {}, None
 
-    is_multi_tenant_user = user_id != DEFAULT_LOCAL_USER_ID
-    if is_multi_tenant_user:
-        merged_overrides: dict[str, str] = {
-            k: v for k, v in global_overrides.items() if k in GLOBAL_ONLY_SETTINGS_KEYS
+    cloud_user = base.auth_required and user_id != DEFAULT_LOCAL_USER_ID
+    if cloud_user:
+        if user_role is None:
+            lookup = getattr(repository, "get_user_by_id", None)
+            user_role = getattr(lookup(user_id), "role", "user") if lookup else "user"
+        merged_overrides = {
+            key: value for key, value in global_overrides.items()
+            if key in GLOBAL_ONLY_SETTINGS_KEYS or key.startswith("llm_")
         }
-        merged_overrides.update(
-            {k: v for k, v in user_overrides.items() if k in USER_SCOPED_SETTINGS_KEYS}
-        )
-        effective_base = replace(base, llm_api_key=None, llm_enabled=False)
+        for key in ("agent_strategy_pack_id", "scoring_strategy_id"):
+            if key in user_overrides:
+                merged_overrides[key] = user_overrides[key]
+        if user_role != "admin":
+            from finscope.services.agent_strategies import load_builtin_agent_strategy_packs
+            from finscope.services.strategy_shadow_diff import load_builtin_scoring_strategies
+
+            platform = merge_settings_with_overrides(base, merged_overrides)
+            try:
+                rounds = int(user_overrides.get("llm_debate_rounds", ""))
+            except ValueError:
+                rounds = platform.llm_debate_rounds
+            merged_overrides["llm_debate_rounds"] = str(min(2, max(1, rounds)))
+            if platform.agent_strategy_pack_id not in load_builtin_agent_strategy_packs():
+                merged_overrides["agent_strategy_pack_id"] = "institutional_balanced"
+            if platform.scoring_strategy_id not in load_builtin_scoring_strategies():
+                merged_overrides["scoring_strategy_id"] = "attention_v4_a_share_balanced"
     else:
         merged_overrides = {**global_overrides, **user_overrides}
-        effective_base = base
 
-    if "llm_api_key" in merged_overrides:
-        decrypted = decrypt_user_api_key(
-            merged_overrides["llm_api_key"],
-            settings=base,
-            user_id=user_id,
-        )
-        merged_overrides["llm_api_key"] = decrypted or ""
+    for key in ("llm_api_key", "tushare_token"):
+        if key not in merged_overrides:
+            continue
+        value = merged_overrides[key]
+        if base.auth_required and (cloud_user or key not in user_overrides):
+            # Background warmups also use the platform token without a tenant.
+            value = decrypt_platform_secret(value, settings=base, key_name=key)
+        elif key == "llm_api_key":
+            value = decrypt_user_api_key(value, settings=base, user_id=user_id)
+        elif is_encrypted_secret(value):
+            value = decrypt_platform_secret(value, settings=base, key_name=key)
+        merged_overrides[key] = value or ""
 
     updated_candidates = [dt for dt in (global_updated_at, user_updated_at) if dt is not None]
     updated_at = max(updated_candidates) if updated_candidates else None
     return (
-        merge_settings_with_overrides(effective_base, merged_overrides),
+        merge_settings_with_overrides(base, merged_overrides),
         merged_overrides,
         updated_at,
     )
@@ -409,13 +440,19 @@ def build_runtime_config_projection(
 ) -> dict[str, Any]:
     """Build a strictly masked DTO payload safe for GET/POST API responses."""
 
+    managed = base.auth_required and not include_tushare
     return {
-        "llm_enabled": effective.llm_enabled,
-        "llm_base_url": effective.llm_base_url,
-        "llm_model": effective.llm_model,
+        "deployment_mode": "cloud" if base.auth_required else "local",
+        "llm_managed_by_platform": managed,
+        "max_debate_rounds": 2 if managed else 3,
+        "can_manage_credentials": not managed,
+        "can_customize_strategies": not managed,
+        "llm_enabled": effective.can_use_llm if managed else effective.llm_enabled,
+        "llm_base_url": "" if managed else effective.llm_base_url,
+        "llm_model": "云端托管模型" if managed else effective.llm_model,
         "has_llm_api_key": effective.has_llm_api_key,
-        "llm_api_key_masked": mask_secret(effective.llm_api_key),
-        "llm_api_key_source": _credential_source(
+        "llm_api_key_masked": None if managed else mask_secret(effective.llm_api_key),
+        "llm_api_key_source": ("platform" if effective.has_llm_api_key else "unset") if managed else _credential_source(
             key="llm_api_key",
             overrides=overrides,
             env_value=None if user_is_multi_tenant else base.llm_api_key,
@@ -440,7 +477,7 @@ def build_runtime_config_projection(
             else "unset"
         ),
         "updated_at": updated_at.isoformat() if updated_at is not None else None,
-        "presets": list(LLM_PROVIDER_PRESETS),
+        "presets": [] if managed else list(LLM_PROVIDER_PRESETS),
     }
 
 
@@ -523,6 +560,7 @@ def classify_llm_workflow_error_code(exc: Exception) -> str:
 
 
 _RESEARCH_ERROR_DETAILS: dict[str, tuple[str, str]] = {
+    "trial_quota_exhausted": ("免费试用次数已用完", "请联系管理员获取更多额度，或使用本地部署工作台配合自有 API Key 无限生成。"),
     "llm_insufficient_balance": (
         "模型账号余额不足",
         "当前 API Key 余额不足（HTTP 402），请前往模型服务商充值或在系统设置中更换 API Key。",

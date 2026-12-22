@@ -65,6 +65,11 @@ export function AppShell({ title, children }: AppShellProps) {
               <Tag color={user.role === 'admin' ? 'green' : 'blue'} style={{ marginTop: 4 }}>
                 {user.role === 'admin' ? '管理员' : '内测用户'}
               </Tag>
+              {user.role !== 'admin' && user.brief_quota && !user.brief_quota.unlimited ? (
+                <small style={{ marginTop: 4 }}>
+                  试用简报剩余 {user.brief_quota.remaining ?? 0} / {user.brief_quota.total} 次
+                </small>
+              ) : null}
             </div>
           ),
         },
@@ -119,6 +124,19 @@ export function AppShell({ title, children }: AppShellProps) {
           <PrimaryNav />
 
           <div className="obsidian-topbar__right">
+            {authRequired && user && user.role !== 'admin' && user.brief_quota && !user.brief_quota.unlimited ? (
+              <Link
+                to="/settings"
+                className={`topbar-quota-pill${(user.brief_quota.remaining ?? 0) === 0 ? ' is-empty' : ''}`}
+                title="查看云端研究简报剩余试用次数"
+              >
+                <span>试用简报</span>
+                <strong className="numeric">
+                  {user.brief_quota.remaining ?? 0}/{user.brief_quota.total}
+                </strong>
+              </Link>
+            ) : null}
+
             {developmentDataNotice ? (
               <Tag color="warning" className="top-status-bar__development">
                 <span>{developmentDataNotice}</span>
