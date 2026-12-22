@@ -4,11 +4,22 @@ FinScope 是一个有完整来源审计的 **A 股多智能体研究简报系统
 
 ---
 
+## 两种使用方式
+
+| 方式 | 适用场景 | 入口 / 启动方式 | 数据与模型 Key |
+| --- | --- | --- | --- |
+| **网页端（邀请制体验）** | 免部署直接体验，适合访客与内测用户 | 访问 [https://finscope.studio](https://finscope.studio)，凭管理员发放的**邀请码**注册登录 | 多租户独立隔离；支持 **BYOK**（在设置页填写个人 DeepSeek / OpenAI 兼容 Key，AES-256-GCM 独立加密存储） |
+| **本地个人工作台（自部署）** | 数据完全留在本机、免登录离线/单人研究 | 见下方 [本地开发与启动](#本地开发与启动windows-powershell) 或 [单节点 Docker 部署](#1-单节点一体化部署fastapi--react--sqlite) | 本地 SQLite 缓存，默认免登录（`FINSCOPE_AUTH_REQUIRED=false`），配套 Windows 一键控制门户 |
+
+> **如何获取线上体验邀请码**：线上站点 [https://finscope.studio](https://finscope.studio) 当前为受控内测模式（仅凭邀请码注册），如需体验请联系仓库维护者获取邀请码；或直接按本说明在本地免费部署完整工作台。
+
+---
+
 ## 核心特性
 
 - **全市场 A 股极速筛选与工作台**
   - 启动自动执行全市场截面预热与人气榜同步，主界面零工程按钮、毫秒级分页筛选；单股 K 线与 F10/公告/软风险按需拉取，不阻塞浏览。
-  - **Obsidian Glass 专业行情终端 UI**：人气个股前十循环滚动条、Lightweight Charts v5 双窗格（K 线 / 成交量分离）与长按指标浮窗、三行六卡研究工作台与冻结简报 Markdown / PDF 导出。
+  - **Obsidian Glass 专业行情终端 UI**：人气个股前十循环滚动条、Lightweight Charts v5 双窗格（K 线 / 成交量分离）与长按指标浮窗、三行六卡研究工作台与交互式 HTML 研究简报预览/导出。
 - **可版本化确定性评分引擎（v3 / v4）**
   - 融合 TradingView 26 项技术指标共识、基本面财报与精确同业估值分位，内置 **v4 A 股防追高 / 价值防御策略**（含 20 日均额流动性防线、120 日位阶防追高与低波回撤因子），输出五档方向性评级：`强烈看多` / `看多` / `中立` / `看空` / `强烈看空`。
   - 支持在设置页对候选/自定义 JSON 评分策略执行全市场只读「影子对比预览」，确认无误后再升级生效；硬风险熔断与低覆盖率降档红线不可绕过。
@@ -19,7 +30,7 @@ FinScope 是一个有完整来源审计的 **A 股多智能体研究简报系统
   - 内置东财 F10、AKShare、Baostock、新浪与巨潮官方公告免费降级链，开箱即用；可选配置 Tushare Pro Token 提升全市场盘后同步稳定性。
 - **双模运行与生产级多租户能力**
   - **本地单人模式**（默认）：零配置运行本地 SQLite + 内存线程，免登录即开即用，配套 Windows 一键 [FinScope控制门户.bat](FinScope控制门户.bat)。
-  - **线上多租户模式**：PostgreSQL 16 + Alembic 迁移、Redis 7（分布式锁 / 限流 / 缓存 / PubSub）+ Celery 多队列 Worker/Beat、SSE 实时进度推送与 Nginx 反向代理；采用**邮箱 + 密码 + 邀请码**内测注册、Argon2id 密码哈希、内存短生命周期 JWT + 轮换 `HttpOnly` Refresh Cookie、管理员 RBAC 权限分级与 **每用户独立 AES-256-GCM 加密的 BYOK（自带 API Key）存储**。
+  - **线上多租户模式**：Caddy 2 自动 HTTPS + Nginx 1.27 反向代理 + PostgreSQL 16（Alembic 迁移）+ Redis 7（分布式锁 / 限流 / 缓存 / PubSub）+ Celery 多队列 Worker/Beat + SSE 实时进度推送；采用**邮箱 + 密码 + 邀请码**内测注册、Argon2id 密码哈希、内存短生命周期 JWT + 轮换 `HttpOnly` Refresh Cookie、管理员 RBAC 权限分级与 **每用户独立 AES-256-GCM 加密的 BYOK（自带 API Key）存储**。
 
 ---
 
@@ -32,7 +43,7 @@ FinScope 是一个有完整来源审计的 **A 股多智能体研究简报系统
 | 存储与迁移 | 本地单人 SQLite（WAL）；线上生产 PostgreSQL 16 (`psycopg[binary,pool]`) + Alembic |
 | 缓存与异步队列 | Redis 7 (AOF)、Celery（`llm.research` / `market.enrich` / `market.scheduled`）+ Beat 定时任务 |
 | 认证与安全 | Argon2id、HS256 JWT + `HttpOnly` Refresh Cookie 轮换、AES-256-GCM + AAD 信封加密 |
-| 反向代理与容器 | Nginx 1.27（SPA 托管、限流、SSE 无缓冲）、Docker 多阶段构建与 Docker Compose |
+| 反向代理与容器 | Caddy 2（自动 HTTPS / Let's Encrypt）、Nginx 1.27（SPA 托管、限流、SSE 无缓冲）、Docker 多阶段构建与 Docker Compose |
 
 ---
 
@@ -94,27 +105,30 @@ docker compose ps
 
 安全校验必须保留 `--no-interpolate --quiet`，避免环境变量展开后泄露密钥。启动后直接访问 `http://localhost:8000`（FastAPI 托管前端静态产物与 `/api/v1` 接口，健康检查为 `http://localhost:8000/api/v1/operations/health`）。本地 SQLite 运维状态可通过 `.venv\Scripts\python -m finscope.cli health` 查看；完整运维与备份恢复说明见 [部署与运维](docs/deployment_operations.md)。
 
-### 2. 生产多租户部署（Nginx + FastAPI + PostgreSQL 16 + Redis 7 + Celery）
+### 2. 生产多租户部署（Caddy + Nginx + FastAPI + PostgreSQL 16 + Redis 7 + Celery）
 
 ```bash
-# 1. 复制生产环境模板并填入强随机密钥（切勿提交 .env.prod）
+# 1. 复制生产环境模板并填入域名与强随机密钥（切勿提交 .env.prod）
 cp .env.prod.example .env.prod
+chmod 600 .env.prod
 
 # 2. 校验编排配置（禁止省略 --no-interpolate）
-docker compose -f docker-compose.prod.yml config --no-interpolate --quiet
+docker compose -f docker-compose.prod.yml --env-file .env.prod config --no-interpolate --quiet
 
-# 3. 启动 7 容器生产拓扑（api 启动时自动执行 alembic upgrade head）
+# 3. 启动 8 容器生产拓扑（Caddy 自动签发 HTTPS；api 启动时自动执行 alembic upgrade head）
 docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
 
 # 4. 创建平台管理员与内测邀请码
-docker compose -f docker-compose.prod.yml exec api \
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec -it api \
   python -m finscope.cli create-admin --email admin@yourdomain.com --name 管理员
-docker compose -f docker-compose.prod.yml exec api \
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec api \
   python -m finscope.cli create-invite --created-by admin@yourdomain.com --max-uses 20 --note 首批内测
 
 # 5. 可选：将本地 SQLite 历史缓存幂等迁移至 PostgreSQL
-python scripts/migrate_sqlite_to_pg.py --sqlite data/finscope.db --pg "$FINSCOPE_DATABASE_URL"
+python scripts/migrate_sqlite_to_pg.py --sqlite data/finscope.db --postgres-url "$FINSCOPE_DATABASE_URL" --owner-user-id <admin_user_id>
 ```
+
+完整上线流程（服务器初始化、DNS 配置、全市场首次预热、端到端验收与每日备份）见 [生产部署与上线手册](docs/specs/2026-12-21-production-deployment-finscope-studio.md)。
 
 ---
 
@@ -150,7 +164,7 @@ src/finscope/
   workers/          Celery 多队列 Worker 与 Beat 盘后预热/僵死任务自愈任务
 web/                React + Vite + Ant Design 6 前端工作台
 alembic/            PostgreSQL 16 数据库结构迁移脚本
-deploy/             生产级 Nginx 反向代理、限流与 SSE 配置
+deploy/             生产级 Caddyfile（自动 HTTPS）与 Nginx 反向代理、限流、SSE 配置
 scripts/            控制门户与 SQLite -> PostgreSQL 数据迁移脚本
 tests/              Python 自动化验收测试（含多租户隔离、加密认证、API 边界与部署契约）
 docs/               架构说明、本地运行手册与部署运维文档
