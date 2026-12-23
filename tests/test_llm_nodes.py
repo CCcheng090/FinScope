@@ -267,7 +267,15 @@ def test_synthesis_normalizes_harmless_model_shape_quirks_without_losing_conclus
         claim_evidence=[ClaimEvidence(claim_id="bear-r1-1", claim="空头论点", evidence_ids=["source-1"], debate_round=1, relation="open")],
         evidence_ids=["source-1"], confidence=0.7, debate_round=1, debate_stage="opening",
     )
-    state = {**_state(), "assessments": [bull, bear], "debate_round": 2, "debate_stopped_reason": "max_rounds"}
+    domain = AgentAssessment(
+        agent_name="technical_analyst", stance="neutral", summary="公告", claims=["公告"],
+        claim_evidence=[ClaimEvidence(claim_id="domain-1", claim="公告", evidence_ids=["source-1"])],
+        evidence_ids=["source-1"], confidence=0.7,
+    )
+    for node in (bull, bear):
+        node.claim_evidence[0].upstream_claim_ids = ["domain-1"]
+    state = {**_state(), "assessments": [bull, bear, domain], "debate_round": 1,
+             "debate_stopped_reason": "max_rounds"}
 
     # Realistic deepseek-flash shape quirks: list disagreement, >5 key_facts, echoed debate_meta, Chinese verdict
     quirky_payload = {
@@ -310,7 +318,7 @@ def test_synthesis_normalizes_harmless_model_shape_quirks_without_losing_conclus
     assert verdict.issues[0].bear_claim_ids == ["bear-r1-1"]
 
 
-def test_synthesis_isolates_bad_debate_verdict_on_final_retry_and_preserves_audited_summary() -> None:
+def test_synthesis_restricts_one_sided_verdict_without_extra_retry() -> None:
     from finscope.agents.llm_nodes import request_llm_synthesis_with_verdict
     from finscope.models import AgentAssessment, ClaimEvidence
 
@@ -322,7 +330,6 @@ def test_synthesis_isolates_bad_debate_verdict_on_final_retry_and_preserves_audi
     )
     state = {**_state(), "assessments": [bull], "debate_round": 1, "debate_stopped_reason": "converged"}
 
-    # Always cites bull claim C1 inside bear_claim_ids; attempt 1 retries with hint, attempt 2 preserves summary
     bad_verdict_payload = {
         "final_summary": "多头结论已核验，空头未形成有效反证。",
         "key_facts": [{"claim": "多头结论已核验。", "evidence_ids": ["S1"], "upstream_claim_ids": ["C1"]}],
@@ -348,13 +355,16 @@ def test_synthesis_isolates_bad_debate_verdict_on_final_retry_and_preserves_audi
     summary, assessment, verdict = request_llm_synthesis_with_verdict(
         client=client, model="deepseek-flash", max_tokens=4096, state=state,
     )
-    assert len(client.calls) == 2
-    assert "bull_claim_ids只能填bull_researcher" in client.calls[1]["messages"][0]["content"]
-    assert summary == "多头结论已核验，空头未形成有效反证。"
+    assert len(client.calls) == 1
+    assert "禁止比较性裁决" in client.calls[0]["messages"][0]["content"]
+    meta = json.loads(client.calls[0]["messages"][1]["content"])["debate_meta"]
+    assert meta["debate_complete"] is False and meta["last_complete_round"] == 0
+    assert "未完成双边辩论" in summary == assessment.summary
     assert assessment.agent_name == "llm_synthesizer"
     assert len(assessment.claim_evidence) == 1
-    assert verdict is None
-    assert any("多空裁决引用未通过角色核验" in u for u in assessment.uncertainties)
+    assert verdict.restricted_issue_count == 1
+    assert verdict.issues[0].verdict == "insufficient_evidence"
+    assert not verdict.issues[0].bear_claim_ids
 
 
 def test_synthesis_still_rejects_forbidden_deterministic_override_keys() -> None:
@@ -403,10 +413,14 @@ def test_manager_normalizes_executive_and_isolates_invalid_verdict():
     update = make_llm_synthesis_node(client=client, model="test")(state)
     assert len(client.calls) == 2
     assert "FinScope 首席研究主编与综合裁决官" in client.calls[0]["messages"][0]["content"]
-    assert update["final_summary"] == "回款承压"
-    assert update.get("debate_verdict") is None
-    assert update["executive_brief"].headline == "题" * 120
-    assert update["executive_brief"].key_drivers == ["营收增长"]
+    assert "未完成双边辩论" in update["final_summary"]
+    assert update["debate_verdict"].debate_complete is False
+    assert update["executive_brief"] is None
+    clean = make_llm_synthesis_node(client=_Client({
+        "final_summary": "回款承压", "executive_brief": executive,
+    }), model="test")(_state())
+    assert clean["executive_brief"].headline == "题" * 120
+    assert clean["executive_brief"].key_drivers == ["营收增长"]
 
 
 @pytest.mark.parametrize("key", [
@@ -443,3 +457,114 @@ def test_scenario_rejects_trading_advice_and_predictions(implication):
     update = make_llm_synthesis_node(client=client, model="test")(_state())
     assert update["executive_brief"] is None
     assert update["final_summary"] == "回款承压"
+
+
+@pytest.mark.parametrize("available", [False, True])
+@pytest.mark.parametrize("field", ["data_gaps", "uncertainties"])
+def test_explained_empty_opening_is_server_classified(available, field):
+    from finscope.models import AgentAssessment, ClaimEvidence
+
+    state = _state()
+    if available:
+        state["assessments"].append(AgentAssessment(
+            agent_name="technical_analyst", stance="neutral", confidence=.5, summary="fact",
+            claims=["fact"], claim_evidence=[ClaimEvidence(
+                claim_id="domain", claim="fact", evidence_ids=["source-1"],
+            )],
+        ))
+    client = _Client({"summary": "gap", "confidence": 0, "findings": [], field: ["gap"],
+                      "outcome": "ok", "validation_code": "forged"})
+    node = request_llm_assessment(client=client, model="test", state=state, stance="risk",
+                                  agent_name="bear_researcher", debate_round=1, debate_stage="opening")
+    assert len(client.calls) == 1 and node.validation_code is None
+    assert node.outcome == ("abstained" if available else "no_upstream")
+
+
+@pytest.mark.parametrize("relation", ["open", "synthesize", "unknown", "attack"])
+def test_rebuttal_rejects_illegal_relation(relation):
+    client = _Client(dict(summary="fact", confidence=.5, findings=[
+        dict(claim="fact", evidence_ids=["S1"], relation=relation),
+    ]))
+    result = request_llm_assessment(client=client, model="test", state=_state(), stance="risk",
+                                    agent_name="bear_researcher", debate_round=2, debate_stage="rebuttal")
+    assert result.validation_code == "invalid_relation" and len(client.calls) == 2
+
+
+@pytest.mark.parametrize("owner,number,code", [
+    ("bear_researcher", 1, "wrong_target_role"),
+    ("bull_researcher", 2, "wrong_target_round"),
+    ("bull_researcher", None, "wrong_target_round"),
+])
+def test_target_error_attributes(owner, number, code):
+    from finscope.agents.llm_nodes import _validate_required_upstream_lineage
+    from finscope.models import ClaimEvidence
+
+    with pytest.raises(LLMOutputError) as caught:
+        _validate_required_upstream_lineage(
+            agent_name="bear_researcher", debate_stage="rebuttal", debate_round=2, data_gaps=[],
+            mappings=[ClaimEvidence(claim="challenge", evidence_ids=["s"], target_claim_ids=["target"])],
+            upstream_agent_by_claim_id={"target": owner}, upstream_round_by_claim_id={"target": number},
+        )
+    assert caught.value.validation_code == code
+    assert caught.value.item_index == 0 and caught.value.field_name == "target_claim_ids"
+
+
+def test_known_but_omitted_alias_is_not_an_unknown_source(monkeypatch):
+    from finscope.agents import llm_nodes
+
+    monkeypatch.setattr(llm_nodes, "_prompt_sources", lambda *a, **kw: [])
+    result = request_llm_assessment(client=_Client(_payload()), model="test", state=_state(),
+                                    agent_name="technical_analyst", stance="neutral")
+    assert result.validation_code == "source_not_visible"
+
+
+@pytest.mark.parametrize("missing", ["recover", "absent", "role_boundary"])
+def test_partial_projection_never_weakens_remaining_claims(monkeypatch, missing):
+    from finscope.agents import llm_nodes
+    from finscope.models import AgentAssessment, ClaimEvidence
+    from finscope.services.research_telemetry import register_telemetry_sink
+
+    state = _state()
+    source = state["sources"]["source-1"]
+    for sid in ("source-2", "source-3"):
+        state["sources"][sid] = source.model_copy(update={"source_id": sid, "title": sid})
+    state["assessments"] = [AgentAssessment(
+        agent_name="technical_analyst", stance="neutral", confidence=.5, summary="domain",
+        claims=["first", "second"], claim_evidence=[
+            ClaimEvidence(claim_id="first", claim="first", evidence_ids=["source-1", "source-3"]),
+            ClaimEvidence(claim_id="second", claim="second", evidence_ids=["source-1", "source-2"]),
+        ],
+    )]
+    project = llm_nodes._prompt_sources
+    if missing == "recover":
+        def omit(*args, **kwargs):
+            assert "source-3" in kwargs["protected_source_ids"]
+            return [row for row in project(*args, **kwargs) if row["source_id"] != "S3"]
+        monkeypatch.setattr(llm_nodes, "_prompt_sources", omit)
+    elif missing == "absent":
+        del state["sources"]["source-3"]
+    else:
+        monkeypatch.setattr(llm_nodes, "_sources_for_role", lambda state, role: {
+            sid: source for sid, source in state["sources"].items() if sid != "source-3"
+        })
+    ids = ["S1", "S3"] if missing == "role_boundary" else ["S1"]
+    client = _Client(dict(summary="fact", confidence=.6, findings=[dict(
+        claim="claim", evidence_ids=ids, upstream_claim_ids=["C2"], relation="open",
+    )]))
+    events = []
+    with register_telemetry_sink(events.append):
+        node = request_llm_assessment(client=client, state=state, model="test", agent_name="bear_researcher",
+                                      stance="risk", debate_round=1, debate_stage="opening")
+    assert len(client.calls) == 2 and node.outcome == "invalid_output"
+    checks = [e for e in events if e["event_type"] == "llm_validation_outcome"]
+    gaps = [e for e in checks if e["validation_code"] == "projection_incomplete"]
+    payload = json.loads(client.calls[0]["messages"][1]["content"])
+    if missing == "recover":
+        assert not gaps and payload["allowed_domain_claim_ids"] == ["C1", "C2"]
+        assert "S3" in payload["allowed_source_ids"] and payload["sources"][-1]["excerpt"] == source.excerpt
+    else:
+        assert len(gaps) == 1 and not gaps[0]["exhausted"] and gaps[0]["attempt"] == 0
+        assert payload["projection_gaps"] and payload["allowed_domain_claim_ids"] == ["C2"]
+        assert [c["claim_id"] for c in payload["upstream_claims"]] == ["C2"]
+        assert "S3" not in payload["allowed_source_ids"]
+    assert node.validation_code == ("source_not_visible" if missing == "role_boundary" else "missing_required_source")

@@ -599,4 +599,50 @@ describe('ArchivePage', () => {
     expect(useAuthStore.getState().user?.display_name).toBe('Bob')
     expect(useAuthStore.getState().user?.brief_quota?.remaining).toBe(4)
   })
+
+  it('hides directional verdict tag and displays integrity note in workbench recent briefs when debate_complete is false', async () => {
+    server.use(
+      http.get(/\/api\/v1\/stocks\/600519\.SH\/workbench$/, () => HttpResponse.json({
+        data: {
+          ...workbenchPayload.data,
+          recent_briefs: [
+            {
+              run_id: 'run-incomplete-1',
+              created_at: '2026-12-23T16:25:48',
+              model_name: 'deepseek-flash',
+              prompt_version: 'debate-v3-r3@institutional_balanced',
+              snapshot_state: 'valid',
+              risk_level: 'medium',
+              verdict_winner: 'bull',
+              debate_complete: false,
+              debate_integrity_note: '空方第 1 轮引用校验未通过，未完成双边辩论。已保留领域分析和多方观点，本次不作多空比较。',
+              final_summary: '多头全面胜出，强烈看好。',
+            },
+            {
+              run_id: 'run-incomplete-no-note',
+              created_at: '2026-12-23T16:20:00',
+              model_name: 'deepseek-flash',
+              prompt_version: 'debate-v3-r3@institutional_balanced',
+              snapshot_state: 'valid',
+              risk_level: 'medium',
+              verdict_winner: 'bull',
+              debate_complete: false,
+              debate_integrity_note: null,
+              final_summary: '不应泄露的方向性旧摘要。',
+            },
+          ],
+        },
+        error: null,
+      })),
+    )
+
+    renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
+    await screen.findByText('贵州茅台')
+    expect(await screen.findAllByText('双边辩论未完成')).toHaveLength(2)
+    expect(screen.getByText(/空方第 1 轮引用校验未通过/)).toBeVisible()
+    expect(screen.getByText('双边辩论未完成，已保留领域分析与可核验单边观点，本次不作多空比较。')).toBeVisible()
+    expect(screen.queryByText('多头占优')).not.toBeInTheDocument()
+    expect(screen.queryByText('多头全面胜出，强烈看好。')).not.toBeInTheDocument()
+    expect(screen.queryByText('不应泄露的方向性旧摘要。')).not.toBeInTheDocument()
+  })
 })

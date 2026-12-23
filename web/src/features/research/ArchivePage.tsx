@@ -1,6 +1,6 @@
 import { ArrowLeftOutlined, DeleteOutlined, DownloadOutlined, EyeOutlined, FileSearchOutlined } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Button, Card, Checkbox, Descriptions, Empty, message, Popconfirm, Space, Table, Tabs, Tag, Timeline, Typography } from 'antd'
+import { Alert, Button, Card, Checkbox, Descriptions, Empty, message, Popconfirm, Space, Table, Tabs, Tag, Timeline, Typography } from 'antd'
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { dataAdapter } from '../../app/dataBoundary'
@@ -115,15 +115,43 @@ export function ResearchBrief({ run }: { run: ResearchRunDetail }) {
     const hasDedicatedNews = run.brief.assessments.some(
       (item) => item.agent_name === 'news_event_analyst' || item.agent_name === 'news',
     )
+    const sanitizeManager = model.debateIntegrity.isAdversarial
+      && !model.debateIntegrity.allowComparativeExecutive
+      && Boolean(model.debateIntegrity.bannerMessage)
     for (const assessment of run.brief.assessments) {
       if (assessment.agent_name === 'event_analysis' && hasDedicatedNews) continue
       const canonicalName = agentAliases[assessment.agent_name]
-      if (canonicalName) initial[canonicalName].push(assessment)
+      if (!canonicalName) continue
+      if (canonicalName === 'manager' && sanitizeManager && model.debateIntegrity.bannerMessage) {
+        const safeNote = model.debateIntegrity.bannerMessage
+        initial.manager.push({
+          ...assessment,
+          summary: safeNote,
+          uncertainties: assessment.uncertainties.map((entry) =>
+            entry.startsWith('核心分歧：') ? safeNote : entry,
+          ),
+        })
+      } else {
+        initial[canonicalName].push(assessment)
+      }
     }
     return initial
-  }, [run.brief.assessments])
+  }, [model.debateIntegrity.allowComparativeExecutive, model.debateIntegrity.bannerMessage, model.debateIntegrity.isAdversarial, run.brief.assessments])
   const sourceStatusByDomain = useMemo(() => Object.fromEntries(sources.map((source) => [source.source_type, '归档资料'])), [sources])
-  const scoreItems = snapshot ? frozenScoreItems(snapshot) : []
+  const scoreItems = useMemo(() => {
+    const base = snapshot ? frozenScoreItems(snapshot) : []
+    const extra = [
+      { key: 'saved-evidence-coverage', label: '已保存结论的证据覆盖率', children: `${model.evidenceCompletenessPct}%` },
+    ]
+    if (model.debateIntegrity.isAdversarial) {
+      extra.push({
+        key: 'debate-integrity',
+        label: '多空辩论完整性',
+        children: model.debateIntegrity.statusLabel,
+      })
+    }
+    return [...base, ...extra]
+  }, [model.debateIntegrity.isAdversarial, model.debateIntegrity.statusLabel, model.evidenceCompletenessPct, snapshot])
   const hasAdversarialDebate = model.hasAdversarialDebate
   const exec = model.executive
 
@@ -300,7 +328,14 @@ export function ResearchBrief({ run }: { run: ResearchRunDetail }) {
           <div>
             <Space size={8} wrap>
               <Tag color="green">研究简报</Tag>
-              <Tag color="blue">{exec.verdictTag}</Tag>
+              <Tag color={model.debateIntegrity.isAdversarial && !model.debateIntegrity.allowComparativeExecutive ? 'gold' : 'blue'}>
+                {exec.verdictTag}
+              </Tag>
+              {model.debateIntegrity.isAdversarial ? (
+                <Tag color={model.debateIntegrity.statusTone === 'positive' ? 'green' : 'gold'}>
+                  多空辩论：{model.debateIntegrity.statusLabel}
+                </Tag>
+              ) : null}
             </Space>
             <Typography.Title level={2}>{run.name} · {run.ts_code}</Typography.Title>
             <Typography.Title level={4} className="research-brief__headline">{exec.headline}</Typography.Title>
@@ -319,6 +354,22 @@ export function ResearchBrief({ run }: { run: ResearchRunDetail }) {
           <Typography.Paragraph className="research-brief__summary">{exec.coreThesis}</Typography.Paragraph>
         ) : null}
       </Card>
+
+      {model.debateIntegrity.bannerMessage ? (
+        <Alert
+          type="warning"
+          showIcon
+          className="research-brief__row"
+          title={
+            model.debateIntegrity.status === 'unknown'
+              ? '历史记录无法确认双边完整性'
+              : model.debateIntegrity.debateComplete === true
+                ? '部分议题缺少有效双边引用'
+                : '双边辩论未完整完成'
+          }
+          description={model.debateIntegrity.bannerMessage}
+        />
+      ) : null}
 
       <Tabs
         className="research-brief__tabs"

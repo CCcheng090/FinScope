@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import socket
+
+import pytest
 from datetime import datetime
 
 from finscope.data.models import DailyBar, Security
@@ -165,3 +169,90 @@ def test_archive_returns_frozen_executive_brief(api_client, api_repository) -> N
     response = api_client.get(f"/api/v1/research-runs/{run_id}")
     assert response.status_code == 200
     assert response.json()["data"]["brief"]["executive_brief"] == executive.model_dump(mode="json")
+
+
+@pytest.mark.parametrize("case", range(15))
+def test_frozen_debate_read_guards(api_client, api_repository, monkeypatch, case):
+    """Six one-sided archives, six controls, one v2 and two orphaned citations."""
+    api_repository.upsert_securities([Security(ts_code="600519.SH", name="贵州茅台")])
+    run_id = _archive(api_repository)
+
+    def frozen():
+        with api_repository._connection() as db:
+            return db.execute("SELECT brief_json FROM research_runs WHERE run_id=?", (run_id,)).fetchone()[0]
+
+    payload = json.loads(frozen())
+    nodes = payload["assessments"]
+    for node in nodes:
+        node.pop("outcome", None)
+        node.pop("validation_code", None)
+    if case != 12:
+        for node in nodes[1:]:
+            node.update(debate_round=1, debate_stage="opening")
+            node["claim_evidence"][0].update(debate_round=1, relation="open", upstream_claim_ids=["technical-1"])
+        if case < 6:
+            missing = nodes[1 + case % 2]
+            if case < 2:
+                nodes.remove(missing)
+            else:
+                missing.update(claims=[], claim_evidence=[], evidence_ids=[],
+                               uncertainties=["reason_code=structured_output_invalid"] if case < 4 else [])
+        if case == 11:
+            for node, opponent in zip(nodes[1:], ("bear-1", "bull-1")):
+                claim = dict(node["claim_evidence"][0], debate_round=2, relation="defend",
+                             upstream_claim_ids=[opponent], target_claim_ids=[opponent])
+                claim["claim_id"] = claim["claim_id"].replace("-1", "-2")
+                nodes.append(dict(node, debate_round=2, debate_stage="rebuttal", claim_evidence=[claim]))
+        payload["debate_verdict"] = dict(
+            rounds_completed=2 if case == 11 else 1,
+            stopped_reason="converged" if case < 6 or case == 11 else "max_rounds",
+            consensus_points=["consensus"], issues=[dict(
+                topic="topic", verdict="bull_stronger", evidence_assessment="comparison",
+                resolution_condition="check", bull_claim_ids=[] if case in (0, 2, 4) else ["bull-1"],
+                bear_claim_ids=[] if case in (1, 3, 5) else ["bear-1"],
+            )],
+        )
+    if case in (13, 14):
+        # A current source with this ID must never repair a frozen citation.
+        api_repository.upsert_sources([SourceReference(
+            source_id="live-only", source_type="market", title="当前行情", published_at=NOW,
+        )])
+        for node in nodes if case == 14 else [nodes[2]]:
+            node["evidence_ids"].append("live-only")
+            node["claim_evidence"][0]["evidence_ids"].append("live-only")
+        nodes.append(dict(
+            agent_name="llm_synthesizer" if case == 13 else "research_manager",
+            stance="neutral", summary="多头显著占优", confidence=.6,
+            uncertainties=["核心分歧：多头显著占优", "缺少账龄明细", "reason_code=degraded"],
+        ))
+        payload["debate_verdict"]["issues"][0].update(
+            topic="多头显著占优", resolution_condition="继续认可多头显著占优",
+        )
+    raw = json.dumps(payload, ensure_ascii=False)
+    assert ResearchBrief.model_validate_json(raw).assessments[0].outcome is None
+    with api_repository._connection() as db:
+        db.execute("UPDATE research_runs SET brief_json=? WHERE run_id=?", (raw, run_id))
+        db.commit()
+    assert frozen() == raw
+    monkeypatch.setattr(socket.socket, "connect", lambda *_: pytest.fail("external request"))
+    recent = api_client.get("/api/v1/stocks/600519.SH/workbench").json()["data"]["recent_briefs"][0]
+    detail = api_client.get(f"/api/v1/research-runs/{run_id}").json()["data"]["brief"]
+    assert frozen() == raw
+    assert detail["final_summary"] == recent["final_summary"]
+    if case in (13, 14):
+        assert "多头显著占优" not in json.dumps(detail, ensure_ascii=False)
+        assert detail["assessments"][-1]["uncertainties"] == [
+            recent["debate_integrity_note"], "缺少账龄明细", "reason_code=degraded",
+        ]
+        assert detail["debate_verdict"]["debate_complete"] is False
+        assert detail["debate_verdict"]["issues"][0]["bear_claim_ids"] == []
+    if case < 6 or case in (13, 14):
+        assert recent["debate_complete"] is False and recent["debate_integrity_note"]
+        assert recent["verdict_winner"] == "insufficient_evidence"
+        assert detail["final_summary"] != payload["final_summary"]
+        assert detail["debate_verdict"]["issues"][0]["verdict"] == "insufficient_evidence"
+        assert not detail["debate_verdict"]["consensus_points"]
+    else:
+        assert recent["debate_complete"] is (True if case < 12 else None)
+        assert recent["verdict_winner"] == ("bull" if case < 12 else None)
+        assert detail["final_summary"] == payload["final_summary"]

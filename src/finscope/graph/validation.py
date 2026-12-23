@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
-
-from finscope.models import AgentAssessment, EventType, ResearchBrief, SourceReference, StockEvent
+from dataclasses import dataclass
+from finscope.models import (
+    AgentAssessment, DebateVerdict, EventType, ResearchBrief, SourceReference, StockEvent,
+)
 from finscope.research.contracts import ScorecardResearchBoundary
 
 
@@ -434,6 +436,213 @@ def invalid_claim_lineage_claim_ids(assessments: list[AgentAssessment]) -> set[s
     return invalid_ids
 
 
+DEBATERS = ("bull_researcher", "bear_researcher")
+_FAILURES = ("missing_node", "invalid_output", "no_upstream", "abstained")
+
+
+@dataclass(frozen=True)
+class DebateIntegrity:
+    is_adversarial: bool
+    debate_complete: bool | None
+    stop_detail: str | None
+    affected_roles: list[str]
+    last_complete_round: int
+    valid_ids: dict[str, set[str]]
+    bilateral: list[bool]
+
+    @property
+    def note(self) -> str | None:
+        if self.debate_complete is False:
+            side = {DEBATERS[0]: "多方", DEBATERS[1]: "空方"}
+            who = "、".join(side[r] for r in self.affected_roles) or "双方"
+            if not self.stop_detail:
+                return "历史记录无法确认双边完整性，未完成双边辩论，本次不作多空比较。"
+            retained = [side[r] + "观点" for r in DEBATERS if self.valid_ids[r]]
+            materials = "领域分析" + ("和" + "、".join(retained) if retained else "")
+            reason = {
+                "invalid_output": "引用校验未通过", "missing_node": "缺少有效发言记录",
+                "no_upstream": "缺少可用上游观点", "abstained": "未找到可核验的反证",
+            }.get(self.stop_detail, "历史记录无法确认双边完整性")
+            return (f"{who}第 {self.last_complete_round + 1} 轮{reason}，未完成双边辩论。"
+                    f"已保留{materials}，本次不作多空比较。")
+        if not all(self.bilateral):
+            return "部分议题缺少有效双边引用，本次不作整体多空比较。"
+        return None
+
+
+def evaluate_debate_integrity(
+    brief_or_assessments: ResearchBrief | list[AgentAssessment],
+    debate_verdict: DebateVerdict | None = None, *, through_round: int | None = None,
+    sources: Mapping[str, SourceReference] | None = None,
+) -> DebateIntegrity:
+    """Replay consecutive rounds without trusting persisted success flags."""
+    if isinstance(brief_or_assessments, ResearchBrief):
+        assessments = brief_or_assessments.assessments
+        debate_verdict = brief_or_assessments.debate_verdict
+    else:
+        assessments = brief_or_assessments
+    verdict = debate_verdict
+    nodes = [a for a in assessments if a.agent_name in DEBATERS and a.debate_round]
+    rounds = max([through_round or 0, verdict.rounds_completed if verdict else 0,
+                  *(a.debate_round for a in nodes)])
+    valid = {role: set() for role in DEBATERS}
+    if not rounds:
+        return DebateIntegrity(False, None, None, [], 0, valid, [])
+    if not nodes and through_round is None and verdict and verdict.stop_detail is None:
+        legacy = verdict.debate_complete is None and verdict.stopped_reason != "insufficient_upstream"
+        # A second audit of the neutral projection must not invent missing speakers.
+        already_guarded = (
+            verdict.debate_complete is False and verdict.stopped_reason == "insufficient_upstream"
+            and verdict.last_complete_round == 0 and not verdict.affected_roles
+            and verdict.restricted_issue_count is not None
+        )
+        if legacy or already_guarded:
+            return DebateIntegrity(True, False, None, [], 0, valid, [False] * len(verdict.issues))
+    # The legacy mixed-ID audit invalidates every identified claim if a single
+    # ID is absent. Isolate those records here and reject their owners below.
+    identified = [
+        a.model_copy(update={"claim_evidence": [c for c in a.claim_evidence if c.claim_id]})
+        for a in assessments if a.agent_name in LINEAGE_AGENT_NAMES
+    ]
+    detail = verdict.stop_detail if verdict else None
+    affected = [r for r in DEBATERS if verdict and r in verdict.affected_roles]
+    last = 0
+    for number in range(1, rounds + 1):
+        prefix = [a for a in identified if not a.debate_round or a.debate_round <= number]
+        invalid = invalid_claim_lineage_claim_ids(prefix)
+        domain_ids = {
+            c.claim_id for a in prefix if a.agent_name in DOMAIN_AGENT_NAMES
+            and a.outcome in (None, "ok") for c in a.claim_evidence
+            if c.evidence_ids and (sources is None or set(c.evidence_ids) <= set(sources))
+        }
+        prior = {role: ids.copy() for role, ids in valid.items()}
+        allowed_upstream = domain_ids.union(*prior.values())
+        failures = {}
+        for role in DEBATERS:
+            matches = [a for a in nodes if a.agent_name == role and a.debate_round == number]
+            if not matches:
+                failures[role] = "missing_node"
+                continue
+            node = matches[0]
+            if len(matches) != 1 or node.outcome == "invalid_output":
+                failures[role] = "invalid_output"
+                continue
+            if not node.claim_evidence:
+                failures[role] = (node.outcome if node.outcome in ("abstained", "no_upstream")
+                                  else "invalid_output")
+                continue
+            opponent = DEBATERS[1] if role == DEBATERS[0] else DEBATERS[0]
+            allowed = {None, "open"} if number == 1 else {None, "concede", "rebut", "defend"}
+            if node.outcome not in (None, "ok") or node.validation_code or any(
+                not c.claim_id or c.claim_id in invalid or c.debate_round not in (None, number)
+                or not c.evidence_ids or (sources is not None and set(c.evidence_ids) - set(sources))
+                or not set(c.upstream_claim_ids) <= allowed_upstream
+                or (number == 1 and not domain_ids.intersection(c.upstream_claim_ids))
+                or c.relation not in allowed or (number == 1 and c.target_claim_ids)
+                or (number > 1 and (not c.target_claim_ids or
+                    not set(c.target_claim_ids) <= prior[opponent]))
+                for c in node.claim_evidence
+            ):
+                failures[role] = "invalid_output"
+                continue
+            valid[role].update(c.claim_id for c in node.claim_evidence)
+        if failures:
+            detail = next(d for d in _FAILURES if d in failures.values())
+            affected = list(failures)
+            if (all(a.outcome is None for a in nodes) and detail == "invalid_output"
+                    and not through_round and not (verdict and verdict.stop_detail)):
+                detail = None
+            break
+        last = number
+    complete = last == rounds
+    if complete and verdict and (verdict.debate_complete is False or detail in _FAILURES
+                                 or verdict.stopped_reason == "insufficient_upstream"):
+        complete = False
+        last = min(last, verdict.last_complete_round or 0)
+    bilateral = [
+        bool(issue.bull_claim_ids and issue.bear_claim_ids
+             and set(issue.bull_claim_ids) <= valid[DEBATERS[0]]
+             and set(issue.bear_claim_ids) <= valid[DEBATERS[1]])
+        for issue in (verdict.issues if verdict else [])
+    ]
+    return DebateIntegrity(True, complete, detail, affected, last, valid, bilateral)
+
+
+def verdict_from_state(state) -> DebateVerdict | None:
+    """Carry moderator results even if synthesis failed or both speakers were absent."""
+    verdict = state.get("debate_verdict")
+    if not state.get("debate_round"):
+        return verdict
+    if verdict is None:
+        verdict = DebateVerdict(rounds_completed=state["debate_round"])
+    return verdict.model_copy(update={
+        "rounds_completed": state["debate_round"],
+        "stopped_reason": state.get("debate_stopped_reason", verdict.stopped_reason),
+        "debate_complete": state.get("debate_complete", verdict.debate_complete),
+        "stop_detail": state.get("debate_stop_detail", verdict.stop_detail),
+        "affected_roles": state.get("debate_affected_roles", verdict.affected_roles),
+        "last_complete_round": state.get("debate_last_complete_round", verdict.last_complete_round),
+    })
+
+
+def enforce_debate_verdict_integrity(
+    assessments: list[AgentAssessment], debate_verdict: DebateVerdict | None = None, *,
+    sources: Mapping[str, SourceReference] | None = None,
+) -> tuple[DebateVerdict | None, DebateIntegrity]:
+    audit = evaluate_debate_integrity(assessments, debate_verdict, sources=sources)
+    if not audit.is_adversarial:
+        return debate_verdict, audit
+    verdict = debate_verdict or DebateVerdict(rounds_completed=max(
+        a.debate_round or 0 for a in assessments
+    ))
+    restricted = verdict.restricted_issue_count or 0
+    issues = []
+    for idx, (issue, bilateral) in enumerate(zip(verdict.issues, audit.bilateral, strict=True), 1):
+        update = {
+            "bull_claim_ids": [i for i in issue.bull_claim_ids if i in audit.valid_ids[DEBATERS[0]]],
+            "bear_claim_ids": [i for i in issue.bear_claim_ids if i in audit.valid_ids[DEBATERS[1]]],
+        }
+        if not audit.debate_complete or not bilateral:
+            restricted += int(issue.verdict != "insufficient_evidence")
+            update.update(
+                topic=f"第 {idx} 项待核验议题（双边依据不足）",
+                verdict="insufficient_evidence",
+                evidence_assessment=audit.note,
+                resolution_condition="需补充完整双边可核验来源与有效多空论据后重新评估。",
+            )
+        issues.append(issue.model_copy(update=update))
+    return verdict.model_copy(update={
+        "issues": issues, "restricted_issue_count": restricted,
+        "debate_complete": audit.debate_complete, "stop_detail": audit.stop_detail,
+        "affected_roles": audit.affected_roles, "last_complete_round": audit.last_complete_round,
+        "stopped_reason": verdict.stopped_reason if audit.debate_complete else "insufficient_upstream",
+        "consensus_points": verdict.consensus_points if audit.debate_complete else [],
+    }), audit
+
+
+def _guard_manager(assessment: AgentAssessment, note: str) -> AgentAssessment:
+    if assessment.agent_name not in MANAGER_AGENT_NAMES:
+        return assessment
+    uncertainties = []
+    for text in assessment.uncertainties:
+        if text.lstrip().startswith("核心分歧：") or text == note:
+            if note in uncertainties:
+                continue
+            text = note
+        uncertainties.append(text)
+    return assessment.model_copy(update={"summary": note, "uncertainties": uncertainties})
+
+
+def guarded_brief(brief: ResearchBrief, *, sources=None) -> ResearchBrief:
+    verdict, audit = enforce_debate_verdict_integrity(brief.assessments, brief.debate_verdict, sources=sources)
+    changes = {"debate_verdict": verdict}
+    if audit.note:
+        changes.update(final_summary=audit.note, executive_brief=None, assessments=[
+            _guard_manager(a, audit.note) for a in brief.assessments
+        ])
+    return brief.model_copy(update=changes)
+
+
 def validate_claim_lineage(brief: ResearchBrief) -> None:
     """Reject an identified brief whose global conclusion lineage is unsafe."""
 
@@ -462,6 +671,8 @@ def validate_evidence_chain(
     *, boundary: ScorecardResearchBoundary | None = None,
 ) -> None:
     validate_claim_lineage(brief)
+    if guarded_brief(brief, sources=sources) != brief:
+        raise ValueError("debate_verdict or summary failed final integrity audit")
     known_ids = set(sources)
     used_ids = {
         evidence_id

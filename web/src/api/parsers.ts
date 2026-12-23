@@ -115,6 +115,8 @@ function isWorkbenchRecentBrief(value: unknown): boolean {
     && has(value, 'snapshot_state', isString)
     && optional(value, 'risk_level', isNullableString)
     && has(value, 'final_summary', isString)
+    && optional(value, 'debate_complete', isNullableBoolean)
+    && optional(value, 'debate_integrity_note', isNullableString)
     && optional(value, 'verdict_winner', isNullableString)
     && optional(value, 'verdict_conviction', isNullableString)
     && optional(value, 'debate_rounds_completed', isNullableNumber)
@@ -185,10 +187,56 @@ function isExecutiveBrief(value: unknown): boolean {
   )
 }
 
+const agentOutcomes = new Set(['ok', 'abstained', 'no_upstream', 'invalid_output'])
+const debateStopDetails = new Set([
+  'invalid_output', 'missing_node', 'no_upstream', 'abstained', 'conceded', 'no_new_evidence', 'max_rounds',
+])
+const debateStoppedReasons = new Set(['max_rounds', 'converged', 'insufficient_upstream'])
+const debateIssueVerdicts = new Set(['bull_stronger', 'bear_stronger', 'balanced', 'insufficient_evidence'])
+
+function isDebateIssueVerdict(value: unknown): boolean {
+  return isRecord(value)
+    && has(value, 'topic', isString)
+    && has(value, 'bull_claim_ids', isStringArray)
+    && has(value, 'bear_claim_ids', isStringArray)
+    && has(value, 'evidence_assessment', isString)
+    && has(value, 'verdict', (item) => isString(item) && debateIssueVerdicts.has(item))
+    && has(value, 'resolution_condition', isString)
+}
+
+function isDebateVerdict(value: unknown): boolean {
+  return value === null || (
+    isRecord(value)
+    && has(value, 'rounds_completed', isNumber)
+    && has(value, 'stopped_reason', (item) => isString(item) && debateStoppedReasons.has(item))
+    && optional(value, 'debate_complete', isNullableBoolean)
+    && optional(value, 'stop_detail', (item) => item === null || (isString(item) && debateStopDetails.has(item)))
+    && optional(value, 'affected_roles', isStringArray)
+    && optional(value, 'last_complete_round', isNullableNumber)
+    && optional(value, 'restricted_issue_count', isNullableNumber)
+    && has(value, 'consensus_points', isStringArray)
+    && Array.isArray(value.issues)
+    && value.issues.every(isDebateIssueVerdict)
+    && has(value, 'key_watch_triggers', isStringArray)
+  )
+}
+
 export function isResearchRunDetail(value: unknown): value is ResearchRunDetail {
   if (!isResearchRunListItem(value) || !isRecord(value) || !(value.scorecard_id === null || isString(value.scorecard_id)) || !isRecord(value.brief) || !has(value.brief, 'final_summary', isString) || !has(value.brief, 'risk_level', isString) || !has(value.brief, 'evidence_completeness', isNumber) || !has(value.brief, 'action', isString) || !has(value.brief, 'generated_at', isString) || !has(value.brief, 'disclaimer', isString) || !isRecord(value.brief.event) || !Array.isArray(value.brief.assessments)) return false
   if (!optional(value.brief, 'executive_brief', isExecutiveBrief)) return false
-  const assessmentsValid = value.brief.assessments.every((item) => isRecord(item) && has(item, 'agent_name', isString) && has(item, 'stance', isString) && has(item, 'summary', isString) && has(item, 'claims', isStringArray) && has(item, 'evidence_ids', isStringArray) && has(item, 'uncertainties', isStringArray) && has(item, 'confidence', isNumber))
+  if (!optional(value.brief, 'debate_verdict', isDebateVerdict)) return false
+  const assessmentsValid = value.brief.assessments.every((item) =>
+    isRecord(item)
+    && has(item, 'agent_name', isString)
+    && has(item, 'stance', isString)
+    && has(item, 'summary', isString)
+    && has(item, 'claims', isStringArray)
+    && has(item, 'evidence_ids', isStringArray)
+    && has(item, 'uncertainties', isStringArray)
+    && has(item, 'confidence', isNumber)
+    && optional(item, 'outcome', (v) => v === null || (isString(v) && agentOutcomes.has(v)))
+    && optional(item, 'validation_code', isNullableString),
+  )
   if (!assessmentsValid) return false
   if (value.snapshot === null) return true
   return isRecord(value.snapshot) && has(value.snapshot, 'version', isString) && has(value.snapshot, 'scorecard_id', isString) && isRecord(value.snapshot.scorecard) && isRecord(value.snapshot.sources) && Object.values(value.snapshot.sources).every(isSource) && has(value.snapshot, 'resolved_source_ids', isStringArray) && has(value.snapshot, 'unresolved_source_ids', isStringArray) && has(value.snapshot, 'data_gaps', isStringArray)

@@ -13,6 +13,7 @@ from statistics import fmean
 from urllib.parse import urlsplit, urlunsplit
 
 from finscope.api.schemas.overview import CandidateRiskTone
+from finscope.graph.validation import enforce_debate_verdict_integrity, guarded_brief
 from finscope.research.scoring import RATING_LABELS, ResearchScorecard
 from finscope.services.risk_radar import build_risk_radar
 from finscope.storage import (
@@ -640,7 +641,9 @@ def workbench(
         except Exception:
             archived_runs = ()
         for item in archived_runs:
-            verdict = getattr(item.brief, "debate_verdict", None)
+            verdict, audit = enforce_debate_verdict_integrity(
+                item.brief.assessments, item.brief.debate_verdict, sources=_snapshot_sources(item),
+            )
             verdict_winner: str | None = None
             if verdict is not None:
                 issues = list(getattr(verdict, "issues", ()) or ())
@@ -656,6 +659,8 @@ def workbench(
                         verdict_winner = "bear"
                     else:
                         verdict_winner = "draw"
+            if audit.debate_complete is False:
+                verdict_winner = "insufficient_evidence"
             risk_level_obj = getattr(item.brief, "risk_level", None)
             risk_level_str = (
                 risk_level_obj.value
@@ -669,7 +674,9 @@ def workbench(
                 "created_at": _timestamp(item.created_at),
                 "snapshot_state": item.snapshot_state,
                 "risk_level": risk_level_str,
-                "final_summary": str(getattr(item.brief, "final_summary", "") or ""),
+                "final_summary": audit.note or item.brief.final_summary,
+                "debate_complete": audit.debate_complete,
+                "debate_integrity_note": audit.note,
                 "verdict_winner": verdict_winner,
                 "verdict_conviction": None,
                 "debate_rounds_completed": getattr(verdict, "rounds_completed", None) if verdict is not None else None,
@@ -747,6 +754,10 @@ def _safe_assessments(assessments: Iterable) -> list[dict[str, object]]:
             "uncertainties": list(item.uncertainties),
             "confidence": item.confidence,
         }
+        if item.outcome:
+            entry["outcome"] = item.outcome
+        if item.validation_code:
+            entry["validation_code"] = item.validation_code
         if getattr(item, "debate_round", None) is not None:
             entry["debate_round"] = item.debate_round
         if getattr(item, "debate_stage", None) is not None:
@@ -757,10 +768,16 @@ def _safe_assessments(assessments: Iterable) -> list[dict[str, object]]:
     return items
 
 
+def _snapshot_sources(run: ArchivedResearchRun):
+    if run.snapshot is None:
+        return None
+    return {source.source_id: source for source in run.snapshot.sources}
+
+
 def archived_run_detail(run: ArchivedResearchRun) -> dict[str, object]:
     """Render only archived data; never query mutable sources to fill history."""
 
-    brief = run.brief
+    brief = guarded_brief(run.brief, sources=_snapshot_sources(run))
     snapshot = run.snapshot
     snapshot_dto = None if snapshot is None else {
         "version": snapshot.version, "scorecard_id": snapshot.scorecard_id,

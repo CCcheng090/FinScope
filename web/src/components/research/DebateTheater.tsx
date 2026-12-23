@@ -1,6 +1,7 @@
-import { Card, Empty, Space, Tag, Typography } from 'antd'
+import { Alert, Card, Empty, Space, Tag, Typography } from 'antd'
 import { useMemo } from 'react'
 
+import { evaluateDebateIntegrity, presentAssessmentOutcomeNotice } from '../../features/research/debateIntegrity'
 import type { Assessment, ClaimEvidence, DebateRelation, DebateVerdict, DebateVerdictOutcome } from '../../types/api'
 
 const relationMeta: Record<DebateRelation, { label: string; color: string }> = {
@@ -16,12 +17,6 @@ const verdictMeta: Record<DebateVerdictOutcome, { label: string; color: string }
   bear_stronger: { label: '空头证据更强', color: 'green' },
   balanced: { label: '多空势均力敌', color: 'blue' },
   insufficient_evidence: { label: '证据不足待核验', color: 'gold' },
-}
-
-const stoppedReasonLabel: Record<DebateVerdict['stopped_reason'], string> = {
-  max_rounds: '完成既定轮次',
-  converged: '证据已收敛提前结束',
-  insufficient_upstream: '前序领域证据不足',
 }
 
 function roundTitle(round: number): string {
@@ -113,7 +108,9 @@ function SideColumn({
               ))}
             </div>
           ) : (
-            <Typography.Text type="secondary">本轮未形成可验证论点（已披露数据缺口）。</Typography.Text>
+            <Typography.Text type="secondary">
+              {presentAssessmentOutcomeNotice(assessment) ?? '本轮未形成可验证论点（已披露数据缺口）。'}
+            </Typography.Text>
           )}
           {assessment.uncertainties.length > 0 ? (
             <Typography.Paragraph type="secondary" className="debate-side-card__gaps">
@@ -158,33 +155,60 @@ export function DebateTheater({
     return Array.from(map.entries()).sort((a, b) => a[0] - b[0])
   }, [assessments])
 
+  const integrity = useMemo(
+    () => evaluateDebateIntegrity(assessments, verdict),
+    [assessments, verdict],
+  )
+
+  const stoppedTagColor = integrity.stoppedReasonTone === 'positive'
+    ? 'green'
+    : integrity.stoppedReasonTone === 'warning'
+      ? 'gold'
+      : 'default'
+
+  const consensusPoints = integrity.allowConsensus ? (verdict?.consensus_points ?? []) : []
+
   return (
     <section className="debate-theater" aria-label="多空对抗辩论剧场">
+      {integrity.bannerMessage ? (
+        <Alert
+          type="warning"
+          showIcon
+          title={integrity.status === 'unknown' ? '历史记录无法确认双边完整性' : '双边辩论完整性提示'}
+          description={integrity.bannerMessage}
+          style={{ marginBottom: 14 }}
+        />
+      ) : null}
+
       {verdict ? (
         <Card
           className="debate-verdict-card"
           title="裁判分议题裁决"
           extra={
-            <Space size={6}>
-              <Tag color="geekblue" className="numeric">完成 {verdict.rounds_completed} 轮交锋</Tag>
-              <Tag color={verdict.stopped_reason === 'converged' ? 'green' : 'default'}>
-                {stoppedReasonLabel[verdict.stopped_reason]}
+            <Space size={6} wrap>
+              <Tag color="geekblue" className="numeric">
+                {integrity.debateComplete === false
+                  ? `执行 ${verdict.rounds_completed} 轮 · 完整 ${integrity.lastCompleteRound} 轮`
+                  : `完成 ${verdict.rounds_completed} 轮交锋`}
+              </Tag>
+              <Tag color={stoppedTagColor}>
+                {integrity.stoppedReasonLabel}
               </Tag>
             </Space>
           }
         >
-          {verdict.consensus_points.length > 0 ? (
+          {consensusPoints.length > 0 ? (
             <div className="debate-verdict-section">
               <Typography.Text strong>多空共识</Typography.Text>
               <ul className="debate-verdict-list">
-                {verdict.consensus_points.map((point) => <li key={point}>{point}</li>)}
+                {consensusPoints.map((point) => <li key={point}>{point}</li>)}
               </ul>
             </div>
           ) : null}
 
-          {verdict.issues.length > 0 ? (
+          {integrity.issues.length > 0 ? (
             <div className="debate-issues-grid">
-              {verdict.issues.map((issue, idx) => {
+              {integrity.issues.map((issue, idx) => {
                 const outcome = verdictMeta[issue.verdict]
                 return (
                   <article key={`${issue.topic}-${idx}`} className="debate-issue-card">

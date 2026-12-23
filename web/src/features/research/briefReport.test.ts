@@ -142,8 +142,7 @@ const richRun: ResearchRunDetail = {
         claim_evidence: [
           {
             claim_id: 'bear_r1_1',
-            relation: 'rebut',
-            target_claim_ids: ['bull_r1_1'],
+            relation: 'open',
             claim: '历史高分红难以完全对冲增速换挡期的估值压缩',
             evidence_ids: ['src-fin-1'],
             invalidation_condition: '批价企稳反弹超 5%',
@@ -152,6 +151,48 @@ const richRun: ResearchRunDetail = {
         evidence_ids: ['src-fin-1'],
         uncertainties: ['经销商库存数据未覆盖'],
         confidence: 0.71,
+      },
+      {
+        agent_name: 'bull_researcher',
+        stance: 'positive',
+        debate_round: 2,
+        debate_stage: 'rebuttal',
+        summary: '回应批价担忧：合同负债与分红底线提供缓冲。',
+        claims: ['合同负债支撑短期业绩平滑'],
+        claim_evidence: [
+          {
+            claim_id: 'bull_r2_1',
+            relation: 'defend',
+            target_claim_ids: ['bear_r1_1'],
+            claim: '高分红底线叠加预收款缓冲，估值下行空间相对可控',
+            evidence_ids: ['src-fin-1', 'src-ann-1'],
+            invalidation_condition: '合同负债连续两季大幅下滑',
+          },
+        ],
+        evidence_ids: ['src-fin-1', 'src-ann-1'],
+        uncertainties: [],
+        confidence: 0.73,
+      },
+      {
+        agent_name: 'bear_researcher',
+        stance: 'caution',
+        debate_round: 2,
+        debate_stage: 'rebuttal',
+        summary: '交叉反驳多头防御逻辑：终端批价仍是核心变量。',
+        claims: ['终端批价若持续回落仍会压制估值'],
+        claim_evidence: [
+          {
+            claim_id: 'bear_r2_1',
+            relation: 'rebut',
+            target_claim_ids: ['bull_r1_1'],
+            claim: '分红底线不能替代终端动销与批价企稳',
+            evidence_ids: ['src-fin-1'],
+            invalidation_condition: '连续 4 周批价企稳回升',
+          },
+        ],
+        evidence_ids: ['src-fin-1'],
+        uncertainties: ['经销商库存数据未覆盖'],
+        confidence: 0.72,
       },
       {
         agent_name: 'research_manager',

@@ -295,7 +295,12 @@ function renderExecutivePanel(model: BriefReportModel, knownRefs: Set<string>, l
     ? `<div class="ev-row" style="margin-top:12px">核心引用依据：${renderEvidenceBadges(managerRefs, knownRefs, true)}</div>`
     : ''
 
+  const integrityAlertHtml = model.debateIntegrity.bannerMessage
+    ? `<div class="box warn" style="margin-bottom:14px"><b>${escapeHtml(model.debateIntegrity.status === 'unknown' ? '历史记录无法确认双边完整性' : '双边辩论完整性提示')}：</b>${escapeHtml(model.debateIntegrity.bannerMessage)}</div>`
+    : ''
+
   return `
+    ${integrityAlertHtml}
     <div class="card" id="sec-thesis">
       <h2><span class="n">01</span>核心研判</h2>
       <div class="thesis-body">${formatParagraphs(exec.coreThesis)}</div>
@@ -371,8 +376,12 @@ function renderAssessmentBlock(
     ? `<div class="unc-note"><b>待验证边界：</b>${escapeHtml(assessment.uncertainties.join('；'))}</div>`
     : ''
   const evHtml = renderEvidenceBadges(assessment.evidenceRefs, knownRefs, linkToSources)
+  const outcomeNoteHtml = assessment.outcomeNotice && assessment.claims.length === 0
+    ? `<p class="mut"><b>状态说明：</b>${escapeHtml(assessment.outcomeNotice)}</p>`
+    : ''
   return `
     <div class="assess-summary">${formatParagraphs(assessment.summary)}</div>
+    ${outcomeNoteHtml}
     ${claimsHtml}
     ${uncHtml}
     ${evHtml ? `<div class="ev-row">关联证据：${evHtml}</div>` : ''}
@@ -386,6 +395,11 @@ function renderVerdictCard(verdict: BriefVerdictView): string {
     balanced: 'info-tag',
     warning: 'warn-tag',
   }
+  const stopTagClass = verdict.stoppedReasonTone === 'positive'
+    ? 'ok'
+    : verdict.stoppedReasonTone === 'warning'
+      ? 'warn-tag'
+      : ''
   const consensusHtml = verdict.consensusPoints.length > 0
     ? `<div class="subsec"><h3>多空共识</h3><ul>${verdict.consensusPoints.map((p) => `<li>${escapeHtml(p)}</li>`).join('')}</ul></div>`
     : ''
@@ -414,7 +428,7 @@ function renderVerdictCard(verdict: BriefVerdictView): string {
     : ''
   return `
     <div class="card" data-debate-group="verdict">
-      <h2><span class="n">裁</span>裁判分议题裁决 <span class="tag">共 ${verdict.roundsCompleted} 轮 · ${escapeHtml(verdict.stoppedReasonLabel)}</span></h2>
+      <h2><span class="n">裁</span>裁判分议题裁决 <span class="tag ${stopTagClass}">共 ${verdict.roundsCompleted} 轮 · ${escapeHtml(verdict.stoppedReasonLabel)}</span></h2>
       ${consensusHtml}
       ${issuesHtml}
     </div>
@@ -422,6 +436,9 @@ function renderVerdictCard(verdict: BriefVerdictView): string {
 }
 
 function renderDebatePanel(model: BriefReportModel, knownRefs: Set<string>, linkToSources: boolean): string {
+  const integrityNoticeHtml = model.debateIntegrity.bannerMessage
+    ? `<div class="box warn" data-debate-group="verdict" style="margin-bottom:14px"><b>双边辩论完整性：</b>${escapeHtml(model.debateIntegrity.bannerMessage)}</div>`
+    : ''
   const verdictHtml = model.verdict ? renderVerdictCard(model.verdict) : ''
 
   const roundsHtml = model.hasAdversarialDebate && model.debateRounds.length > 0
@@ -496,6 +513,7 @@ function renderDebatePanel(model: BriefReportModel, knownRefs: Set<string>, link
       <button type="button" class="chip-btn" data-debate-filter="rounds">多空交锋</button>
       <button type="button" class="chip-btn" data-debate-filter="domains">三大分析师</button>
     </div>
+    ${integrityNoticeHtml}
     ${verdictHtml}
     ${roundsHtml}
     ${domainHtml}
@@ -1253,6 +1271,8 @@ export function renderResearchHtmlDocument(run: ResearchRunDetail, options: Html
         <div>数据覆盖率<b>${escapeHtml(model.scorecard ? model.scorecard.coverageText : '未覆盖')}</b></div>
         <div>硬风险核查<b style="color:${hardRiskColor}">${escapeHtml(model.scorecard ? model.scorecard.hardRiskLabel : '未覆盖')}</b></div>
         <div>研究风险<b>${escapeHtml(model.riskShortLabel)}</b></div>
+        <div>已保存结论证据覆盖率<b>${model.evidenceCompletenessPct}%</b></div>
+        ${model.debateIntegrity.isAdversarial ? `<div>多空辩论完整性<b style="color:${model.debateIntegrity.statusTone === 'positive' ? '#34d399' : '#fbbf24'};font-size:14px;padding-top:3px">${escapeHtml(model.debateIntegrity.statusLabel)}</b></div>` : ''}
         <div>评分策略<b style="font-size:14px;padding-top:3px">${escapeHtml(model.scorecard ? model.scorecard.styleLabel : '历史归档')}</b></div>
       </div>
     </header>

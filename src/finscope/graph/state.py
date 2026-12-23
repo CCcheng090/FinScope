@@ -28,6 +28,10 @@ class WorkflowState(TypedDict):
     debate_round: NotRequired[int]
     max_debate_rounds: NotRequired[int]
     debate_stopped_reason: NotRequired[str]
+    debate_complete: NotRequired[bool]
+    debate_stop_detail: NotRequired[str | None]
+    debate_affected_roles: NotRequired[list[str]]
+    debate_last_complete_round: NotRequired[int]
     executive_brief: NotRequired[ExecutiveBrief | None]
     debate_verdict: NotRequired[DebateVerdict | None]
     brief: NotRequired[ResearchBrief]
@@ -41,6 +45,10 @@ class NodeUpdate(TypedDict, total=False):
     debate_round: int
     max_debate_rounds: int
     debate_stopped_reason: str
+    debate_complete: NotRequired[bool]
+    debate_stop_detail: NotRequired[str | None]
+    debate_affected_roles: NotRequired[list[str]]
+    debate_last_complete_round: NotRequired[int]
     executive_brief: ExecutiveBrief | None
     debate_verdict: DebateVerdict | None
     brief: ResearchBrief

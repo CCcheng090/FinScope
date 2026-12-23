@@ -288,3 +288,31 @@ def test_notification_failure_is_not_a_refund(offline_research, events, monkeypa
     archive, = select(events, "archive_committed")
     assert archive["notification_ok"] is False
     assert env.repo.get_research_job("atomic").quota_state == "consumed"
+
+
+def test_debate_diagnostics_are_allowlisted(events, caplog):
+    secret = "sk-secret-model-output-C999"
+    with caplog.at_level(logging.INFO, logger="finscope.research.telemetry"):
+        emit_research_timing(
+            "llm_validation_outcome", role="bear_researcher", debate_stage="opening", debate_round=1,
+            validation_code="missing_required_source", item_index=0, required_count=2, missing_count=1,
+            exhausted=True, outcome="invalid_output", degraded_fields=["assessment"], prompt=secret,
+            raw_response=secret, exception=secret, source_text=secret,
+        )
+        emit_research_timing(
+            "debate_moderator_decision", bull_valid_count=1, bear_valid_count=0,
+            stop_detail="invalid_output", affected_roles=["bear_researcher", secret],
+            debate_complete=False, last_complete_round=0,
+        )
+        emit_research_timing("debate_adjudication_audited", debate_complete=False,
+                             restricted_issue_count=2, stop_detail="invalid_output")
+        emit_research_timing("llm_validation_outcome", validation_code=secret, debate_stage=secret,
+                             item_index=-1, degraded_fields=[])
+    failed, decision, audit, rejected = events
+    assert failed["validation_code"] == "missing_required_source" and failed["exhausted"]
+    assert (failed["item_index"], failed["required_count"], failed["missing_count"]) == (0, 2, 1)
+    assert decision["affected_roles"] == ["bear_researcher"] and decision["bear_valid_count"] == 0
+    assert audit["restricted_issue_count"] == 2 and audit["debate_complete"] is False
+    assert rejected["validation_code"] is rejected["item_index"] is rejected["debate_stage"] is None
+    assert secret not in caplog.text + json.dumps(events)
+    assert "missing_required_source" in caplog.text

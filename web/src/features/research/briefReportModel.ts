@@ -13,6 +13,12 @@ import type {
 } from '../../types/api'
 import { attentionRatingPresentation, normalizeRatingLabel } from './attentionRatingPresentation'
 import { briefStatusPresentation } from './briefStatusPresentation'
+import {
+  evaluateDebateIntegrity,
+  presentAssessmentOutcomeNotice,
+  type DebateIntegrityReport,
+  type DebateIntegrityTone,
+} from './debateIntegrity'
 import { formatDate } from './format'
 
 export type CanonicalAgentName = 'manager' | 'bull' | 'bear' | 'technical' | 'fundamental' | 'news'
@@ -99,6 +105,8 @@ export interface BriefVerdictIssueView {
 export interface BriefVerdictView {
   roundsCompleted: number
   stoppedReasonLabel: string
+  stoppedReasonTone: DebateIntegrityTone
+  debateComplete: boolean | null
   consensusPoints: string[]
   issues: BriefVerdictIssueView[]
   keyWatchTriggers: string[]
@@ -124,6 +132,7 @@ export interface BriefAssessmentView {
   canonicalName: CanonicalAgentName
   agentLabel: string
   confidencePct: number | null
+  outcomeNotice: string | null
   summary: string
   claims: BriefClaimView[]
   uncertainties: string[]
@@ -196,6 +205,7 @@ export interface BriefReportModel {
   hasSnapshot: boolean
   scorecard: BriefScorecardView | null
   verdict: BriefVerdictView | null
+  debateIntegrity: DebateIntegrityReport
   hasAdversarialDebate: boolean
   debateRounds: BriefDebateRoundView[]
   legacyBull: BriefAssessmentView[]
@@ -772,6 +782,7 @@ function buildAssessmentView(
     canonicalName,
     agentLabel: AGENT_LABELS[canonicalName],
     confidencePct: Number.isFinite(assessment.confidence) ? Math.round(assessment.confidence * 100) : null,
+    outcomeNotice: presentAssessmentOutcomeNotice(assessment),
     summary: sanitizeControlChars(presentBriefText(assessment.summary)),
     claims: buildClaimsView(assessment, claimLookup, sourceRefMap),
     uncertainties: assessment.uncertainties.map((item) => sanitizeControlChars(presentBriefText(item))),
@@ -786,13 +797,20 @@ function roundMeta(roundNumber: number): { title: string; badge: string } {
   return { title: `第 ${roundNumber} 轮 · 深度反驳`, badge: '深度交锋' }
 }
 
-function buildVerdictView(verdict: DebateVerdict | null | undefined): BriefVerdictView | null {
+function buildVerdictView(
+  verdict: DebateVerdict | null | undefined,
+  integrity: DebateIntegrityReport,
+): BriefVerdictView | null {
   if (!verdict) return null
   return {
     roundsCompleted: verdict.rounds_completed,
-    stoppedReasonLabel: STOPPED_REASON_LABELS[verdict.stopped_reason] ?? verdict.stopped_reason,
-    consensusPoints: verdict.consensus_points.map((item) => sanitizeControlChars(presentBriefText(item))),
-    issues: verdict.issues.map((issue) => {
+    stoppedReasonLabel: integrity.stoppedReasonLabel || (STOPPED_REASON_LABELS[verdict.stopped_reason] ?? verdict.stopped_reason),
+    stoppedReasonTone: integrity.stoppedReasonTone,
+    debateComplete: integrity.debateComplete,
+    consensusPoints: integrity.allowConsensus
+      ? verdict.consensus_points.map((item) => sanitizeControlChars(presentBriefText(item)))
+      : [],
+    issues: integrity.issues.map((issue) => {
       const meta = VERDICT_META[issue.verdict] ?? { label: issue.verdict, tone: 'balanced' as const }
       return {
         topic: sanitizeControlChars(presentBriefText(issue.topic)),
@@ -1151,9 +1169,21 @@ export function buildBriefReportModel(run: ResearchRunDetail): BriefReportModel 
     ? []
     : rawGroups.bear.map((item) => buildAssessmentView(item, 'bear', claimLookup, sourceRefMap))
 
-  const managerAssessments = rawGroups.manager.map((item) =>
+  const debateIntegrity = evaluateDebateIntegrity(run.brief.assessments, run.brief.debate_verdict)
+  const rawManagerAssessments = rawGroups.manager.map((item) =>
     buildAssessmentView(item, 'manager', claimLookup, sourceRefMap),
   )
+  const managerAssessments = debateIntegrity.isAdversarial
+    && !debateIntegrity.allowComparativeExecutive
+    && debateIntegrity.bannerMessage
+    ? rawManagerAssessments.map((item) => ({
+        ...item,
+        summary: debateIntegrity.bannerMessage as string,
+        uncertainties: item.uncertainties.map((entry) =>
+          entry.startsWith('核心分歧：') ? (debateIntegrity.bannerMessage as string) : entry,
+        ),
+      }))
+    : rawManagerAssessments
 
   const domainAssessments = {
     technical: rawGroups.technical.map((item) => buildAssessmentView(item, 'technical', claimLookup, sourceRefMap)),
@@ -1162,12 +1192,15 @@ export function buildBriefReportModel(run: ResearchRunDetail): BriefReportModel 
   }
 
   const stockName = sanitizeControlChars(run.name || '未命名标的')
-  const finalSummary = sanitizeControlChars(presentBriefText(run.brief.final_summary))
+  const rawFinalSummary = sanitizeControlChars(presentBriefText(run.brief.final_summary))
+  const finalSummary = debateIntegrity.isAdversarial && !debateIntegrity.allowComparativeExecutive && debateIntegrity.bannerMessage
+    ? debateIntegrity.bannerMessage
+    : rawFinalSummary
   const scorecard = run.snapshot ? buildScorecardView(run.snapshot, sourceRefMap) : null
-  const verdict = buildVerdictView(run.brief.debate_verdict)
+  const verdict = buildVerdictView(run.brief.debate_verdict, debateIntegrity)
   const unresolvedSourceIds = run.snapshot ? [...run.snapshot.unresolved_source_ids] : []
 
-  const executive = run.brief.executive_brief
+  const rawExecutive = run.brief.executive_brief && debateIntegrity.allowComparativeExecutive
     ? mapStructuredExecutive(run.brief.executive_brief, {
         hasSnapshot: run.snapshot !== null,
         scorecard,
@@ -1186,6 +1219,35 @@ export function buildBriefReportModel(run: ResearchRunDetail): BriefReportModel 
         hasSnapshot: run.snapshot !== null,
       })
 
+  const executive: BriefExecutiveView = (() => {
+    if (!debateIntegrity.isAdversarial || debateIntegrity.allowComparativeExecutive || !debateIntegrity.bannerMessage) {
+      return rawExecutive
+    }
+    const domainSnippets: string[] = []
+    if (domainAssessments.technical[0]?.summary) {
+      domainSnippets.push(`技术面：${firstSentence(domainAssessments.technical[0].summary, 110)}。`)
+    }
+    if (domainAssessments.fundamental[0]?.summary) {
+      domainSnippets.push(`基本面：${firstSentence(domainAssessments.fundamental[0].summary, 110)}。`)
+    }
+    if (domainAssessments.news[0]?.summary) {
+      domainSnippets.push(`事件面：${firstSentence(domainAssessments.news[0].summary, 110)}。`)
+    }
+    const safeThesis = [debateIntegrity.bannerMessage, ...domainSnippets].join('\n')
+    const mergedCoverage = [
+      rawExecutive.coverageNote,
+      `辩论完整性：${debateIntegrity.statusLabel}`,
+    ].filter(Boolean).join('；')
+    return {
+      ...rawExecutive,
+      fromStructured: false,
+      headline: debateIntegrity.bannerMessage,
+      verdictTag: debateIntegrity.debateComplete === false ? '双边辩论未完成' : '部分议题待核验',
+      coreThesis: safeThesis,
+      coverageNote: mergedCoverage || null,
+    }
+  })()
+
   return {
     runId: run.run_id,
     tsCode: sanitizeControlChars(run.ts_code),
@@ -1201,13 +1263,14 @@ export function buildBriefReportModel(run: ResearchRunDetail): BriefReportModel 
     evidenceLabel: status.evidenceLabel,
     evidenceCompletenessPct: Math.round(run.brief.evidence_completeness * 100),
     managerLabel: status.managerLabel,
-    managerWarning: status.managerTone === 'warning',
+    managerWarning: status.managerTone === 'warning' || !debateIntegrity.allowComparativeExecutive,
     finalSummary,
     executive,
     disclaimer: sanitizeControlChars(run.brief.disclaimer || DEFAULT_DISCLAIMER),
     hasSnapshot: run.snapshot !== null,
     scorecard,
     verdict,
+    debateIntegrity,
     hasAdversarialDebate,
     debateRounds,
     legacyBull,

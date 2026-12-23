@@ -8,6 +8,8 @@ from collections.abc import Mapping
 from finscope.graph.state import NodeUpdate, WorkflowState
 from finscope.graph.validation import (
     claim_lineage_violations,
+    guarded_brief,
+    verdict_from_state,
     invalid_claim_lineage_claim_ids,
 )
 from finscope.models import ClaimEvidence, AgentAssessment, EventType, ResearchBrief, RiskLevel
@@ -289,6 +291,6 @@ def research_brief_node(state: WorkflowState) -> NodeUpdate:
         evidence_completeness=state.get("evidence_completeness", 0.0),
         action=action,
         executive_brief=state.get("executive_brief"),
-        debate_verdict=state.get("debate_verdict"),
+        debate_verdict=verdict_from_state(state),
     )
-    return {"brief": brief}
+    return {"brief": guarded_brief(brief, sources=state.get("sources"))}

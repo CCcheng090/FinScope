@@ -573,8 +573,12 @@ function RecentBriefsCard({
       ) : (
         <div className="workbench-briefs__list">
           {briefs.map((brief) => {
-            const verdict = brief.verdict_winner ? verdictMeta[brief.verdict_winner] : undefined
+            const debateIncomplete = brief.debate_complete === false
+            const verdict = !debateIncomplete && brief.verdict_winner ? verdictMeta[brief.verdict_winner] : undefined
             const risk = brief.risk_level ? riskLevelMeta[brief.risk_level] : undefined
+            const summaryText = debateIncomplete
+              ? (brief.debate_integrity_note || '双边辩论未完成，已保留领域分析与可核验单边观点，本次不作多空比较。')
+              : (brief.final_summary || '已归档结构化研究简报，点击查看完整多空辩论与冻结证据。')
             return (
               <Link
                 key={brief.run_id}
@@ -583,7 +587,11 @@ function RecentBriefsCard({
               >
                 <div className="workbench-briefs__item-head">
                   <Space size={6} wrap>
-                    {verdict ? <Tag color={verdict.color} style={{ marginInlineEnd: 0 }}>{verdict.label}</Tag> : null}
+                    {debateIncomplete ? (
+                      <Tag color="gold" style={{ marginInlineEnd: 0 }}>双边辩论未完成</Tag>
+                    ) : verdict ? (
+                      <Tag color={verdict.color} style={{ marginInlineEnd: 0 }}>{verdict.label}</Tag>
+                    ) : null}
                     {risk ? <Tag color={risk.color} style={{ marginInlineEnd: 0 }}>{risk.label}</Tag> : null}
                     <span className="workbench-briefs__model">{brief.model_name}</span>
                   </Space>
@@ -591,7 +599,7 @@ function RecentBriefsCard({
                     {formatDate(brief.created_at)} <RightOutlined />
                   </span>
                 </div>
-                <p className="workbench-briefs__summary">{brief.final_summary || '已归档结构化研究简报，点击查看完整多空辩论与冻结证据。'}</p>
+                <p className="workbench-briefs__summary">{summaryText}</p>
               </Link>
             )
           })}

@@ -75,7 +75,7 @@ def _fixture():
     return event, [derived, *raw], boundary
 
 
-def _legacy_sources(state, sources, aliases, *, focus):
+def _legacy_sources(state, sources, aliases, *, focus, protected_source_ids=frozenset()):
     return [dict(source_id=aliases[sid], title=s.title, published_at=s.published_at.isoformat(),
                  excerpt=s.excerpt[:2800]) for sid, s in sources.items()]
 
@@ -124,6 +124,11 @@ def test_frozen_replay(monkeypatch):
         assert brief.evidence_completeness == 1 and brief.debate_verdict.rounds_completed == 2
         checks = [e for e in events if e["event_type"] == "llm_validation_outcome"]
         assert len(client.inputs) == len(checks) == 8
+        assert not any(e["validation_code"] == "projection_incomplete" for e in checks)
+        for p, _ in client.inputs:
+            visible = {alias for row in p["sources"]
+                       for alias in (row["source_id"], *row.get("merged_source_ids", []))}
+            assert set(p["allowed_source_ids"]) == visible
         assert all(e["passed"] and e["citation_check_passed"] for e in checks)
         assert all(p["scorecard_boundary"] == snapshot for p, _ in client.inputs)
         text = "".join(t for _, t in client.inputs)
@@ -138,7 +143,6 @@ def test_frozen_replay(monkeypatch):
             assert len(rows) == 4 and sum(len(r.get("merged_source_ids", [])) for r in rows) == 1
             assert {r["excerpt"] for r in rows} == {"公司 已签约。", "公司 尚未签约。"}
         if p.get("role") == "technical_analyst":
-            assert len(p["allowed_source_ids"]) == 66
             assert len(p["sources"]) == 7 and "daily_anchors" in p["sources"][0]
 
 
@@ -408,3 +412,44 @@ def test_committed_enrichment_generation(offline_research, monkeypatch, mode):
     if mode != "projection_failure":
         env.workflow.invoke.assert_not_called()
         sync.assert_not_called()
+
+
+@pytest.mark.parametrize("count", [7, 12, 32, 65])
+@pytest.mark.parametrize("domain_count", [1, 2, 3])
+def test_all_allowed_domains_restore_their_sources(count, domain_count):
+    from finscope.models import AgentAssessment, ClaimEvidence
+
+    event, raw, _ = _fixture()
+    packet, *bars = raw[1:67]
+    bars = bars[:count]
+    middle = bars[1] = bars[1].model_copy(update={"excerpt": "中间日线" * 1000})
+    news, duplicate, conflict = raw[-5:-2]
+    sources = {s.source_id: s for s in [packet, *bars, news, duplicate, conflict]}
+    state = dict(event=event, sources=sources, assessments=[])
+    for i, role in enumerate(("technical_analyst", "fundamental_analyst", "news_event_analyst")[:domain_count]):
+        ids = [middle.source_id, (duplicate, conflict, news)[i].source_id]
+        claim = ClaimEvidence(claim_id=f"domain-{i}", claim=role, evidence_ids=ids)
+        state["assessments"].append(AgentAssessment(
+            agent_name=role, summary=role, claims=[role], stance="neutral",
+            claim_evidence=[claim], evidence_ids=ids, confidence=.5,
+        ))
+    refs = llm_nodes._freeze_references(state, "bear_researcher", 1, "opening", None)
+    payload = json.loads(refs.payload_json)
+    assert not refs.excluded and "projection_gaps" not in payload
+    assert len(payload["allowed_domain_claim_ids"]) == domain_count
+    assert not payload["allowed_target_claim_ids"]
+    visible = {alias: row for row in payload["sources"]
+               for alias in (row["source_id"], *row.get("merged_source_ids", []))}
+    assert set(payload["allowed_source_ids"]) == set(visible)
+    assert sum(len(row.get("merged_source_ids", [])) for row in payload["sources"]) == 1
+    assert len([row for row in payload["sources"] if row["title"] == "订单进展"]) == 2
+    for projected, node in zip(payload["upstream_claims"], state["assessments"], strict=True):
+        assert projected["claim_id"] in payload["allowed_domain_claim_ids"]
+        assert [refs.sources[s] for s in projected["evidence_ids"]] == node.evidence_ids
+        for alias in projected["evidence_ids"]:
+            assert " ".join(visible[alias]["excerpt"].split()) == " ".join(sources[refs.sources[alias]].excerpt.split())
+    assert visible["S3"]["excerpt"] == middle.excerpt
+    if count >= 12:
+        assert "S4" in refs.hidden and "S4" not in visible
+    with pytest.raises(TypeError):
+        refs.sources["S1"] = "other"

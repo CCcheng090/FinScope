@@ -20,13 +20,32 @@ _FIELDS = {
     "workflow_stage_completed": "stage wall_duration_ms branch_count slowest_role",
     "archive_committed": "archive_ms notification_ms notification_ok outcome",
     "workflow_completed": "duration_ms outcome",
-    "debate_moderator_decision": "completed_round max_debate_rounds debate_continue stopped_reason",
+    "debate_moderator_decision": (
+        "completed_round max_debate_rounds debate_continue stopped_reason bull_valid_count "
+        "bear_valid_count stop_detail affected_roles debate_complete last_complete_round"
+    ),
+    "debate_adjudication_audited": "debate_complete restricted_issue_count stop_detail",
     "llm_call_completed": ("stage role model strategy_version attempt duration_ms input_tokens "
                            "output_tokens total_tokens finish_reason json_fallback_used error_category"),
-    "llm_validation_outcome": "role attempt passed error_category degraded_fields citation_check_passed",
+    "llm_validation_outcome": (
+        "role attempt passed error_category degraded_fields citation_check_passed debate_round "
+        "debate_stage validation_code item_index required_count missing_count exhausted outcome"
+    ),
 }
 _CONTEXT = "job_id sync_ref ts_code deployment_mode requested_debate_rounds strategy_version".split()
+VALIDATION_CODES = frozenset("""
+unknown_claim_alias missing_domain_claim missing_required_source unknown_source_alias source_not_visible
+opening_target_forbidden wrong_target_role wrong_target_round empty_without_gap invalid_relation
+projection_incomplete token_truncated json_invalid schema_invalid narrative_invalid structured_contract_invalid
+""".split())
+_SAFE_VALUES = {
+    "validation_code": VALIDATION_CODES,
+    "debate_stage": {"opening", "rebuttal", "adjudication"},
+    "stop_detail": {"invalid_output", "missing_node", "no_upstream", "abstained",
+                    "conceded", "no_new_evidence", "max_rounds"},
+}
 _LABELS = set("""
+ok abstained no_upstream invalid_output
 claimed skipped_duplicate celery thread sync succeeded failed aborted unavailable running queued
 local cloud hit miss partial unknown max_rounds insufficient_upstream converged
 analysts_stage debate_round_1 debate_round_2 debate_round_3 synthesis_stage audit_stage
@@ -54,6 +73,16 @@ def _version_tag(value):
 
 
 def _safe(key, value):
+    if key in _SAFE_VALUES:
+        return value if type(value) is str and value in _SAFE_VALUES[key] else None
+    if key == "affected_roles":
+        return [role for role in ("bull_researcher", "bear_researcher")
+                if isinstance(value, (list, tuple)) and role in value]
+    if key in ("exhausted", "debate_complete"):
+        return value if type(value) is bool else None
+    if key in ("item_index", "required_count", "missing_count", "bull_valid_count",
+               "bear_valid_count", "last_complete_round", "restricted_issue_count"):
+        return value if type(value) is int and value >= 0 else None
     if key == "domains":
         return {name: {k: v if type(v) in (bool, float, int) else None
                        for k, v in value[name].items()
@@ -61,7 +90,7 @@ def _safe(key, value):
                 for name in ("daily", "financial", "market", "soft_risk")}
     if key == "degraded_fields":
         return [k for k in ("executive_brief", "debate_verdict", "synthesis", "assessment")
-                if k in value]
+                if k in (value or ())]
     if key.endswith(("_tokens", "_ms")):
         return value if type(value) in (int, float) and value >= 0 else None
     if key in ("requested_debate_rounds", "debate_round", "completed_round", "max_debate_rounds",

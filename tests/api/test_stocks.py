@@ -336,7 +336,9 @@ def test_workbench_includes_stock_recent_briefs_read_only(api_client, api_reposi
     recent = response.json()["data"]["recent_briefs"]
     assert len(recent) == 1
     assert recent[0]["run_id"] == run_mt
-    assert recent[0]["verdict_winner"] == "bull"
+    assert recent[0]["verdict_winner"] == "insufficient_evidence"
+    assert recent[0]["debate_complete"] is False
     assert recent[0]["risk_level"] == "medium"
-    assert "贵州茅台" in recent[0]["final_summary"]
+    assert recent[0]["final_summary"] == "历史记录无法确认双边完整性，未完成双边辩论，本次不作多空比较。"
+    assert recent[0]["final_summary"] == recent[0]["debate_integrity_note"]
 

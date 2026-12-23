@@ -181,6 +181,8 @@ class WorkbenchRecentBriefDTO(BaseModel):
     verdict_winner: str | None = None
     verdict_conviction: str | None = None
     debate_rounds_completed: int | None = None
+    debate_complete: bool | None = None
+    debate_integrity_note: str | None = None
 
 
 class WorkbenchDTO(BaseModel):

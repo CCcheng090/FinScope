@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal, NotRequired, TypedDict
 from finscope.agents.llm_nodes import make_llm_assessment_node, make_llm_synthesis_node
 from finscope.agents.nodes import evidence_audit_node, event_analysis_node, research_brief_node, risk_level_node
 from finscope.graph.errors import LLMUnavailableError, LLMWorkflowError
-from finscope.graph.validation import validate_evidence_chain
+from finscope.graph.validation import DEBATERS, evaluate_debate_integrity, validate_evidence_chain
 from finscope.models import (
     AgentAssessment,
     DebateVerdict,
@@ -45,6 +45,10 @@ class LiveWorkflowState(TypedDict):
     debate_round: NotRequired[int]
     max_debate_rounds: NotRequired[int]
     debate_stopped_reason: NotRequired[str]
+    debate_complete: NotRequired[bool]
+    debate_stop_detail: NotRequired[str | None]
+    debate_affected_roles: NotRequired[list[str]]
+    debate_last_complete_round: NotRequired[int]
     debate_continue: NotRequired[bool]
     executive_brief: NotRequired[ExecutiveBrief | None]
     debate_verdict: NotRequired[DebateVerdict | None]
@@ -120,14 +124,7 @@ def _timed_node(name, node):
 
     def run(state):
         if name.startswith("debate_moderator"):
-            result = node(state)
-            emit_research_timing(
-                "debate_moderator_decision", completed_round=int(name[-1]),
-                max_debate_rounds=state.get("max_debate_rounds", 2),
-                debate_continue=result["debate_continue"],
-                stopped_reason=None if result["debate_continue"] else result["debate_stopped_reason"],
-            )
-            return result
+            return node(state)
         start = perf_counter()
         outcome = "failed"
         try:
@@ -160,77 +157,51 @@ def _make_debate_moderator_node(*, completed_round: int):
     def node(state: LiveWorkflowState) -> dict[str, Any]:
         max_rounds = int(state.get("max_debate_rounds") or 2)
         assessments = state["assessments"]
-        bull_claims = _round_claims(
-            assessments, agent_name="bull_researcher", debate_round=completed_round,
+        audit = evaluate_debate_integrity(
+            assessments, through_round=completed_round, sources=state.get("sources"),
         )
-        bear_claims = _round_claims(
-            assessments, agent_name="bear_researcher", debate_round=completed_round,
-        )
-
-        if completed_round >= max_rounds:
-            reason = (
-                "insufficient_upstream"
-                if completed_round == 1 and not bull_claims and not bear_claims
-                else "max_rounds"
-            )
-            return {
-                "debate_round": completed_round,
-                "debate_stopped_reason": reason,
-                "debate_continue": False,
-            }
-
-        if not bull_claims and not bear_claims:
-            return {
-                "debate_round": completed_round,
-                "debate_stopped_reason": "insufficient_upstream",
-                "debate_continue": False,
-            }
-
-        if not bull_claims or not bear_claims:
-            return {
-                "debate_round": completed_round,
-                "debate_stopped_reason": "converged",
-                "debate_continue": False,
-            }
-
-        if completed_round >= 2:
-            active_bull = [item for item in bull_claims if item.relation != "concede"]
-            active_bear = [item for item in bear_claims if item.relation != "concede"]
-            if not active_bull or not active_bear:
-                return {
-                    "debate_round": completed_round,
-                    "debate_stopped_reason": "converged",
-                    "debate_continue": False,
-                }
-            prev_sources = {
-                eid
-                for assessment in assessments
-                if assessment.agent_name in {"bull_researcher", "bear_researcher"}
-                and (assessment.debate_round or 0) < completed_round
-                for item in assessment.claim_evidence
-                for eid in item.evidence_ids
-            }
-            curr_sources = {
-                eid
-                for item in (*active_bull, *active_bear)
-                for eid in item.evidence_ids
-            }
-            has_new_evidence = bool(curr_sources - prev_sources)
-            has_rebuttal_clash = any(
-                item.relation == "rebut" for item in (*active_bull, *active_bear)
-            )
-            if not has_new_evidence and not has_rebuttal_clash:
-                return {
-                    "debate_round": completed_round,
-                    "debate_stopped_reason": "converged",
-                    "debate_continue": False,
-                }
-
-        return {
-            "debate_round": completed_round + 1,
-            "debate_stopped_reason": "max_rounds",
-            "debate_continue": True,
+        current = {
+            role: [c for c in _round_claims(assessments, agent_name=role, debate_round=completed_round)
+                   if c.claim_id in audit.valid_ids[role]]
+            for role in DEBATERS
         }
+        detail, affected = audit.stop_detail, audit.affected_roles
+        if audit.debate_complete and completed_round >= max_rounds:
+            detail = "max_rounds"
+        elif audit.debate_complete and completed_round >= 2:
+            affected = [role for role, claims in current.items()
+                        if claims and all(c.relation == "concede" for c in claims)]
+            previous = {sid for a in assessments if a.agent_name in DEBATERS
+                        and (a.debate_round or 0) < completed_round
+                        for c in a.claim_evidence for sid in c.evidence_ids}
+            if affected:
+                detail = "conceded"
+            elif all(c.relation != "rebut" and set(c.evidence_ids) <= previous
+                     for claims in current.values() for c in claims):
+                detail = "no_new_evidence"
+
+        result = {
+            "debate_round": completed_round + int(detail is None),
+            "debate_continue": detail is None,
+            "debate_complete": bool(detail and audit.debate_complete),
+            "debate_stop_detail": detail,
+            "debate_affected_roles": affected,
+            "debate_last_complete_round": audit.last_complete_round,
+        }
+        if detail:
+            result["debate_stopped_reason"] = (
+                "insufficient_upstream" if not audit.debate_complete else
+                "max_rounds" if detail == "max_rounds" else "converged"
+            )
+        emit_research_timing(
+            "debate_moderator_decision", completed_round=completed_round,
+            max_debate_rounds=max_rounds, debate_continue=result["debate_continue"],
+            stopped_reason=result.get("debate_stopped_reason"), stop_detail=detail,
+            affected_roles=affected, debate_complete=result["debate_complete"],
+            last_complete_round=audit.last_complete_round,
+            bull_valid_count=len(current[DEBATERS[0]]), bear_valid_count=len(current[DEBATERS[1]]),
+        )
+        return result
 
     return node
 
@@ -544,7 +515,6 @@ class LiveResearchWorkflow:
                 "assessments": [],
                 "debate_round": 1,
                 "max_debate_rounds": getattr(self, "debate_rounds", 2),
-                "debate_stopped_reason": "max_rounds",
                 "debate_continue": False,
             }
             if boundary is not None:

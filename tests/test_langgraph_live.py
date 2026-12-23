@@ -37,11 +37,19 @@ class _RoleAwareClient:
             }
             message = SimpleNamespace(content=json.dumps(payload, ensure_ascii=False))
             return SimpleNamespace(choices=[SimpleNamespace(message=message)])
-        claim = "该事件值得研究。" if role == "llm_supporting_case" else "现有证据不能预测价格。"
+        claim = "该事件值得研究。" if role == "bull_researcher" else "现有证据不能预测价格。"
+        finding = {"claim": claim, "evidence_ids": [source_alias]}
+        if role in {"bull_researcher", "bear_researcher"}:
+            upstream = request["upstream_claims"]
+            domain = next(c for c in upstream if c["agent_name"] == "technical_analyst")
+            finding.update(upstream_claim_ids=[domain["claim_id"]], relation="open")
+            if request["debate_stage"] == "rebuttal":
+                other = "bear_researcher" if role == "bull_researcher" else "bull_researcher"
+                target = next(c for c in upstream if c["agent_name"] == other)
+                finding.update(target_claim_ids=[target["claim_id"]], relation="rebut")
         payload = {
             "summary": claim,
-            "claims": [claim],
-            "claim_evidence": [{"claim": claim, "evidence_ids": [source_alias]}],
+            "findings": [finding],
             "uncertainties": ["仍需后续来源"],
             "confidence": 0.7,
         }

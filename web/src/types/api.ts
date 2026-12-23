@@ -171,6 +171,8 @@ export interface WorkbenchRecentBrief {
   snapshot_state: string
   risk_level: string | null
   final_summary: string
+  debate_complete?: boolean | null
+  debate_integrity_note?: string | null
   verdict_winner: string | null
   verdict_conviction: string | null
   debate_rounds_completed: number | null
@@ -328,6 +330,15 @@ export interface ResearchJobList {
 
 export type DebateRelation = 'open' | 'rebut' | 'defend' | 'concede' | 'synthesize'
 export type DebateVerdictOutcome = 'bull_stronger' | 'bear_stronger' | 'balanced' | 'insufficient_evidence'
+export type AgentOutcome = 'ok' | 'abstained' | 'no_upstream' | 'invalid_output'
+export type DebateStopDetail =
+  | 'invalid_output'
+  | 'missing_node'
+  | 'no_upstream'
+  | 'abstained'
+  | 'conceded'
+  | 'no_new_evidence'
+  | 'max_rounds'
 
 export interface Assessment {
   agent_name: string
@@ -341,6 +352,8 @@ export interface Assessment {
   debate_round?: number | null
   debate_stage?: 'opening' | 'rebuttal' | 'adjudication' | null
   strategy_version?: string | null
+  outcome?: AgentOutcome | null
+  validation_code?: string | null
 }
 
 export interface ClaimEvidence {
@@ -366,6 +379,11 @@ export interface DebateIssueVerdict {
 export interface DebateVerdict {
   rounds_completed: number
   stopped_reason: 'max_rounds' | 'converged' | 'insufficient_upstream'
+  debate_complete?: boolean | null
+  stop_detail?: DebateStopDetail | null
+  affected_roles?: string[]
+  last_complete_round?: number | null
+  restricted_issue_count?: number | null
   consensus_points: string[]
   issues: DebateIssueVerdict[]
   key_watch_triggers: string[]

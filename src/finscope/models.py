@@ -103,6 +103,8 @@ class AgentAssessment(BaseModel):
     debate_round: int | None = Field(default=None, ge=1, le=5)
     debate_stage: Literal["opening", "rebuttal", "adjudication"] | None = None
     strategy_version: str | None = None
+    outcome: Literal["ok", "abstained", "no_upstream", "invalid_output"] | None = None
+    validation_code: str | None = None
 
     @model_validator(mode="after")
     def claim_evidence_must_reference_declared_claims(self) -> "AgentAssessment":
@@ -135,6 +137,14 @@ class DebateVerdict(BaseModel):
 
     rounds_completed: int = Field(ge=1, le=5)
     stopped_reason: Literal["max_rounds", "converged", "insufficient_upstream"] = "max_rounds"
+    debate_complete: bool | None = None
+    stop_detail: Literal[
+        "invalid_output", "missing_node", "no_upstream", "abstained",
+        "conceded", "no_new_evidence", "max_rounds",
+    ] | None = None
+    affected_roles: list[str] = Field(default_factory=list)
+    last_complete_round: int | None = Field(default=None, ge=0, le=5)
+    restricted_issue_count: int | None = Field(default=None, ge=0)
     consensus_points: list[str] = Field(default_factory=list)
     issues: list[DebateIssueVerdict] = Field(default_factory=list)
     key_watch_triggers: list[str] = Field(default_factory=list)
