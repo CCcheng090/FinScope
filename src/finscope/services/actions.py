@@ -7,12 +7,20 @@ services and turns exceptions into stable, credential-safe outcome codes.
 
 from __future__ import annotations
 
+from concurrent.futures import Future
+from contextlib import contextmanager, nullcontext
+from copy import copy
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
-from typing import Any, Callable
 from math import isfinite
+from threading import BoundedSemaphore, Lock, Thread
+from time import perf_counter
+from typing import Any, Callable
 
 from finscope.config import Settings
+from finscope.services.research_telemetry import (
+    elapsed, emit_research_timing, update_research_context,
+)
 from finscope.storage import DEFAULT_LOCAL_USER_ID, MarketRankingItem, SQLiteRepository
 
 
@@ -47,6 +55,91 @@ MarketIndustriesFetcher = Callable[
 MoneyFlowCollector = Callable[[str], Any]
 
 
+# A timed-out caller never releases a slot on behalf of a still-running provider.
+_ENRICHMENT_SLOTS = BoundedSemaphore(16)
+
+
+def _submit_enrichment(fn, *args, nested=False) -> Future:
+    future = Future()
+    slots = _ENRICHMENT_SLOTS
+
+    def run():
+        try:
+            future.set_result(fn(*args))
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    if not slots.acquire(blocking=False):
+        if nested:
+            # Reuse the parent's slot instead of waiting for another worker.
+            run()
+        else:
+            future.set_exception(TimeoutError("Enrichment capacity exhausted"))
+        return future
+
+    def worker():
+        try:
+            run()
+        finally:
+            slots.release()
+
+    try:
+        Thread(target=worker, name="finscope-prebrief", daemon=True).start()
+    except RuntimeError as exc:
+        slots.release()
+        future.set_exception(exc)
+    return future
+
+
+class _EnrichmentCommitFence:
+    """Serialize snapshot closure with the last admitted database commit."""
+
+    def __init__(self, deadline: float):
+        self.lock = Lock()
+        self.deadline = deadline
+        self.closed = False
+        self.committed_any = False
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+
+
+class _DeadlineConnection:
+    """Fence explicit repository commits, including transactions opened before expiry."""
+
+    def __init__(self, connection, fence: _EnrichmentCommitFence):
+        self._connection = connection
+        self._fence = fence
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def commit(self):
+        fence = self._fence
+        with fence.lock:
+            if fence.closed or perf_counter() >= fence.deadline:
+                self._connection.rollback()
+                raise TimeoutError("Research enrichment expired")
+            self._connection.commit()
+            fence.committed_any = True
+
+
+def _deadline_repository(repository: SQLiteRepository, fence: _EnrichmentCommitFence) -> SQLiteRepository:
+    # Use a private facade so nested refresh services inherit the same deadline
+    # without changing the adapter or connection policy of concurrent requests.
+    @contextmanager
+    def guarded_connection():
+        if fence.closed or perf_counter() >= fence.deadline:
+            raise TimeoutError("Research enrichment expired")
+        with repository._connection() as connection:
+            yield _DeadlineConnection(connection, fence)
+
+    scoped = copy(repository)
+    scoped._connection = guarded_connection
+    return scoped
+
+
 class ActionService:
     """Perform only actions explicitly selected by a user through POST."""
 
@@ -63,6 +156,7 @@ class ActionService:
         money_flow_collector: Callable[..., Any] | None = None,
     ) -> None:
         self.repository = repository
+        self._failed_recalculations: set[str] = set()
         self.settings = settings
         self.user_id = user_id or DEFAULT_LOCAL_USER_ID
         self._allow_custom = True
@@ -447,7 +541,12 @@ class ActionService:
             # Fast full-market warmup intentionally defers per-stock financial statements,
             # official CNINFO announcements/news, and soft-risk checks. Enrich any missing
             # domain on demand right before LLM synthesis (works even with free sources only).
-            self._enrich_stock_before_research(entry)
+            failure = self._enrich_stock_before_research(entry)
+            if failure is not None:
+                return failure
+        # The worker also enriches separately under a lock on this job's service.
+        if entry.ts_code in self._failed_recalculations:
+            return ActionOutcome("research", "failed", "scorecard_recalculation_failed")
         cards = [card for card in self.repository.list_latest_scorecards() if card.ts_code == ts_code]
         if not cards:
             return ActionOutcome("research", "unavailable", "scorecard_missing")
@@ -460,10 +559,13 @@ class ActionService:
 
             bars = self.repository.get_daily_bars(ts_code)
             checked_at = datetime.now()
+            money_start = perf_counter()
             money_flow = self._collect_research_money_flow(
                 ts_code, checked_at=checked_at,
                 reference_as_of=max((bar.traded_at for bar in bars), default=None),
             )
+            money_ms = elapsed(money_start)
+            context_start = perf_counter()
             daily_source_ids = tuple(dict.fromkeys(bar.source_id for bar in bars))
             try:
                 daily_sources = tuple(self.repository.get_sources(list(daily_source_ids)))
@@ -515,11 +617,17 @@ class ActionService:
                 self.repository, scorecard, entry.name, technical_evidence=technical_evidence,
                 fundamental_evidence=fundamental_evidence, news_evidence=news_evidence,
             )
+            emit_research_timing("context_built", money_flow_ms=money_ms,
+                                 context_ms=elapsed(context_start), source_count=len(context.sources),
+                                 cache_state="hit" if bars and financial and events else (
+                                     "partial" if bars or financial or events else "miss"
+                                 ))
             if job_id is not None:
                 job = self.repository.get_research_job(job_id, user_id=self.user_id)
                 if job is None or job.status != "running" or job.ts_code != ts_code:
                     return ActionOutcome("research", "aborted", "research_job_inactive")
             workflow = self._make_workflow()
+            update_research_context(strategy_version=getattr(workflow, "strategy_version", None))
             brief = workflow.invoke(context.event, context.sources, boundary=context.boundary())
             from finscope.services.agent_strategies import AgentStrategyService
 
@@ -529,6 +637,8 @@ class ActionService:
                 fallback_pack_id=self.settings.agent_strategy_pack_id,
             )
             prompt_version = f"debate-v3-r{self.settings.llm_debate_rounds}@{effective_strategy.version_tag}"
+            update_research_context(strategy_version=effective_strategy.version_tag)
+            archive_start = perf_counter()
             run_id = _call_scoped(
                 self.repository.save_scorecard_research_run,
                 brief,
@@ -544,6 +654,8 @@ class ActionService:
         except Exception as exc:
             return ActionOutcome("research", "failed", self._research_error_code(exc))
 
+        archive_ms = elapsed(archive_start)
+        notification_start = perf_counter()
         # The archive and charge are already committed. Notification is best effort.
         notification_id = None
         try:
@@ -564,20 +676,28 @@ class ActionService:
                 self.repository.update_research_job(job_id, notification_id=notification_id)
         except Exception:
             notification_id = None
+        emit_research_timing("archive_committed", archive_ms=archive_ms,
+                             notification_ms=elapsed(notification_start),
+                             notification_ok=notification_id is not None, outcome="succeeded")
         return ActionOutcome(
             "research", "succeeded",
             details={"run_id": run_id, "notification_id": notification_id},
         )
 
-    def _enrich_stock_before_research(self, entry) -> None:
+    enrichment_budget_seconds = 18.0
+
+    def _enrich_stock_before_research(self, entry) -> ActionOutcome | None:
         """Fill missing/stale daily, financial, event, valuation, and soft-risk facts before LLM synthesis."""
 
-        from concurrent.futures import ThreadPoolExecutor
         from finscope.research.scoring import ScorePolicy
 
         now = datetime.now()
         policy = ScorePolicy()
 
+        start = perf_counter()
+        checked = start
+        checks = {}
+        daily_ok = True
         # Check which domains actually need enrichment (all fast SQLite reads)
         needs_daily = False
         try:
@@ -589,8 +709,10 @@ class ActionService:
                 if (now.date() - latest_bar_dt.date()).days > policy.market_max_age_days:
                     needs_daily = True
         except Exception:
-            pass
+            daily_ok = False
 
+        checks["daily"] = elapsed(checked)
+        checked = perf_counter()
         needs_fin = False
         try:
             fin = self._cached_research_value("get_financial_snapshot", entry.ts_code)
@@ -598,6 +720,8 @@ class ActionService:
         except Exception:
             needs_fin = True
 
+        checks["financial"] = elapsed(checked)
+        checked = perf_counter()
         needs_market = False
         try:
             cached_events = self._cached_research_list("list_verified_events", entry.ts_code)
@@ -622,6 +746,8 @@ class ActionService:
         except Exception:
             needs_market = True
 
+        checks["market"] = elapsed(checked)
+        checked = perf_counter()
         needs_soft_risk = False
         try:
             statuses = self._cached_research_list("list_source_statuses", entry.ts_code)
@@ -635,46 +761,84 @@ class ActionService:
         except Exception:
             needs_soft_risk = True
 
+        checks["soft_risk"] = elapsed(checked)
+        worker = copy(self)
         tasks: list[tuple[str, Callable[[], Any]]] = []
         if needs_daily:
-            tasks.append(("daily", lambda: self._refresh_daily(entry.ts_code, entry.name)))
+            tasks.append(("daily", lambda: worker._refresh_daily(entry.ts_code, entry.name)))
         if needs_fin:
-            tasks.append(("financial", lambda: self._refresh_financial(entry.ts_code)))
+            tasks.append(("financial", lambda: worker._refresh_financial(entry.ts_code)))
         if needs_market:
-            tasks.append(("market", lambda: self._refresh_market_facts(entry.ts_code, watchlist_name=entry.name)))
+            tasks.append(("market", lambda: worker._refresh_market_facts(entry.ts_code, watchlist_name=entry.name)))
         if needs_soft_risk:
-            tasks.append(("soft_risk", lambda: self._refresh_soft_risk_facts(entry.ts_code)))
+            tasks.append(("soft_risk", lambda: worker._refresh_soft_risk_facts(entry.ts_code)))
 
-        if not tasks:
-            return
+        missing = {name for name, _ in tasks}
+        domains = {}
+        for name in ("daily", "financial", "market", "soft_risk"):
+            hit = name not in missing and (name != "daily" or daily_ok)
+            domains[name] = dict(cache_hit=hit, duration_ms=checks[name], timed_out=False, ok=hit)
+
+        def refresh(fn):
+            began = perf_counter()
+            try:
+                if began >= deadline:
+                    raise TimeoutError
+                result = fn()
+                if perf_counter() >= deadline:
+                    raise TimeoutError
+            except Exception as exc:
+                return elapsed(began), False, isinstance(exc, TimeoutError) or perf_counter() >= deadline, False
+            ok = not isinstance(result, dict) or (
+                result.get("status") != "failed" and result.get("cache_state") != "none"
+            )
+            # Preserve the existing recalculation rule for any non-raising refresh.
+            return elapsed(began), ok, False, True
+
+        def record(name, result):
+            duration, ok, timed_out, completed = result
+            domains[name].update(duration_ms=checks[name] + duration, ok=ok, timed_out=timed_out)
+            return completed
 
         changed = False
-        if isinstance(self.repository, SQLiteRepository) and len(tasks) > 1:
-            pool = ThreadPoolExecutor(max_workers=min(4, len(tasks)), thread_name_prefix="finscope-prebrief")
-            futures = [(name, pool.submit(fn)) for name, fn in tasks]
+        deadline = perf_counter() + self.enrichment_budget_seconds
+        if tasks:
+            fence = _EnrichmentCommitFence(deadline)
+            worker._enrichment_fence = fence
+            if isinstance(self.repository, SQLiteRepository):
+                worker.repository = _deadline_repository(self.repository, fence)
             try:
-                for _name, fut in futures:
+                futures = [(name, perf_counter(), _submit_enrichment(refresh, fn)) for name, fn in tasks]
+                for name, submitted, fut in futures:
                     try:
-                        fut.result(timeout=18.0)
-                        changed = True
+                        remaining = max(0.0, deadline - perf_counter())
+                        changed |= record(name, fut.result(timeout=remaining))
+                    except TimeoutError:
+                        domains[name].update(duration_ms=checks[name] + elapsed(submitted), ok=False, timed_out=True)
                     except Exception:
                         pass
             finally:
-                pool.shutdown(wait=False, cancel_futures=True)
-        else:
-            for _name, fn in tasks:
+                fence.close()
+            changed = changed or fence.committed_any
+
+        recalc_start = perf_counter()
+        try:
+            if changed or entry.ts_code in self._failed_recalculations:
+                changed = True
                 try:
-                    fn()
-                    changed = True
+                    self._recalculate_refreshed_scorecard(entry)
+                except Exception:
+                    self._failed_recalculations.add(entry.ts_code)
+                    return ActionOutcome("research", "failed", "scorecard_recalculation_failed")
+                self._failed_recalculations.discard(entry.ts_code)
+                try:
+                    self._sync_single_screener_row(entry)
                 except Exception:
                     pass
-
-        if changed:
-            try:
-                self._recalculate_refreshed_scorecard(entry)
-                self._sync_single_screener_row(entry)
-            except Exception:
-                pass
+        finally:
+            emit_research_timing("enrichment_summary", domains=domains,
+                                 recalc_ms=elapsed(recalc_start) if changed else 0, total_ms=elapsed(start))
+        return None
 
     def _cached_research_value(self, method_name: str, ts_code: str) -> Any | None:
         """Read one optional SQLite fact without falling back to a provider."""
@@ -1100,11 +1264,21 @@ class ActionService:
                     ),
                 )
 
-            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="finscope-mkt-facts") as pool:
-                f_profile = pool.submit(provider.fetch_profile, ts_code)
-                f_anns = pool.submit(provider.fetch_announcements, ts_code)
-                f_forecasts = pool.submit(_fetch_forecasts)
-                f_news = pool.submit(provider.fetch_news, ts_code)
+            fence = getattr(self, "_enrichment_fence", None)
+            executor = (nullcontext() if fence else
+                        ThreadPoolExecutor(max_workers=4, thread_name_prefix="finscope-mkt-facts"))
+            with executor as pool:
+                def submit(fn, *args):
+                    if pool is not None:
+                        return pool.submit(fn, *args)
+                    if fence.closed or perf_counter() >= fence.deadline:
+                        raise TimeoutError("Research enrichment expired")
+                    return _submit_enrichment(fn, *args, nested=True)
+
+                f_profile = submit(provider.fetch_profile, ts_code)
+                f_anns = submit(provider.fetch_announcements, ts_code)
+                f_forecasts = submit(_fetch_forecasts)
+                f_news = submit(provider.fetch_news, ts_code)
                 profile = f_profile.result()
                 announcements = f_anns.result()
                 forecasts = f_forecasts.result()

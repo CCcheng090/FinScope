@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from operator import add
+from threading import Lock
+from time import perf_counter
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from finscope.agents.llm_nodes import make_llm_assessment_node, make_llm_synthesis_node
@@ -21,6 +24,9 @@ from finscope.models import (
     StockEvent,
 )
 from finscope.research.contracts import ScorecardResearchBoundary
+from finscope.services.research_telemetry import (
+    elapsed, emit_research_timing, update_research_context,
+)
 from finscope.services.runtime_settings import (
     is_reasoning_model,
     is_thinking_active,
@@ -96,6 +102,56 @@ def _round_claims(
         for item in assessment.claim_evidence
         if item.claim_id is not None
     ]
+
+
+_stage_times = ContextVar("stage_times", default=None)
+
+
+def _timed_node(name, node):
+    role, stage, count, round_no = name, "audit_stage", 3, None
+    if name.endswith("_analyst"):
+        stage, count = "analysts_stage", 3
+    elif name.startswith(("bull_", "bear_")):
+        round_no = 1 if name.endswith("opening") else int(name[-1])
+        stage, count = f"debate_round_{round_no}", 2
+        role = name.split("_")[0] + "_researcher"
+    elif name == "research_manager":
+        stage, count = "synthesis_stage", 1
+
+    def run(state):
+        if name.startswith("debate_moderator"):
+            result = node(state)
+            emit_research_timing(
+                "debate_moderator_decision", completed_round=int(name[-1]),
+                max_debate_rounds=state.get("max_debate_rounds", 2),
+                debate_continue=result["debate_continue"],
+                stopped_reason=None if result["debate_continue"] else result["debate_stopped_reason"],
+            )
+            return result
+        start = perf_counter()
+        outcome = "failed"
+        try:
+            result = node(state)
+            outcome = "succeeded"
+            return result
+        finally:
+            end = perf_counter()
+            emit_research_timing("workflow_branch_completed", stage=stage, role=role,
+                                 debate_round=round_no, duration_ms=(end - start) * 1000, outcome=outcome)
+            tracker = _stage_times.get()
+            if tracker:
+                lock, stages = tracker
+                with lock:
+                    branches = stages.setdefault(stage, [])
+                    branches.append((start, end, role))
+                    if len(branches) == count:
+                        wall = max(b[1] for b in branches) - min(b[0] for b in branches)
+                        slowest = max(branches, key=lambda b: b[1] - b[0])[2]
+                        emit_research_timing("workflow_stage_completed", stage=stage,
+                                             branch_count=count, wall_duration_ms=wall * 1000,
+                                             slowest_role=slowest)
+
+    return run
 
 
 def _make_debate_moderator_node(*, completed_round: int):
@@ -289,8 +345,12 @@ class LiveResearchWorkflow:
 
         graph = StateGraph(LiveWorkflowState)
         graph.add_node("event_analysis", event_analysis_node)
+
+        def add_node(name, node):
+            graph.add_node(name, _timed_node(name, node))
+
         for node_name in ("technical_analyst", "fundamental_analyst", "news_event_analyst"):
-            graph.add_node(
+            add_node(
                 node_name,
                 make_llm_assessment_node(
                     client=self.client,
@@ -305,7 +365,7 @@ class LiveResearchWorkflow:
             )
 
         # Round 1: Parallel independent Bull & Bear opening theses
-        graph.add_node(
+        add_node(
             "bull_opening",
             make_llm_assessment_node(
                 client=self.client,
@@ -320,7 +380,7 @@ class LiveResearchWorkflow:
                 strategy_version=self.strategy_version,
             ),
         )
-        graph.add_node(
+        add_node(
             "bear_opening",
             make_llm_assessment_node(
                 client=self.client,
@@ -335,10 +395,10 @@ class LiveResearchWorkflow:
                 strategy_version=self.strategy_version,
             ),
         )
-        graph.add_node("debate_moderator_r1", _make_debate_moderator_node(completed_round=1))
+        add_node("debate_moderator_r1", _make_debate_moderator_node(completed_round=1))
 
         # Round 2: Parallel cross-examination & rebuttals
-        graph.add_node(
+        add_node(
             "bull_rebuttal_r2",
             make_llm_assessment_node(
                 client=self.client,
@@ -353,7 +413,7 @@ class LiveResearchWorkflow:
                 strategy_version=self.strategy_version,
             ),
         )
-        graph.add_node(
+        add_node(
             "bear_rebuttal_r2",
             make_llm_assessment_node(
                 client=self.client,
@@ -368,10 +428,10 @@ class LiveResearchWorkflow:
                 strategy_version=self.strategy_version,
             ),
         )
-        graph.add_node("debate_moderator_r2", _make_debate_moderator_node(completed_round=2))
+        add_node("debate_moderator_r2", _make_debate_moderator_node(completed_round=2))
 
         # Round 3 (optional deep debate): Parallel final cross-examination
-        graph.add_node(
+        add_node(
             "bull_rebuttal_r3",
             make_llm_assessment_node(
                 client=self.client,
@@ -386,7 +446,7 @@ class LiveResearchWorkflow:
                 strategy_version=self.strategy_version,
             ),
         )
-        graph.add_node(
+        add_node(
             "bear_rebuttal_r3",
             make_llm_assessment_node(
                 client=self.client,
@@ -401,9 +461,9 @@ class LiveResearchWorkflow:
                 strategy_version=self.strategy_version,
             ),
         )
-        graph.add_node("debate_moderator_r3", _make_debate_moderator_node(completed_round=3))
+        add_node("debate_moderator_r3", _make_debate_moderator_node(completed_round=3))
 
-        graph.add_node(
+        add_node(
             "research_manager",
             make_llm_synthesis_node(
                 client=self.client,
@@ -414,9 +474,9 @@ class LiveResearchWorkflow:
                 strategy_version=self.strategy_version,
             ),
         )
-        graph.add_node("evidence_audit", evidence_audit_node)
-        graph.add_node("set_risk_level", risk_level_node)
-        graph.add_node("research_brief", research_brief_node)
+        add_node("evidence_audit", evidence_audit_node)
+        add_node("set_risk_level", risk_level_node)
+        add_node("research_brief", research_brief_node)
 
         # Edges: Specialists -> Parallel Opening -> Moderator R1 -> Optional R2 -> Moderator R2 -> Optional R3 -> Manager
         graph.add_edge(START, "event_analysis")
@@ -463,39 +523,49 @@ class LiveResearchWorkflow:
         self, event: StockEvent, sources: Iterable[SourceReference], *,
         boundary: ScorecardResearchBoundary | None = None,
     ) -> ResearchBrief:
-        source_map = {source.source_id: source for source in sources}
-        missing = set(event.source_ids) - set(source_map)
-        if missing:
-            missing_text = ", ".join(sorted(missing))
-            raise ValueError(f"event references unknown source ids: {missing_text}")
-        if boundary is not None:
-            from finscope.graph.validation import validate_boundary_context
-
-            validate_boundary_context(boundary, event, source_map)
-        state: LiveWorkflowState = {
-            "event": event,
-            "sources": source_map,
-            "assessments": [],
-            "debate_round": 1,
-            "max_debate_rounds": getattr(self, "debate_rounds", 2),
-            "debate_stopped_reason": "max_rounds",
-            "debate_continue": False,
-        }
-        if boundary is not None:
-            state["boundary"] = boundary
-        result = self.graph.invoke(state)
-        brief = result.get("brief")
-        if not isinstance(brief, ResearchBrief):
-            raise LLMWorkflowError("LLM workflow completed without a research brief")
+        start = perf_counter()
+        token = _stage_times.set((Lock(), {}))
+        update_research_context(strategy_version=getattr(self, "strategy_version", None),
+                                requested_debate_rounds=getattr(self, "debate_rounds", 2))
+        outcome = "failed"
         try:
-            validate_evidence_chain(source_map, brief, boundary=boundary)
-        except ValueError as exc:
-            # Validation failures here originate from generated structured
-            # output.  Keep them in the LLM error family so UI callers do not
-            # mislabel them as unavailable market data.
-            from finscope.graph.errors import LLMOutputError
+            source_map = {source.source_id: source for source in sources}
+            missing = set(event.source_ids) - set(source_map)
+            if missing:
+                missing_text = ", ".join(sorted(missing))
+                raise ValueError(f"event references unknown source ids: {missing_text}")
+            if boundary is not None:
+                from finscope.graph.validation import validate_boundary_context
 
-            raise LLMOutputError(
-                "LLM research brief violates the structured evidence contract"
-            ) from exc
-        return brief
+                validate_boundary_context(boundary, event, source_map)
+            state: LiveWorkflowState = {
+                "event": event,
+                "sources": source_map,
+                "assessments": [],
+                "debate_round": 1,
+                "max_debate_rounds": getattr(self, "debate_rounds", 2),
+                "debate_stopped_reason": "max_rounds",
+                "debate_continue": False,
+            }
+            if boundary is not None:
+                state["boundary"] = boundary
+            result = self.graph.invoke(state)
+            brief = result.get("brief")
+            if not isinstance(brief, ResearchBrief):
+                raise LLMWorkflowError("LLM workflow completed without a research brief")
+            try:
+                validate_evidence_chain(source_map, brief, boundary=boundary)
+            except ValueError as exc:
+                # Validation failures here originate from generated structured
+                # output.  Keep them in the LLM error family so UI callers do not
+                # mislabel them as unavailable market data.
+                from finscope.graph.errors import LLMOutputError
+
+                raise LLMOutputError(
+                    "LLM research brief violates the structured evidence contract"
+                ) from exc
+            outcome = "succeeded"
+            return brief
+        finally:
+            _stage_times.reset(token)
+            emit_research_timing("workflow_completed", outcome=outcome, duration_ms=elapsed(start))

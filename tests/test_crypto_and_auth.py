@@ -217,3 +217,23 @@ def test_cli_create_admin_and_create_invite(tmp_path, monkeypatch, capsys) -> No
 def test_invalid_default_quota(invalid):
     with pytest.raises(ValueError):
         Settings(default_trial_brief_quota=invalid)
+
+def test_logout_wins_after_refresh_read(tmp_path, monkeypatch):
+    settings = _auth_settings(tmp_path)
+    repo = SQLiteRepository(settings.database_path)
+    auth = AuthService(repo, settings)
+    credentials = dict(email="admin@example.com", password="RootPassword123!")
+    auth.create_admin_account(**credentials)
+    _, _, _, token = auth.login(**credentials)
+    other = AuthService(SQLiteRepository(settings.database_path), settings)
+    revoke = repo.revoke_user_session
+
+    def logout_first(session_id):
+        other.logout(raw_refresh_token=token)
+        return revoke(session_id)
+
+    monkeypatch.setattr(repo, "revoke_user_session", logout_first)
+    monkeypatch.setattr(auth, "_issue_session", lambda *a, **kw: pytest.fail("issued after logout"))
+    with pytest.raises(AuthError) as exc:
+        auth.refresh_session(raw_refresh_token=token)
+    assert (exc.value.status_code, exc.value.code) == (401, "refresh_invalid")

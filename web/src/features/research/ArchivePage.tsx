@@ -1,7 +1,7 @@
 import { ArrowLeftOutlined, DeleteOutlined, DownloadOutlined, EyeOutlined, FileSearchOutlined } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card, Checkbox, Descriptions, Empty, message, Popconfirm, Space, Table, Tabs, Tag, Timeline, Typography } from 'antd'
-import { useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { dataAdapter } from '../../app/dataBoundary'
 import { markResearchCompletionNotificationRead } from '../../api/notifications'
@@ -12,10 +12,13 @@ import { AppShell } from '../../components/layout/AppShell'
 import { DataState } from '../../components/ui/DataState'
 import type { Assessment, FrozenSnapshot, JsonRecord, ResearchRunDetail, ResearchRunListItem, Source } from '../../types/api'
 import { formatDate } from './format'
-import { BriefReportPreviewModal } from './BriefReportPreviewModal'
 import { buildBriefReportModel, presentBriefText } from './briefReportModel'
-import { downloadResearchHtml, type HtmlReportOptions } from './htmlReport'
+import type { HtmlReportOptions } from './htmlReport'
 import { normalizeRatingLabel } from './attentionRatingPresentation'
+
+const LazyBriefReportPreviewModal = lazy(() =>
+  import('./BriefReportPreviewModal').then((m) => ({ default: m.BriefReportPreviewModal })),
+)
 
 type AgentName = 'manager' | 'bull' | 'bear' | 'technical' | 'fundamental' | 'news'
 
@@ -418,6 +421,7 @@ function ArchiveIndex({ onOpen }: { onOpen: (id: string) => void }) {
 function DirectBrief({ runId, onBack }: { runId: string; onBack: () => void }) {
   const queryClient = useQueryClient()
   const [previewOpen, setPreviewOpen] = useState(false)
+  const [downloadingHtml, setDownloadingHtml] = useState(false)
   const [exportOptions, setExportOptions] = useState<Required<Pick<HtmlReportOptions, 'includeDebate' | 'includeSources'>>>({
     includeDebate: false,
     includeSources: false,
@@ -433,8 +437,11 @@ function DirectBrief({ runId, onBack }: { runId: string; onBack: () => void }) {
   if (detailQuery.isLoading) return <DataState title="正在读取研究简报" detail="加载中…" />
   if (detailQuery.isError || !detailQuery.data) return <DataState title="研究简报暂时无法打开" detail="请稍后重试。" tone="error" />
   const run = detailQuery.data
-  const handleHtmlDownload = () => {
+  const handleHtmlDownload = async () => {
+    if (downloadingHtml) return
+    setDownloadingHtml(true)
     try {
+      const { downloadResearchHtml } = await import('./htmlReport')
       downloadResearchHtml(run, exportOptions)
       const edition = exportOptions.includeDebate && exportOptions.includeSources
         ? '完整版（含辩论与溯源）'
@@ -446,6 +453,8 @@ function DirectBrief({ runId, onBack }: { runId: string; onBack: () => void }) {
       void message.success(`已开始下载 HTML 研报（${edition}）`)
     } catch (error) {
       void message.error(error instanceof Error ? error.message : 'HTML 研报导出失败，请稍后重试')
+    } finally {
+      setDownloadingHtml(false)
     }
   }
   return (
@@ -454,7 +463,14 @@ function DirectBrief({ runId, onBack }: { runId: string; onBack: () => void }) {
         <Space wrap className="research-brief__toolbar">
           <Button icon={<ArrowLeftOutlined />} onClick={onBack}>返回历史简报</Button>
           <Button icon={<EyeOutlined />} onClick={() => setPreviewOpen(true)}>研报预览</Button>
-          <Button type="primary" icon={<DownloadOutlined />} onClick={handleHtmlDownload}>导出 HTML 研报</Button>
+          <Button
+            type="primary"
+            icon={<DownloadOutlined />}
+            loading={downloadingHtml}
+            onClick={() => { void handleHtmlDownload() }}
+          >
+            导出 HTML 研报
+          </Button>
         </Space>
         <Space wrap size={14} className="research-brief__export-options">
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>导出补充项：</Typography.Text>
@@ -473,14 +489,18 @@ function DirectBrief({ runId, onBack }: { runId: string; onBack: () => void }) {
         </Space>
       </div>
       <ResearchBrief run={run} />
-      <BriefReportPreviewModal
-        open={previewOpen}
-        run={run}
-        options={exportOptions}
-        onOptionsChange={setExportOptions}
-        onClose={() => setPreviewOpen(false)}
-        onDownloadHtml={handleHtmlDownload}
-      />
+      {previewOpen ? (
+        <Suspense fallback={null}>
+          <LazyBriefReportPreviewModal
+            open={previewOpen}
+            run={run}
+            options={exportOptions}
+            onOptionsChange={setExportOptions}
+            onClose={() => setPreviewOpen(false)}
+            onDownloadHtml={() => { void handleHtmlDownload() }}
+          />
+        </Suspense>
+      ) : null}
     </>
   )
 }

@@ -55,7 +55,7 @@ describe('FinScope application routes', () => {
 
   it('redirects the former overview URL to the candidates page', async () => {
     renderRoute('/')
-    expect(await screen.findByRole('heading', { name: '今日候选' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: '今日候选' }, { timeout: 5_000 })).toBeInTheDocument()
   })
 
   it('renders WorkbenchPage directly on /workbench and redirects /watchlist to /workbench', async () => {

@@ -6,7 +6,6 @@ import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
 import { generateResearchAsync, refreshStock } from '../../api/actions'
 import { getCurrentUser } from '../../api/auth'
 import { ApiRequestError } from '../../api/client'
-import { getResearchJob } from '../../api/research'
 import { addWatchlistStock, getStockScreener, removeWatchlistStock } from '../../api/stocks'
 import { useAuthStore } from '../../app/authStore'
 import { dataAdapter } from '../../app/dataBoundary'
@@ -15,7 +14,8 @@ import { AppShell } from '../../components/layout/AppShell'
 import { EvidenceDrawer } from '../../components/research/EvidenceDrawer'
 import { DataState } from '../../components/ui/DataState'
 import { StatusBadge, type StatusTone } from '../../components/ui/StatusBadge'
-import type { JsonRecord, Workbench, WorkbenchRecentBrief, WorkbenchTradingProfile } from '../../types/api'
+import { useResearchJobStream, type ResearchStreamConnectionMode } from '../../hooks/useResearchJobStream'
+import type { JsonRecord, ResearchJob, Workbench, WorkbenchRecentBrief, WorkbenchTradingProfile } from '../../types/api'
 import { displayValuationMultiple, displayValue, formatDate } from './format'
 import { cacheAuditLabel, provenanceAuditLabel, sourceAuditSummary } from './sourceAuditSummary'
 import { presentCandidateGap } from '../overview/candidatePresentation'
@@ -795,15 +795,11 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
     }
   }, [isCloudRegularUser, user?.user_id, workbench.identity.ts_code, refreshCloudQuota])
 
-  const jobQuery = useQuery({
-    queryKey: ['research-job', activeJobId],
-    queryFn: ({ signal }) => getResearchJob(activeJobId!, signal),
-    enabled: Boolean(activeJobId),
-    staleTime: 0,
-    refetchInterval: (q) => (q.state.data && ['queued', 'running'].includes(q.state.data.status) ? 2_500 : false),
-  })
+  useEffect(() => {
+    setActiveJobId(null)
+  }, [workbench.identity.ts_code, authRequired, user?.user_id])
 
-  const notifyResearchSuccess = (stockName: string, runId?: string, key?: string) => {
+  const notifyResearchSuccess = useCallback((stockName: string, runId?: string, key?: string) => {
     notificationApi.success({
       key,
       placement: 'topRight',
@@ -825,9 +821,9 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
         </Button>
       ) : undefined,
     })
-  }
+  }, [navigate, notificationApi])
 
-  const notifyResearchFailure = (stockName: string, errorCode?: string | null, key?: string) => {
+  const notifyResearchFailure = useCallback((stockName: string, errorCode?: string | null, key?: string) => {
     const detail = presentResearchError(errorCode, { isCloudRegularUser })
     notificationApi.warning({
       key,
@@ -850,12 +846,9 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
         </Button>
       ) : undefined,
     })
-  }
+  }, [isCloudRegularUser, navigate, notificationApi])
 
-  useEffect(() => {
-    const job = jobQuery.data
-    if (!job || !activeJobId || job.job_id !== activeJobId) return
-    if (job.status !== 'succeeded' && job.status !== 'failed') return
+  const handleTerminalJob = useCallback((job: ResearchJob) => {
     if (notifiedJobsRef.current.has(job.job_id)) return
     notifiedJobsRef.current.add(job.job_id)
 
@@ -867,60 +860,41 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
         queryClient.invalidateQueries({ queryKey: ['workbench', job.ts_code || workbench.identity.ts_code] }),
       ])
       refreshCloudQuota()
-      notificationApi.success({
-        key: job.job_id,
-        placement: 'topRight',
-        duration: 8,
-        showProgress: true,
-        pauseOnHover: true,
-        title: `${stockName} 研究简报已生成`,
-        description: '结构化研究简报与冻结证据已归档，可随时查看。',
-        actions: job.run_id ? (
-          <Button
-            size="small"
-            type="primary"
-            onClick={() => {
-              notificationApi.destroy(job.job_id)
-              navigate(`/briefs/${encodeURIComponent(job.run_id!)}`)
-            }}
-          >
-            查看简报
-          </Button>
-        ) : undefined,
-      })
+      notifyResearchSuccess(stockName, job.run_id ?? undefined, job.job_id)
     } else {
       void queryClient.invalidateQueries({ queryKey: ['notifications'] })
       refreshCloudQuota()
-      const detail = presentResearchError(job.error_code, { isCloudRegularUser })
-      notificationApi.warning({
-        key: job.job_id,
-        placement: 'topRight',
-        duration: 9,
-        showProgress: true,
-        pauseOnHover: true,
-        title: `${stockName} · ${detail.title}`,
-        description: detail.description,
-        actions: detail.actionTo ? (
-          <Button
-            size="small"
-            type="primary"
-            onClick={() => {
-              notificationApi.destroy(job.job_id)
-              navigate(detail.actionTo!)
-            }}
-          >
-            {detail.actionLabel ?? '前往查看'}
-          </Button>
-        ) : undefined,
-      })
+      notifyResearchFailure(stockName, job.error_code, job.job_id)
     }
-    setActiveJobId(null)
-  }, [activeJobId, isCloudRegularUser, jobQuery.data, navigate, notificationApi, queryClient, refreshCloudQuota, workbench.identity.name, workbench.identity.ts_code])
+    setActiveJobId((current) => (current === job.job_id ? null : current))
+  }, [
+    notifyResearchFailure,
+    notifyResearchSuccess,
+    queryClient,
+    refreshCloudQuota,
+    workbench.identity.name,
+    workbench.identity.ts_code,
+  ])
 
-  const isGeneratingCurrentStock = Boolean(
-    activeJobId
-    && (!jobQuery.data || (jobQuery.data.ts_code === workbench.identity.ts_code && ['queued', 'running'].includes(jobQuery.data.status))),
-  )
+  const handleJobDiscovered = useCallback((discovered: ResearchJob) => {
+    setActiveJobId((current) => current ?? discovered.job_id)
+  }, [])
+
+  const jobStream = useResearchJobStream({
+    tsCode: workbench.identity.ts_code,
+    activeJobId,
+    onJobDiscovered: handleJobDiscovered,
+    onTerminalJob: handleTerminalJob,
+  })
+
+  const isGeneratingCurrentStock = jobStream.isActive
+  const streamModeLabel: Record<ResearchStreamConnectionMode, string> = {
+    idle: '',
+    sse: '实时推送',
+    reconnecting: '断线重连中',
+    polling: '自动轮询同步',
+    stopped: '',
+  }
 
   const riskGaps = asTextList(workbench.risk.gaps)
   const scorecardGaps = workbench.scorecard.gaps ?? []
@@ -977,6 +951,29 @@ function WorkbenchContent({ workbench }: { workbench: Workbench }) {
           onRefreshQuota={refreshCloudQuota}
         />
       </section>
+
+      {isGeneratingCurrentStock ? (
+        <section className="workbench-live-progress" role="status" aria-live="polite" aria-label="研究简报实时生成进度">
+          <div className="workbench-live-progress__main">
+            <span className="workbench-live-progress__dot" aria-hidden="true" />
+            <div className="workbench-live-progress__copy">
+              <div className="workbench-live-progress__headline">
+                <strong>{jobStream.stageLabel}</strong>
+                <span className="workbench-live-progress__elapsed numeric">已用 {jobStream.elapsedSeconds} 秒</span>
+                {streamModeLabel[jobStream.connectionMode] ? (
+                  <Tag
+                    color={jobStream.connectionMode === 'sse' ? 'green' : jobStream.connectionMode === 'reconnecting' ? 'gold' : 'blue'}
+                    style={{ marginInlineEnd: 0 }}
+                  >
+                    {streamModeLabel[jobStream.connectionMode]}
+                  </Tag>
+                ) : null}
+              </div>
+              <p className="workbench-live-progress__hint">{jobStream.canLeaveCopy}</p>
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       <div className="workbench-grid-main">
         <Card

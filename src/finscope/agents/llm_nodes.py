@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from time import perf_counter
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -13,9 +14,13 @@ from finscope.graph.errors import LLMOutputError, LLMRequestError
 from finscope.graph.state import AgentNode, NodeUpdate, WorkflowState
 from finscope.models import (
     AgentAssessment, BriefScenario, ClaimEvidence, DebateIssueVerdict, DebateVerdict, ExecutiveBrief,
+    SourceReference, StockEvent,
 )
 from finscope.research.contracts import ScorecardResearchBoundary
 from finscope.research.scoring import RATING_LABELS
+from finscope.services.research_telemetry import (
+    elapsed, emit_research_timing,
+)
 from finscope.services.runtime_settings import classify_llm_workflow_error_code
 
 
@@ -1122,38 +1127,71 @@ def _load_json_object(
     return parsed
 
 
+def _usage_tokens(response, *names):
+    try:
+        usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
+        for key in names:
+            value = usage.get(key) if isinstance(usage, dict) else getattr(usage, key, None)
+            if type(value) is int and value >= 0:
+                return value
+    except Exception:
+        pass
+    return None
+
+
 def _invoke_chat_completion(
     client: Any, request_kwargs: dict[str, Any], *, stage: str,
+    role=None, attempt=1, strategy_version=None,
 ) -> tuple[object, str | None]:
     """Invoke an OpenAI-compatible chat endpoint with safe json_object fallback."""
 
+    start = perf_counter()
+    response = finish_reason = None
+    fallback = False
+    category = "llm_request_failed"
     try:
-        response = client.chat.completions.create(**request_kwargs)
-    except Exception as exc:
-        text = str(exc).lower()
-        status_code = getattr(exc, "status_code", None)
-        if "response_format" in request_kwargs and (
-            status_code == 400 or "response_format" in text or "json_object" in text
-        ):
-            fallback_kwargs = {
-                key: val for key, val in request_kwargs.items() if key != "response_format"
-            }
-            try:
-                response = client.chat.completions.create(**fallback_kwargs)
-            except Exception as retry_exc:
+        try:
+            response = client.chat.completions.create(**request_kwargs)
+        except Exception as exc:
+            text = str(exc).lower()
+            status_code = getattr(exc, "status_code", None)
+            if "response_format" in request_kwargs and (
+                status_code == 400 or "response_format" in text or "json_object" in text
+            ):
+                fallback = True
+                fallback_kwargs = {
+                    key: val for key, val in request_kwargs.items() if key != "response_format"
+                }
+                try:
+                    response = client.chat.completions.create(**fallback_kwargs)
+                except Exception as retry_exc:
+                    raise LLMRequestError(
+                        f"LLM {stage} request failed",
+                        error_code=classify_llm_workflow_error_code(retry_exc),
+                    ) from retry_exc
+            else:
                 raise LLMRequestError(
                     f"LLM {stage} request failed",
-                    error_code=classify_llm_workflow_error_code(retry_exc),
-                ) from retry_exc
-        else:
-            raise LLMRequestError(
-                f"LLM {stage} request failed",
-                error_code=classify_llm_workflow_error_code(exc),
-            ) from exc
-    choice = response.choices[0]
-    content = getattr(choice.message, "content", None)
-    finish_reason = getattr(choice, "finish_reason", None)
-    return content, str(finish_reason) if finish_reason is not None else None
+                    error_code=classify_llm_workflow_error_code(exc),
+                ) from exc
+        choice = response.choices[0]
+        content = getattr(choice.message, "content", None)
+        finish_reason = getattr(choice, "finish_reason", None)
+        category = None
+        return content, str(finish_reason) if finish_reason is not None else None
+    except LLMRequestError as exc:
+        category = exc.error_code
+        raise
+    finally:
+        emit_research_timing(
+            "llm_call_completed", stage=stage, role=role, attempt=attempt,
+            model=request_kwargs.get("model"), strategy_version=strategy_version,
+            duration_ms=elapsed(start), finish_reason=finish_reason,
+            input_tokens=_usage_tokens(response, "prompt_tokens", "input_tokens"),
+            output_tokens=_usage_tokens(response, "completion_tokens", "output_tokens"),
+            total_tokens=_usage_tokens(response, "total_tokens"),
+            json_fallback_used=fallback, error_category=category,
+        )
 
 
 def _normalize_confidence(value: float | str) -> float:
@@ -1265,7 +1303,7 @@ def request_llm_assessment(
             else (max_tokens, request_extra_body)
         )
         try:
-            return _request_llm_assessment_once(
+            result = _request_llm_assessment_once(
                 client=client, model=model, max_tokens=attempt_tokens, state=state,
                 agent_name=agent_name, stance=stance, repair_attempt=repair_attempt,
                 repair_hint=repair_hint,
@@ -1275,7 +1313,17 @@ def request_llm_assessment(
                 role_instruction_override=role_instruction_override,
                 strategy_version=strategy_version,
             )
+            emit_research_timing("llm_validation_outcome", role=agent_name, attempt=repair_attempt + 1,
+                                 passed=True, degraded_fields=[], citation_check_passed=True)
+            return result
         except LLMOutputError as exc:
+            category = _safe_synthesis_repair_reason(exc)
+            emit_research_timing(
+                "llm_validation_outcome", role=agent_name, attempt=repair_attempt + 1,
+                passed=False, error_category=category,
+                degraded_fields=["assessment"] if repair_attempt else [],
+                citation_check_passed=False if "reference" in category else None,
+            )
             last_error = exc
             msg = str(exc)
             was_truncated = "truncated" in msg.lower() or "finish_reason=length" in msg.lower()
@@ -1361,6 +1409,88 @@ def _debate_role_instruction(
     return base
 
 
+def _prompt_event(event: StockEvent) -> dict[str, Any]:
+    payload = event.model_dump(mode="json", exclude={"source_ids", "detected_at"}, exclude_none=True)
+    payload["metadata"] = {
+        key: value for key, value in event.metadata.items()
+        if key not in {"source_ids", "resolved_source_ids", "scorecard_boundary", "sources"}
+    }
+    return payload
+
+
+def _prompt_sources(
+    state: WorkflowState, sources: dict[str, SourceReference], aliases: dict[str, str], *, focus: bool,
+) -> list[dict[str, Any]]:
+    """Project text only after role scoping and alias assignment."""
+    cited = {
+        sid for assessment in state["assessments"]
+        for claim in assessment.claim_evidence
+        # event_analysis copies the complete event registry, including every
+        # bar. It has no C alias and does not select individual observations.
+        if not (assessment.agent_name == "event_analysis" and claim.claim_id is None
+                and claim.evidence_ids == state["event"].source_ids)
+        for sid in claim.evidence_ids
+    }
+    packets = {
+        sid for sid, item in sources.items()
+        if item.source_type == "market" and (
+            sid.startswith(("derived-market-", "technical-snapshot-", "technical-research-"))
+            or "量价证据包" in item.title or "技术统计包" in item.title
+        )
+    }
+    by_date: dict[str, list[str]] = {}
+    headlines: dict[str, set[str]] = {}
+    for sid, item in sources.items():
+        if (packets and item.source_type == "market" and sid not in packets
+                and re.search(r"(^|-)daily-(?!basic-)", sid)):
+            by_date.setdefault(item.published_at.date().isoformat(), []).append(sid)
+        if item.source_type in {"news", "announcement"}:
+            headline = " ".join(item.title.split())
+            headlines.setdefault(headline, set()).add(" ".join(item.excerpt.split()))
+
+    days = sorted(by_date)
+    # Never hide competing records for the same session.
+    omitted = {
+        ids[0] for day in days[1:-5] if len(ids := by_date[day]) == 1
+    } - cited
+    if omitted:
+        first = ",".join(aliases[sid] for sid in by_date[days[0]])
+        latest = ",".join(aliases[sid] for day in days[-5:] for sid in by_date[day])
+        anchors = f"首日 {first}，近5日 {latest}；中间日线仅展示已引用项及同日多来源，未展示项不可推断。"
+
+    result = []
+    seen = {}
+    for sid, item in sources.items():
+        if sid in omitted:
+            continue
+        row = {
+            "source_id": aliases[sid], "title": item.title,
+            "published_at": item.published_at.isoformat(), "excerpt": item.excerpt,
+        }
+        if sid in packets and omitted:
+            row["daily_anchors"] = anchors
+        protected = sid in cited or sid in packets or sid.startswith(("derived-", "valuation-", "financial-"))
+        if item.source_type in {"news", "announcement"}:
+            headline = " ".join(item.title.split())
+            key = (item.source_type, row["published_at"], item.url, headline, " ".join(item.excerpt.split()))
+            if key in seen:
+                original = seen[key]
+                original.setdefault("merged_source_ids", []).append(aliases[sid])
+                if sid in cited:
+                    original["excerpt"] = item.excerpt
+                continue
+            seen[key] = row
+            protected |= len(headlines[headline]) > 1
+        if (not protected and "未覆盖" not in item.excerpt
+                and not any(word in item.title for word in ("证据包", "事实包", "快照"))):
+            if focus and len(item.excerpt) > 240:
+                row["excerpt"] = item.excerpt[:160] + "…" + item.excerpt[-80:]
+            elif item.source_type not in {"news", "announcement"}:
+                row["excerpt"] = item.excerpt[:2800]
+        result.append(row)
+    return result
+
+
 def _request_llm_assessment_once(
     *,
     client: Any,
@@ -1380,15 +1510,6 @@ def _request_llm_assessment_once(
     scoped_sources = _sources_for_role(state, agent_name)
     alias_to_id, id_to_alias = _source_aliases(scoped_sources)
     allowed_ids = set(alias_to_id)
-    source_payload = [
-        {
-            "source_id": id_to_alias[item.source_id],
-            "title": item.title,
-            "published_at": item.published_at.isoformat(),
-            "excerpt": item.excerpt[:2800],
-        }
-        for item in scoped_sources.values()
-    ]
     upstream_claims, claim_alias_to_id = _upstream_claim_projection(
         state,
         agent_name=agent_name,
@@ -1420,17 +1541,9 @@ def _request_llm_assessment_once(
     user_payload: dict[str, Any] = {
         "role": agent_name,
         "instruction": instruction,
-        "event": {
-            "event_id": event.event_id,
-            "ts_code": event.ts_code,
-            "name": event.name,
-            "event_type": event.event_type.value,
-            "occurred_at": event.occurred_at.isoformat(),
-            "trigger_reason": event.trigger_reason,
-            "metadata": event.metadata,
-        },
+        "event": _prompt_event(event),
         "allowed_source_ids": sorted(allowed_ids),
-        "sources": source_payload,
+        "sources": _prompt_sources(state, scoped_sources, id_to_alias, focus=debate_stage == "rebuttal"),
         "repair_attempt": repair_attempt,
     }
     if debate_round is not None:
@@ -1439,7 +1552,7 @@ def _request_llm_assessment_once(
         user_payload["debate_stage"] = debate_stage
     if agent_name in {"bull_researcher", "bear_researcher"}:
         user_payload["upstream_claims"] = upstream_claims
-    else:
+    elif state["assessments"]:
         user_payload["prior_assessments"] = [
             {
                 "agent_name": item.agent_name,
@@ -1510,7 +1623,7 @@ def _request_llm_assessment_once(
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))},
         ],
         "temperature": 0.1,
         "max_tokens": max_tokens,
@@ -1519,7 +1632,8 @@ def _request_llm_assessment_once(
     if request_extra_body:
         request_kwargs["extra_body"] = request_extra_body
     content, finish_reason = _invoke_chat_completion(
-        client, request_kwargs, stage="assessment",
+        client, request_kwargs, stage="assessment", role=agent_name,
+        attempt=repair_attempt + 1, strategy_version=strategy_version,
     )
 
     try:
@@ -1773,8 +1887,15 @@ def request_llm_synthesis_full(
                 strategy_version=strategy_version,
             )
         except LLMOutputError as exc:
+            category = _safe_synthesis_repair_reason(exc)
+            emit_research_timing(
+                "llm_validation_outcome", role="research_manager", attempt=repair_attempt + 1,
+                passed=False, error_category=category,
+                degraded_fields=["synthesis"] if repair_attempt else [],
+                citation_check_passed=False if "reference" in category else None,
+            )
             last_error = exc
-            repair_reason_code = _safe_synthesis_repair_reason(exc)
+            repair_reason_code = category
             msg = str(exc)
             if "schema_hint=" in msg:
                 repair_hint = msg.split("schema_hint=", 1)[1].strip()
@@ -1828,12 +1949,9 @@ def _request_llm_synthesis_once(
     )
     event = state["event"]
     payload: dict[str, Any] = {
-        "event": event.model_dump(mode="json"),
+        "event": _prompt_event(event),
         "allowed_source_ids": sorted(allowed_ids),
-        "sources": [
-            {"source_id": id_to_alias[item.source_id], "title": item.title, "excerpt": item.excerpt[:2800]}
-            for item in scoped_sources.values()
-        ],
+        "sources": _prompt_sources(state, scoped_sources, id_to_alias, focus=True),
         "allowed_claim_ids": sorted(claim_alias_to_id),
         "assessments": assessment_projection,
     }
@@ -1904,7 +2022,7 @@ def _request_llm_synthesis_once(
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))},
         ],
         "temperature": 0.1,
         "max_tokens": max_tokens,
@@ -1913,7 +2031,8 @@ def _request_llm_synthesis_once(
     if request_extra_body:
         request_kwargs["extra_body"] = request_extra_body
     raw, finish_reason = _invoke_chat_completion(
-        client, request_kwargs, stage="synthesis",
+        client, request_kwargs, stage="synthesis", role="research_manager",
+        attempt=repair_attempt + 1, strategy_version=strategy_version,
     )
     try:
         parsed = _load_json_object(raw, stage="synthesis", finish_reason=finish_reason)
@@ -2047,6 +2166,15 @@ def _request_llm_synthesis_once(
         debate_stage="adjudication" if is_adversarial_debate else None,
         strategy_version=strategy_version,
     )
+    if verdict_degraded_note:
+        degraded.add("debate_verdict")
+    emit_research_timing(
+        "llm_validation_outcome", role="research_manager", attempt=repair_attempt + 1,
+        passed=not degraded, degraded_fields=degraded,
+        error_category="claim_reference_invalid" if verdict_degraded_note else (
+            "structured_contract_invalid" if degraded else None
+        ), citation_check_passed=not verdict_degraded_note,
+    )
     return result.final_summary, assessment, debate_verdict, result.executive_brief
 
 
@@ -2089,13 +2217,16 @@ def _safe_synthesis_repair_reason(error: LLMOutputError) -> str:
     text = str(error).lower()
     if "truncated" in text or "finish_reason=length" in text:
         return "token_truncated"
-    if "json violates" in text or "output schema" in text:
+    if "json violates" in text or "output schema" in text or "must return a json object" in text:
         return "schema_invalid"
     if "invalid json" in text:
         return "json_invalid"
     if "source alias" in text:
         return "source_reference_invalid"
-    if "claim alias" in text or "upstream" in text:
+    if any(marker in text for marker in (
+        "claim alias", "upstream", "target_claim", "earlier-round", "opposing claims",
+        "bull_claim_id", "bear_claim_id", "ancestor of",
+    )):
         return "claim_reference_invalid"
     if "narrative" in text:
         return "narrative_invalid"

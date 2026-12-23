@@ -8,12 +8,16 @@ passwords. Every task receives only durable identifiers (``job_id``, ``user_id``
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from time import perf_counter
 from typing import Any
 
 from finscope.config import Settings
 from finscope.infra.redis_client import RedisService
 from finscope.services.actions import ActionService, generate_claimed_research
 from finscope.services.read_models import research_job_dto
+from finscope.services.research_telemetry import (
+    elapsed, emit_research_timing, research_telemetry_scope,
+)
 from finscope.services.runtime_settings import (
     describe_research_error,
     resolve_effective_settings,
@@ -82,71 +86,60 @@ def execute_research_job(
     repo = repository or create_repository(base_settings)
     redis_client = redis or RedisService(base_settings.redis_url)
 
-    if not repo.claim_research_job(job_id, user_id=user_id, ts_code=ts_code):
-        existing = repo.get_research_job(job_id, user_id=user_id)
-        return {"job_id": job_id, "status": existing.status if existing else "not_found"}
-
-    try:
-        _publish_job_state(redis_client, repo, job_id, user_id)
-
-        if action_service is None:
-            effective, _, _ = resolve_effective_settings(
-                base_settings, repo, user_id=user_id,
-            )
-            service = ActionService(repo, effective, user_id=user_id)
-            entry = service._resolve_stock_entry(ts_code)
-            if entry is not None:
-                # Single-flight distributed lock prevents thundering-herd F10/news
-                # refreshes when multiple users query the same stock simultaneously.
-                with redis_client.distributed_lock(f"enrich:{ts_code}", ttl_seconds=120) as acquired:
-                    if acquired:
-                        try:
-                            service._enrich_stock_before_research(entry)
-                        except Exception:
-                            pass
-        else:
-            service = action_service
-        if not repo.begin_research_generation(job_id, user_id=user_id):
-            current = repo.get_research_job(job_id, user_id=user_id)
-            return {"job_id": job_id, "status": current.status if current else "not_found"}
-        _publish_job_state(redis_client, repo, job_id, user_id)
-        outcome = generate_claimed_research(
-            service, repo, job_id, ts_code, enrich_if_needed=action_service is not None,
-        )
-        if outcome.status == "aborted":
-            current = repo.get_research_job(job_id, user_id=user_id)
-            return {"job_id": job_id, "status": current.status if current else "not_found"}
-        if outcome.status == "succeeded":
+    with research_telemetry_scope(settings=base_settings, job_id=job_id, ts_code=ts_code) as timing:
+        def publish():
+            start = perf_counter()
             _publish_job_state(redis_client, repo, job_id, user_id)
-            return {"job_id": job_id, "status": "succeeded", "run_id": (outcome.details or {}).get("run_id")}
+            timing.publish_ms += elapsed(start)
 
-        resolved_error_code = outcome.error_code or outcome.status
-        notification_id = persist_research_failure_notification(
-            repository=repo,
-            job_id=job_id,
-            ts_code=ts_code,
-            stock_name=stock_name,
-            error_code=resolved_error_code,
-            user_id=user_id,
-        )
-        repo.update_research_job(
-            job_id,
-            status="failed",
-            stage="failed",
-            notification_id=notification_id,
-            error_code=resolved_error_code,
-            completed_at=datetime.now(),
-        )
-        _publish_job_state(redis_client, repo, job_id, user_id)
-        return {"job_id": job_id, "status": "failed", "error_code": resolved_error_code}
-    except Exception:
+        claimed = repo.claim_research_job(job_id, user_id=user_id, ts_code=ts_code)
+        timing.claim("celery", claimed, lambda: repo.get_research_job(job_id, user_id=user_id))
+        if not claimed:
+            existing = repo.get_research_job(job_id, user_id=user_id)
+            return {"job_id": job_id, "status": existing.status if existing else "not_found"}
+
         try:
+            publish()
+
+            if action_service is None:
+                effective, _, _ = resolve_effective_settings(
+                    base_settings, repo, user_id=user_id,
+                )
+                timing.configure(effective)
+                service = ActionService(repo, effective, user_id=user_id)
+                entry = service._resolve_stock_entry(ts_code)
+                if entry is not None:
+                    # Single-flight distributed lock prevents thundering-herd F10/news
+                    # refreshes when multiple users query the same stock simultaneously.
+                    with redis_client.distributed_lock(f"enrich:{ts_code}", ttl_seconds=120) as acquired:
+                        if acquired:
+                            try:
+                                service._enrich_stock_before_research(entry)
+                            except Exception:
+                                pass
+            else:
+                service = action_service
+            if not repo.begin_research_generation(job_id, user_id=user_id):
+                current = repo.get_research_job(job_id, user_id=user_id)
+                return {"job_id": job_id, "status": current.status if current else "not_found"}
+            publish()
+            outcome = generate_claimed_research(
+                service, repo, job_id, ts_code, enrich_if_needed=action_service is not None,
+            )
+            if outcome.status == "aborted":
+                current = repo.get_research_job(job_id, user_id=user_id)
+                return {"job_id": job_id, "status": current.status if current else "not_found"}
+            if outcome.status == "succeeded":
+                publish()
+                return {"job_id": job_id, "status": "succeeded", "run_id": (outcome.details or {}).get("run_id")}
+
+            resolved_error_code = outcome.error_code or outcome.status
             notification_id = persist_research_failure_notification(
                 repository=repo,
                 job_id=job_id,
                 ts_code=ts_code,
                 stock_name=stock_name,
-                error_code="research_failed",
+                error_code=resolved_error_code,
                 user_id=user_id,
             )
             repo.update_research_job(
@@ -154,13 +147,33 @@ def execute_research_job(
                 status="failed",
                 stage="failed",
                 notification_id=notification_id,
-                error_code="research_failed",
+                error_code=resolved_error_code,
                 completed_at=datetime.now(),
             )
-            _publish_job_state(redis_client, repo, job_id, user_id)
+            publish()
+            return {"job_id": job_id, "status": "failed", "error_code": resolved_error_code}
         except Exception:
-            pass
-        return {"job_id": job_id, "status": "failed", "error_code": "research_failed"}
+            try:
+                notification_id = persist_research_failure_notification(
+                    repository=repo,
+                    job_id=job_id,
+                    ts_code=ts_code,
+                    stock_name=stock_name,
+                    error_code="research_failed",
+                    user_id=user_id,
+                )
+                repo.update_research_job(
+                    job_id,
+                    status="failed",
+                    stage="failed",
+                    notification_id=notification_id,
+                    error_code="research_failed",
+                    completed_at=datetime.now(),
+                )
+                publish()
+            except Exception:
+                pass
+            return {"job_id": job_id, "status": "failed", "error_code": "research_failed"}
 
 
 def execute_market_warmup(
@@ -223,6 +236,8 @@ def recover_stale_research_jobs(
         if notification_id:
             repository.update_research_job(job.job_id, notification_id=notification_id)
         _publish_job_state(redis, repository, job.job_id, job.user_id)
+        emit_research_timing("job_stale_recovered", job_id=job.job_id, ts_code=job.ts_code,
+                             stale_minutes=max(1, int(stale_minutes)), error_code="llm_timeout")
         recovered += 1
     return recovered
 

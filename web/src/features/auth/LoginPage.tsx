@@ -6,6 +6,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { loginWithPassword } from '../../api/auth'
 import { ApiRequestError } from '../../api/client'
 import { useAuthStore } from '../../app/authStore'
+import { prefetchRouteChunk } from '../../utils/prefetch'
 
 function AuthBrandMark() {
   return (
@@ -32,6 +33,7 @@ export function LoginPage() {
     mutationFn: loginWithPassword,
     onSuccess: (session) => {
       setSession(session.access_token, session.user)
+      prefetchRouteChunk('candidates')
       navigate(fromPath, { replace: true })
     },
     onError: (error) => {

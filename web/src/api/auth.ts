@@ -1,5 +1,5 @@
 import type { BriefQuota, DeploymentMode, UserProfile } from '../app/authStore'
-import { deleteJson, getJson, postJson } from './client'
+import { deleteJson, getJson, postJson, runSerializedAuthMutation } from './client'
 
 export interface AuthMode {
   auth_required: boolean
@@ -132,7 +132,7 @@ export function getAuthMode(signal?: AbortSignal): Promise<AuthMode> {
 }
 
 export function loginWithPassword(payload: { email: string; password: string }): Promise<AuthSession> {
-  return postJson('/auth/login', isAuthSession, payload)
+  return runSerializedAuthMutation(() => postJson('/auth/login', isAuthSession, payload))
 }
 
 export function registerWithInvite(payload: {
@@ -141,15 +141,15 @@ export function registerWithInvite(payload: {
   display_name: string
   invite_code: string
 }): Promise<AuthSession> {
-  return postJson('/auth/register', isAuthSession, payload)
+  return runSerializedAuthMutation(() => postJson('/auth/register', isAuthSession, payload))
 }
 
 export function refreshAuthSession(): Promise<AuthSession> {
-  return postJson('/auth/refresh', isAuthSession)
+  return runSerializedAuthMutation(() => postJson('/auth/refresh', isAuthSession))
 }
 
 export function logoutSession(): Promise<{ logged_out: boolean }> {
-  return postJson('/auth/logout', isLogout)
+  return runSerializedAuthMutation(() => postJson('/auth/logout', isLogout))
 }
 
 export function getCurrentUser(signal?: AbortSignal): Promise<UserProfile> {

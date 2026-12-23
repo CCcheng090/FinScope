@@ -94,6 +94,7 @@ const runDetailPayload = { data: {
 
 const server = setupServer(
   http.get(/\/api\/v1\/notifications$/, () => HttpResponse.json({ data: { items: [] }, error: null })),
+  http.get(/\/api\/v1\/research-runs\/jobs$/, () => HttpResponse.json({ data: { items: [] }, error: null })),
   http.post(/\/api\/v1\/research-runs\/[^/]+\/notification\/read$/, () => HttpResponse.json({ data: { notification_id: 'notice-1', changed: false }, error: null })),
   http.get(/\/api\/v1\/stocks\/600519\.SH\/workbench$/, ({ request }) => { requests.push({ method: request.method, path: new URL(request.url).pathname }); return HttpResponse.json(workbenchPayload) }),
   http.get(/\/api\/v1\/stocks\/600519\.SH\/daily-bars$/, ({ request }) => { requests.push({ method: request.method, path: new URL(request.url).pathname }); return HttpResponse.json({ data: { ts_code: '600519.SH', requested_range: '3m', state: 'available', available_from: '2026-07-24T15:00:00', available_to: '2026-07-25T15:00:00', total_count: 2, bars: workbenchPayload.data.market.bars }, error: null }) }),
@@ -299,29 +300,44 @@ describe('WorkbenchPage', () => {
     expect(await screen.findByText('工作台暂时无法加载')).toBeVisible()
   })
 
-  it('shows granular Chinese toast notification on research failure without rendering an inline banner', async () => {
+  it('shows granular Chinese toast notification on research failure over SSE without polling or rendering an inline banner', async () => {
+    let pollCalls = 0
+    const failedJob = {
+      job_id: 'job-balance-402',
+      ts_code: '600519.SH',
+      name: '贵州茅台',
+      status: 'failed',
+      stage: 'failed',
+      run_id: null,
+      notification_id: 'notice-balance-402',
+      error_code: 'llm_insufficient_balance',
+      created_at: '2026-12-16T12:40:00',
+      started_at: '2026-12-16T12:40:00',
+      completed_at: '2026-12-16T12:40:05',
+      updated_at: '2026-12-16T12:40:05',
+    }
+    const encoder = new TextEncoder()
     server.use(
       http.post(/\/api\/v1\/stocks\/600519\.SH\/research-runs$/, () => HttpResponse.json({
         data: { operation: 'research', status: 'queued', error_code: null, details: { job_id: 'job-balance-402', ts_code: '600519.SH', name: '贵州茅台' } },
         error: null,
       })),
-      http.get(/\/api\/v1\/research-runs\/jobs\/job-balance-402$/, () => HttpResponse.json({
-        data: {
-          job_id: 'job-balance-402',
-          ts_code: '600519.SH',
-          name: '贵州茅台',
-          status: 'failed',
-          stage: 'failed',
-          run_id: null,
-          notification_id: 'notice-balance-402',
-          error_code: 'llm_insufficient_balance',
-          created_at: '2026-12-16T12:40:00',
-          started_at: '2026-12-16T12:40:00',
-          completed_at: '2026-12-16T12:40:05',
-          updated_at: '2026-12-16T12:40:05',
-        },
-        error: null,
-      })),
+      http.get(/\/api\/v1\/research-runs\/jobs\/job-balance-402\/stream$/, () => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`event: job\ndata: ${JSON.stringify(failedJob)}\n\n`))
+            controller.close()
+          },
+        })
+        return new HttpResponse(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+        })
+      }),
+      http.get(/\/api\/v1\/research-runs\/jobs\/job-balance-402$/, () => {
+        pollCalls += 1
+        return HttpResponse.json({ data: failedJob, error: null })
+      }),
     )
 
     renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
@@ -334,10 +350,66 @@ describe('WorkbenchPage', () => {
     expect(await screen.findByText('贵州茅台 · 模型账号余额不足')).toBeVisible()
     expect(screen.getByText(/HTTP 402/)).toBeVisible()
     expect(screen.getByRole('button', { name: '前往系统设置' })).toBeVisible()
+    expect(pollCalls).toBe(0)
     expect(document.querySelector('.ant-notification-notice')).not.toBeNull()
     expect(document.querySelector('.workbench-job-banner')).toBeNull()
     expect(document.querySelector('.ant-alert-warning')).toBeNull()
     expect(screen.queryByText(/简报未完成/)).not.toBeInTheDocument()
+  })
+
+  it('recovers an in-flight research job on workbench reload over SSE without re-sending POST', async () => {
+    let postCalls = 0
+    const runningJob = {
+      job_id: 'job-reload-1',
+      ts_code: '600519.SH',
+      name: '贵州茅台',
+      status: 'running',
+      stage: 'running',
+      run_id: null,
+      notification_id: null,
+      error_code: null,
+      created_at: new Date().toISOString(),
+      started_at: new Date().toISOString(),
+      completed_at: null,
+      updated_at: new Date().toISOString(),
+    }
+    const encoder = new TextEncoder()
+    server.use(
+      http.post(/\/api\/v1\/stocks\/600519\.SH\/research-runs$/, () => {
+        postCalls += 1
+        return HttpResponse.json({ data: { operation: 'research', status: 'queued', error_code: null, details: {} }, error: null })
+      }),
+      http.get(/\/api\/v1\/research-runs\/jobs$/, () =>
+        HttpResponse.json({ data: { items: [runningJob] }, error: null }),
+      ),
+      http.get(/\/api\/v1\/research-runs\/jobs\/job-reload-1\/stream$/, ({ request }) => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`event: job\ndata: ${JSON.stringify(runningJob)}\n\n`))
+            request.signal.addEventListener('abort', () => {
+              try {
+                controller.close()
+              } catch {
+                // ignore
+              }
+            })
+          },
+        })
+        return new HttpResponse(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+        })
+      }),
+    )
+
+    renderWithQuery(<WorkbenchPage />, '/workbench/600519.SH')
+    await screen.findByText('贵州茅台')
+
+    expect(await screen.findByRole('status', { name: '研究简报实时生成进度' })).toBeVisible()
+    expect(screen.getByText('多智能体协作分析与简报生成中')).toBeVisible()
+    expect(screen.getByText(/已用 \d+ 秒/)).toBeVisible()
+    expect(screen.getByText('实时推送')).toBeVisible()
+    expect(postCalls).toBe(0)
   })
 })
 

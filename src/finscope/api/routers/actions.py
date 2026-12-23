@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from threading import Thread
+from time import perf_counter
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -24,6 +25,9 @@ from finscope.infra.redis_client import RedisService
 from finscope.services.actions import ActionService, generate_claimed_research
 from finscope.services.auth import AuthError, CurrentUser
 from finscope.services.csi300_cache_refresh import Csi300CacheRefreshService
+from finscope.services.research_telemetry import (
+    elapsed, research_telemetry_scope,
+)
 from finscope.storage import (
     DEFAULT_LOCAL_USER_ID,
     Csi300CacheRefreshLeaseActiveError,
@@ -366,53 +370,72 @@ def _run_async_research_job(
     repository: SQLiteRepository,
     action_service: ActionService,
     user_id: str = DEFAULT_LOCAL_USER_ID,
+    redis: RedisService | None = None,
+    settings: Settings | None = None,
 ) -> None:
-    if not repository.claim_research_job(job_id, user_id=user_id, ts_code=ts_code):
-        return
-    try:
-        if not repository.begin_research_generation(job_id, user_id=user_id):
+    with research_telemetry_scope(
+        settings=getattr(action_service, "settings", settings), job_id=job_id, ts_code=ts_code,
+    ) as timing:
+        claimed = repository.claim_research_job(job_id, user_id=user_id, ts_code=ts_code)
+        timing.claim("thread", claimed, lambda: repository.get_research_job(job_id, user_id=user_id))
+        if not claimed:
             return
-        outcome = generate_claimed_research(
-            action_service, repository, job_id, ts_code, enrich_if_needed=True,
-        )
-        if outcome.status not in ("succeeded", "aborted"):
-            resolved_error_code = outcome.error_code or outcome.status
-            notification_id = _persist_research_failure_notification(
-                repository=repository,
-                job_id=job_id,
-                ts_code=ts_code,
-                stock_name=stock_name,
-                error_code=resolved_error_code,
-                user_id=user_id,
-            )
-            repository.update_research_job(
-                job_id,
-                status="failed",
-                stage="failed",
-                notification_id=notification_id,
-                error_code=resolved_error_code,
-                completed_at=datetime.now(),
-            )
-    except Exception:
         try:
-            notification_id = _persist_research_failure_notification(
-                repository=repository,
-                job_id=job_id,
-                ts_code=ts_code,
-                stock_name=stock_name,
-                error_code="research_failed",
-                user_id=user_id,
+            if not repository.begin_research_generation(job_id, user_id=user_id):
+                return
+            outcome = generate_claimed_research(
+                action_service, repository, job_id, ts_code, enrich_if_needed=True,
             )
-            repository.update_research_job(
-                job_id,
-                status="failed",
-                stage="failed",
-                notification_id=notification_id,
-                error_code="research_failed",
-                completed_at=datetime.now(),
-            )
+            if outcome.status not in ("succeeded", "aborted"):
+                resolved_error_code = outcome.error_code or outcome.status
+                notification_id = _persist_research_failure_notification(
+                    repository=repository,
+                    job_id=job_id,
+                    ts_code=ts_code,
+                    stock_name=stock_name,
+                    error_code=resolved_error_code,
+                    user_id=user_id,
+                )
+                repository.update_research_job(
+                    job_id,
+                    status="failed",
+                    stage="failed",
+                    notification_id=notification_id,
+                    error_code=resolved_error_code,
+                    completed_at=datetime.now(),
+                )
         except Exception:
-            pass
+            try:
+                notification_id = _persist_research_failure_notification(
+                    repository=repository,
+                    job_id=job_id,
+                    ts_code=ts_code,
+                    stock_name=stock_name,
+                    error_code="research_failed",
+                    user_id=user_id,
+                )
+                repository.update_research_job(
+                    job_id,
+                    status="failed",
+                    stage="failed",
+                    notification_id=notification_id,
+                    error_code="research_failed",
+                    completed_at=datetime.now(),
+                )
+            except Exception:
+                pass
+        finally:
+            if redis is not None:
+                start = perf_counter()
+                try:
+                    from finscope.services.read_models import research_job_dto
+
+                    latest = repository.get_research_job(job_id, user_id=user_id)
+                    if latest is not None:
+                        redis.publish_job_event(job_id, research_job_dto(latest))
+                except Exception:
+                    pass
+                timing.publish_ms = elapsed(start)
 
 
 @router.post("/stocks/{ts_code}/research-runs", response_model=ApiEnvelope[ActionOutcomeDTO])
@@ -430,9 +453,19 @@ def generate_research(
 
     from finscope.services.actions import ActionOutcome
 
+    def run_sync(reference=None):
+        with research_telemetry_scope(
+            settings=getattr(actions, "settings", settings), ts_code=code,
+            sync_ref=reference or f"sync-{uuid4().hex}",
+        ) as timing:
+            timing.claim("sync")
+            kwargs = {"quota_reference": reference} if reference and isinstance(actions, ActionService) else {}
+            timing.outcome = actions.generate_research(code, **kwargs)
+            return timing.outcome
+
     has_injected_service = getattr(request.app.state, "action_service", None) is not None
     if not async_mode and not settings.auth_required and has_injected_service:
-        return _outcome_or_not_found(actions.generate_research(code))
+        return _outcome_or_not_found(run_sync())
 
     # Verify security exists before reserving quota
     security = None
@@ -447,7 +480,7 @@ def generate_research(
 
     limited = settings.auth_required and not user.is_admin
     if not async_mode and not limited:
-        return _outcome_or_not_found(actions.generate_research(code))
+        return _outcome_or_not_found(run_sync())
 
     reference = f"research-job-{uuid4().hex}" if async_mode else f"sync-{uuid4().hex}"
     try:
@@ -472,10 +505,7 @@ def generate_research(
     if not async_mode:
         succeeded = False
         try:
-            if isinstance(actions, ActionService):
-                outcome = actions.generate_research(code, quota_reference=reference)
-            else:
-                outcome = actions.generate_research(code)
+            outcome = run_sync(reference)
             succeeded = outcome.status == "succeeded"
             return _outcome_or_not_found(outcome)
         finally:
@@ -504,17 +534,9 @@ def generate_research(
                     ts_code=code,
                     stock_name=security.name,
                     repository=repository,
-                    action_service=actions,
+                    action_service=actions, redis=redis, settings=settings,
                     user_id=user.user_id,
                 )
-                try:
-                    latest = repository.get_research_job(job.job_id, user_id=user.user_id)
-                    if latest is not None:
-                        from finscope.services.read_models import research_job_dto
-
-                        redis.publish_job_event(job.job_id, research_job_dto(latest))
-                except Exception:
-                    pass
 
             Thread(
                 target=_thread_runner,

@@ -130,25 +130,15 @@ async def stream_research_job(
         try:
             while time.monotonic() < deadline:
                 if pubsub is not None:
-                    msg = await asyncio.to_thread(pubsub.get_message, timeout=1.0)
-                    if msg and msg.get("type") == "message":
-                        raw = msg.get("data")
-                        if isinstance(raw, str):
-                            try:
-                                parsed = json.loads(raw)
-                                sig = (
-                                    str(parsed.get("status") or ""),
-                                    str(parsed.get("stage") or ""),
-                                    parsed.get("run_id"),
-                                    parsed.get("error_code"),
-                                )
-                                if sig != last_signature:
-                                    last_signature = sig
-                                    yield _format_event(parsed)
-                                if sig[0] in {"succeeded", "failed"}:
-                                    return
-                            except json.JSONDecodeError:
-                                pass
+                    try:
+                        # Redis only wakes the user-scoped database read below.
+                        await asyncio.to_thread(pubsub.get_message, timeout=1.0)
+                    except Exception:
+                        try:
+                            pubsub.close()
+                        except Exception:
+                            pass
+                        pubsub = None
                 else:
                     await asyncio.sleep(1.0)
 

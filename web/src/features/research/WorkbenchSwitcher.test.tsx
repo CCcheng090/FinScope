@@ -34,6 +34,7 @@ function makeWorkbench(tsCode: string, name: string) {
 
 const server = setupServer(
   http.get(/\/api\/v1\/notifications$/, () => HttpResponse.json({ data: { items: [] }, error: null })),
+  http.get(/\/api\/v1\/research-runs\/jobs$/, () => HttpResponse.json({ data: { items: [] }, error: null })),
   http.get(/\/api\/v1\/stocks$/, () => HttpResponse.json({
     data: {
       items: [

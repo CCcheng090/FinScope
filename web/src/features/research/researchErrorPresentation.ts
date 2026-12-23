@@ -84,6 +84,10 @@ const RESEARCH_ERROR_MAP: Record<string, ResearchErrorPresentation> = {
     title: '单股研究上下文不足',
     description: '当前标的缺少生成简报所需的基础评分卡数据，请先点击刷新单股缓存后重试。',
   },
+  scorecard_recalculation_failed: {
+    title: '评分卡重算未完成',
+    description: '补齐最新证据后未能完成确定性评分卡重算，已中止本次简报生成以防评分与证据不一致，请稍后重试。',
+  },
   watchlist_stock_not_found: {
     title: '未找到该股票记录',
     description: '本地缓存目录中未查到该标的，请返回今日候选重新进入。',
@@ -138,6 +142,10 @@ const CLOUD_USER_RESEARCH_ERROR_OVERRIDES: Record<string, ResearchErrorPresentat
   llm_output_invalid: {
     title: '模型输出未通过结构校验',
     description: '本次推理未能通过证据契约校验，预扣的试用额度已自动退还，请稍后重试。',
+  },
+  scorecard_recalculation_failed: {
+    title: '评分卡重算未完成',
+    description: '补齐最新证据后未能完成评分卡重算，已中止本次简报生成，预扣的试用额度已自动退还，请稍后重试。',
   },
 }
 

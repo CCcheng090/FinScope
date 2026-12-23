@@ -226,7 +226,8 @@ class AuthService:
             self.repository.revoke_user_session(session.session_id)
             raise AuthError("account_disabled", "当前账号不可用。", status_code=403)
         # Rotate refresh token on every refresh for replay protection.
-        self.repository.revoke_user_session(session.session_id)
+        if not self.repository.revoke_user_session(session.session_id):
+            raise AuthError("refresh_invalid", "登录会话已过期或已退出，请重新登录。", status_code=401)
         access_token, expires_in, next_refresh = self._issue_session(
             user, user_agent=user_agent, ip_address=ip_address,
         )

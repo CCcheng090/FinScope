@@ -5069,7 +5069,7 @@ class SQLiteRepository:
                 (stamp, session_id),
             )
             connection.commit()
-        return int(cursor.rowcount) == 1
+        return bool(cursor.rowcount > 0)
 
     def revoke_all_user_sessions(self, user_id: str, *, now: datetime | None = None) -> int:
         stamp = self._timestamp(now or datetime.now())
