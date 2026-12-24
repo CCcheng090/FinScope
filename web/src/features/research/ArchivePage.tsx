@@ -236,6 +236,23 @@ export function ResearchBrief({ run }: { run: ResearchRunDetail }) {
             ) : (
               <Typography.Paragraph type="secondary">生成时的评分快照未记录分项字段。</Typography.Paragraph>
             )}
+            {model.evidenceNotes.map(note => (
+              <Typography.Paragraph key={note} className="brief-coverage-foot">{note}</Typography.Paragraph>
+            ))}
+            {model.prioritySources.length > 0 ? (
+              <details>
+                <summary>公告原文与财务同期对照（{model.prioritySources.length}）</summary>
+                {model.prioritySources.map(source => (
+                  <article key={source.sourceId}>
+                    <Typography.Text strong>{source.title}</Typography.Text>
+                    <Typography.Paragraph style={{ whiteSpace: 'pre-line', overflowWrap: 'anywhere' }}>
+                      {source.excerpt}
+                    </Typography.Paragraph>
+                    {source.url ? <a href={source.url} target="_blank" rel="noopener noreferrer">核对原文</a> : null}
+                  </article>
+                ))}
+              </details>
+            ) : null}
             {exec.coverageNote ? (
               <Typography.Paragraph type="secondary" className="brief-coverage-foot">
                 数据覆盖备注：{exec.coverageNote}
@@ -344,14 +361,44 @@ export function ResearchBrief({ run }: { run: ResearchRunDetail }) {
           <Space orientation="vertical" align="end" size={4}>
             {model.scorecard ? (
               <Typography.Text className="research-brief__risk-level numeric">
-                评分 {model.scorecard.scoreText} · {model.scorecard.ratingLabel}
+                关注分 {model.scorecard.scoreText} · {model.scorecard.ratingLabel}
               </Typography.Text>
             ) : null}
+            {model.scorecard ? <Typography.Text type="secondary">核心因子覆盖 {model.scorecard.coverageText}</Typography.Text> : null}
             <Typography.Text type="secondary">研究风险：{model.riskShortLabel}</Typography.Text>
           </Space>
         </div>
         {exec.coreThesis.trim() !== exec.headline.trim() ? (
-          <Typography.Paragraph className="research-brief__summary">{exec.coreThesis}</Typography.Paragraph>
+          model.thesisPreview === exec.coreThesis.trim() ? (
+            <Typography.Paragraph className="research-brief__summary">{exec.coreThesis}</Typography.Paragraph>
+          ) : (
+            <>
+              {model.thesisPreview && <Typography.Paragraph className="research-brief__summary">{model.thesisPreview}</Typography.Paragraph>}
+              <details>
+                <summary>展开完整分析</summary>
+                <Typography.Paragraph style={{ whiteSpace: 'pre-line' }}>{exec.coreThesis}</Typography.Paragraph>
+              </details>
+            </>
+          )
+        ) : null}
+        {model.citedFacts.length ? (
+          <details>
+            <summary>核对关键事实与出处（{model.citedFacts.length}）</summary>
+            {model.citedFacts.map(({ claim, sources: references }, index) => (
+              <details key={index}>
+                <summary>{claim}</summary>
+                {references.map(source => (
+                  <article key={source.refCode}>
+                    <strong>[{source.refCode}] {source.publishedAt} · {source.title}</strong>
+                    <Typography.Paragraph style={{ whiteSpace: 'pre-line', overflowWrap: 'anywhere' }}>
+                      {source.excerpt || '只保存了标题，正文未覆盖。'}
+                    </Typography.Paragraph>
+                    {source.url ? <a href={source.url} target="_blank" rel="noopener noreferrer">查看来源</a> : null}
+                  </article>
+                ))}
+              </details>
+            ))}
+          </details>
         ) : null}
       </Card>
 

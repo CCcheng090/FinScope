@@ -194,7 +194,13 @@ def _derived_source(ts_code: str, snapshot: FundamentalSnapshot) -> SourceRefere
         published_at=snapshot.as_of,
         excerpt=(
             f"报告期={report}；P/E(TTM)={_num(valuation.pe_ttm)}；P/B={_num(valuation.pb)}；"
+            f"PS(TTM)={_num(valuation.ps_ttm)}；PS(MRQ)={_num(valuation.ps_mrq)}；"
+            f"同行PE分位={_num(valuation.industry_pe_percentile)}；"
+            f"同行PB分位={_num(valuation.industry_pb_percentile)}；"
             f"营收同比={_num(profitability.revenue_yoy)}%；归母净利润同比={_num(profitability.net_profit_yoy)}%；"
+            f"毛利率(%)={_num(profitability.gross_profit_margin)}；净利率(%)={_num(profitability.net_profit_margin)}；"
+            f"流动比率={_num(health.current_ratio)}；速动比率={_num(health.quick_ratio)}；"
+            f"现金比率={_num(health.cash_ratio)}；"
             f"ROE={_num(profitability.roe)}%；经营现金流={_num(health.operating_cashflow)}{health.operating_cashflow_unit or ''}；"
             f"资产负债率={_num(health.debt_to_asset)}%；行业={snapshot.industry_template.industry_name or '未覆盖'}；"
             f"覆盖状态={coverage_text('估值', coverage.valuation)}、"
@@ -243,7 +249,14 @@ def build_fundamental_research_evidence(
 
     own_statuses = tuple(status for status in statuses if status.ts_code == ts_code)
     financial_status = _availability(own_statuses, "financial", ts_code)
-    valuation_status = _availability(own_statuses, "valuation", ts_code)
+    # A small peer universe says nothing about a verified raw PB/PS observation.
+    raw_statuses = [item for item in own_statuses
+                    if "percentile" not in item.endpoint and "peer" not in item.endpoint]
+    if valuation and valuation.source_verified and valuation.ts_code == ts_code:
+        matching = [item for item in raw_statuses if set(item.source_ids).intersection(valuation.source_ids)]
+        if matching:
+            raw_statuses = matching
+    valuation_status = _availability(raw_statuses, "valuation", ts_code)
     industry_status = _availability(own_statuses, "industry", ts_code)
     gaps: list[str] = []
     if valuation is not None and valuation.ts_code != ts_code:
@@ -256,6 +269,9 @@ def build_fundamental_research_evidence(
         gaps.append("财务快照未覆盖")
     if valuation is None:
         gaps.append("估值快照未覆盖")
+    elif (valuation.industry_pe_percentile is None and valuation.industry_pb_percentile is None
+          and any(item.error_code == "insufficient_verified_peers" for item in own_statuses)):
+        gaps.append("同行分位有效样本不足，原始倍数不能替代同行分位")
     if industry is None:
         gaps.append("行业分类未覆盖")
 

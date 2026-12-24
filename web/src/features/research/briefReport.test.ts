@@ -579,3 +579,31 @@ describe('briefReportModel & interactive htmlReport v2', () => {
     expect(noSnapshotHtml).toContain('id="sec-quant"')
   })
 })
+
+it('shows the difference between V4 scoring placeholders, catalog entries and verified PDF excerpts', () => {
+  const run = structuredClone(richRun)
+  const snap = run.snapshot!
+  snap.scorecard.factor_scores = { technical: 79.55, valuation: null }
+  snap.scorecard.factor_details = { valuation: { weight: 20, contribution: null } }
+  snap.sources['cninfo-body-test'] = {
+    source_id: 'cninfo-body-test', source_type: 'announcement', published_at: run.created_at,
+    title: '公告原文摘录', excerpt: '第2页 · 涉案金额待核实。', url: 'https://static.cninfo.com.cn/example.pdf',
+  }
+  const model = buildBriefReportModel(run)
+  expect(model.evidenceNotes.join('')).toContain('中性值 50 计入 10')
+  expect(model.prioritySources[0].excerpt).toContain('第2页')
+  expect(renderResearchHtmlDocument(run)).toContain('附有可定位的 PDF 摘录')
+  snap.scorecard.policy_version = 'other'
+  expect(buildBriefReportModel(run).evidenceNotes.join('')).not.toContain('中性值')
+})
+
+it('首屏只截取完整句子，保留原文和逐条可核验引用', () => {
+  const run = structuredClone(richRun)
+  const thesis = '现金流仍需核实。营收增长 12.5%，净利变化 3%，毛利率 35%，负债率 42%。'
+  run.brief.executive_brief!.core_thesis = thesis
+  const report = buildBriefReportModel(run)
+  expect(report.thesisPreview).toBe('现金流仍需核实。')
+  expect(report.executive.coreThesis).toBe(thesis)
+  expect(report.citedFacts.length).toBeGreaterThan(0)
+  expect(report.citedFacts.every(f => f.sources.every(s => s.publishedAt && s.refCode))).toBe(true)
+})

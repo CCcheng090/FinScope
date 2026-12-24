@@ -1168,34 +1168,37 @@ class SQLiteRepository:
             return 0
         now = datetime.now().isoformat()
         with self._connection() as connection:
-            connection.executemany(
-                """
-                INSERT INTO sources (
-                    source_id, source_type, title, published_at, url, excerpt, stored_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source_id) DO UPDATE SET
-                    source_type = excluded.source_type,
-                    title = excluded.title,
-                    published_at = excluded.published_at,
-                    url = excluded.url,
-                    excerpt = excluded.excerpt,
-                    stored_at = excluded.stored_at
-                """,
-                [
-                    (
-                        item.source_id,
-                        item.source_type,
-                        item.title,
-                        self._timestamp(item.published_at),
-                        str(item.url) if item.url else None,
-                        item.excerpt,
-                        now,
-                    )
-                    for item in records
-                ],
-            )
+            self._write_sources(connection, records, now)
             connection.commit()
         return len(records)
+
+    def _write_sources(self, connection, records, now):
+        connection.executemany(
+            """
+            INSERT INTO sources (
+                source_id, source_type, title, published_at, url, excerpt, stored_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET
+                source_type = excluded.source_type,
+                title = excluded.title,
+                published_at = excluded.published_at,
+                url = excluded.url,
+                excerpt = excluded.excerpt,
+                stored_at = excluded.stored_at
+            """,
+            [
+                (
+                    item.source_id,
+                    item.source_type,
+                    item.title,
+                    self._timestamp(item.published_at),
+                    str(item.url) if item.url else None,
+                    item.excerpt,
+                    now,
+                )
+                for item in records
+            ],
+        )
 
     def update_source_url(self, source_id: str, url: str) -> bool:
         """Attach one verified public URL to an existing source only."""
@@ -2427,18 +2430,21 @@ class SQLiteRepository:
     def save_source_status(self, status: SourceStatus) -> None:
         self._assert_sources_exist(status.source_ids)
         with self._connection() as connection:
-            connection.execute(
-                """INSERT INTO source_statuses (
-                    ts_code, domain, provider, endpoint, status_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(ts_code, domain, provider, endpoint) DO UPDATE SET
-                    status_json = excluded.status_json, updated_at = excluded.updated_at""",
-                (
-                    status.ts_code, status.domain.value, status.provider, status.endpoint,
-                    status.model_dump_json(), datetime.now().isoformat(),
-                ),
-            )
+            self._write_status(connection, status)
             connection.commit()
+
+    def _write_status(self, connection, status):
+        connection.execute(
+            """INSERT INTO source_statuses (
+                ts_code, domain, provider, endpoint, status_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ts_code, domain, provider, endpoint) DO UPDATE SET
+                status_json = excluded.status_json, updated_at = excluded.updated_at""",
+            (
+                status.ts_code, status.domain.value, status.provider, status.endpoint,
+                status.model_dump_json(), datetime.now().isoformat(),
+            ),
+        )
 
     def list_source_statuses(self, ts_code: str) -> list[SourceStatus]:
         with self._connection() as connection:
@@ -2454,21 +2460,40 @@ class SQLiteRepository:
         if not records:
             return 0
         with self._connection() as connection:
-            connection.executemany(
-                """INSERT INTO verified_events (
-                    event_id, ts_code, kind, occurred_at, source_id, event_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(event_id) DO UPDATE SET kind = excluded.kind,
-                    occurred_at = excluded.occurred_at, source_id = excluded.source_id,
-                    event_json = excluded.event_json, updated_at = excluded.updated_at""",
-                [
-                    (item.event_id, item.ts_code, item.kind, self._timestamp(item.occurred_at),
-                     item.source_id, item.model_dump_json(), datetime.now().isoformat())
-                    for item in records
-                ],
-            )
+            self._write_events(connection, records)
             connection.commit()
         return len(records)
+
+    def _write_events(self, connection, records):
+        connection.executemany(
+            """INSERT INTO verified_events (
+                event_id, ts_code, kind, occurred_at, source_id, event_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(event_id) DO UPDATE SET kind = excluded.kind,
+                occurred_at = excluded.occurred_at, source_id = excluded.source_id,
+                event_json = excluded.event_json, updated_at = excluded.updated_at""",
+            [
+                (item.event_id, item.ts_code, item.kind, self._timestamp(item.occurred_at),
+                 item.source_id, item.model_dump_json(), datetime.now().isoformat())
+                for item in records
+            ],
+        )
+
+    def save_event_batch(self, sources, events, status: SourceStatus) -> None:
+        """Publish only a complete provider result, including its source audit."""
+        records = tuple(events)
+        sources = tuple(sources)
+        ids = {s.source_id for s in sources}
+        if (any(e.ts_code != status.ts_code or e.source_id not in ids for e in records)
+                or not set(status.source_ids) <= ids):
+            raise ValueError("Event batch is outside its source scope")
+        with self._connection() as connection:
+            if sources:
+                self._write_sources(connection, sources, datetime.now().isoformat())
+            if records:
+                self._write_events(connection, records)
+            self._write_status(connection, status)
+            connection.commit()
 
     def list_verified_events(self, ts_code: str, *, limit: int = 50) -> list[VerifiedEvent]:
         if limit < 1:

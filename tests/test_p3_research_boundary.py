@@ -258,7 +258,10 @@ def test_boundary_scopes_specialist_sources_and_prompts_every_llm_with_immutable
     brief = LiveResearchWorkflow(client=client, model="fake").invoke(_event(), _sources(), boundary=boundary)
 
     assert brief.event.event_type is EventType.SCORECARD_RESEARCH
-    assert len(client.requests) == 6
+    # Both sides abstained. The safety template replaces paid adjudication.
+    assert brief.debate_verdict.debate_complete is False
+    assert len(client.requests) == 5
+    assert all("role" in json.loads(r["messages"][-1]["content"]) for r in client.requests)
     payloads = [json.loads(item["messages"][-1]["content"]) for item in client.requests]
     by_role = {payload.get("role", "research_manager"): payload for payload in payloads}
     assert [item["source_id"] for item in by_role["technical_analyst"]["sources"]] == ["S1"]

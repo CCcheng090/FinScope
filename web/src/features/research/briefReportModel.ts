@@ -201,6 +201,10 @@ export interface BriefReportModel {
   managerWarning: boolean
   finalSummary: string
   executive: BriefExecutiveView
+  evidenceNotes: string[]
+  prioritySources: BriefSourceItem[]
+  thesisPreview: string
+  citedFacts: { claim: string, sources: BriefSourceItem[] }[]
   disclaimer: string
   hasSnapshot: boolean
   scorecard: BriefScorecardView | null
@@ -507,6 +511,39 @@ function extractHardRiskFlags(scorecard: JsonRecord, sourceRefMap: Map<string, s
     })
   }
   return flags
+}
+
+function evidenceNotes(snapshot: FrozenSnapshot | null, sources: BriefSourceItem[]): string[] {
+  if (!snapshot) return []
+  const notes: string[] = []
+  const sc = snapshot.scorecard
+  const details = asRecord(sc.factor_details)
+  const scores = asRecord(sc.factor_scores)
+  const standard = ['attention-v4-balanced', 'attention-v4-value-lowvol', 'attention-v4-short-momentum']
+  if (standard.includes(String(sc.policy_version)) && (asNumber(sc.coverage_rate) ?? 0) > 0 && scores && details) {
+    for (const [key, score] of Object.entries(scores)) {
+      const weight = asNumber(asRecord(details[key])?.weight)
+      if (score === null && weight && weight > 0 && key !== 'event') {
+        notes.push(`${FACTOR_LABELS[key] ?? key}未覆盖。评分公式暂按中性值 50 计入 ${formatScore(weight / 2)} 分，不代表该项表现中等。`)
+      }
+    }
+  }
+  const catalog = sources.filter((s) => s.sourceType === 'announcement' && !s.sourceId.startsWith('cninfo-body-'))
+  const bodies = sources.filter((s) => s.sourceId.startsWith('cninfo-body-'))
+  if (scores?.event === null && catalog.length) {
+    notes.push('有公告记录，事件项未计分。披露本身不能确定影响方向。')
+  }
+  for (const gap of snapshot.data_gaps ?? []) {
+    if (/^(本次市场补数超时|业绩预告本次查询未返回记录|缺少同口径两期归母金额|同行分位有效样本不足)/.test(gap)) {
+      notes.push(sanitizeControlChars(gap))
+    }
+  }
+  if (catalog.length || bodies.length) {
+    notes.push('归档含 ' + catalog.length + ' 条公告类来源，' + (bodies.length
+      ? '其中 ' + bodies.length + ' 份附有可定位的 PDF 摘录。'
+      : '未保存可定位的 PDF 摘录。仅凭标题无法确认金额或结果。'))
+  }
+  return notes
 }
 
 function buildScorecardView(snapshot: FrozenSnapshot, sourceRefMap: Map<string, string>): BriefScorecardView {
@@ -1097,6 +1134,19 @@ function deriveFallbackExecutive(params: {
  * Projects immutable archived DTO facts into a reader-first Chinese report model.
  * Internal prompts, prompt_version, and thought chains are deliberately excluded.
  */
+// Never split a sentence at a number or drop its qualification.
+function conciseThesis(text: string): string {
+  if (text.length <= 160 && (text.match(/[-+]?\d+(?:\.\d+)?%?/g)?.length ?? 0) <= 3) return text.trim()
+  const sentences = text.match(/[^。！？\n]+[。！？]?/gu) ?? []
+  let preview = ''
+  for (const sentence of sentences) {
+    const next = (preview + sentence).trim()
+    if (next.length > 160 || (next.match(/[-+]?\d+(?:\.\d+)?%?/g)?.length ?? 0) > 3) break
+    preview = next
+  }
+  return preview
+}
+
 export function buildBriefReportModel(run: ResearchRunDetail): BriefReportModel {
   const { sources, bulkMarketArchive, totalSourceCount, refMap: sourceRefMap } = buildSourceList(run)
 
@@ -1219,21 +1269,26 @@ export function buildBriefReportModel(run: ResearchRunDetail): BriefReportModel 
         hasSnapshot: run.snapshot !== null,
       })
 
+  const byRef = new Map(sources.map(source => [source.refCode, source]))
+  const lookupFacts = (views: BriefAssessmentView[]) => views.flatMap(view =>
+    view.claims.flatMap(({ claim, evidenceRefs }) => {
+      const matched = evidenceRefs.map(ref => byRef.get(ref)).filter((s): s is BriefSourceItem => !!s)
+      return matched.length && matched.length === evidenceRefs.length ? [{ claim, sources: matched }] : []
+    }),
+  )
+  const domainFacts = Object.values(domainAssessments).flatMap(views => lookupFacts(views).slice(0, 1))
+  const managerFacts = debateIntegrity.allowComparativeExecutive ? lookupFacts(managerAssessments) : []
+  const citedFacts = (managerFacts.length ? managerFacts : domainFacts).slice(0, 3)
+
   const executive: BriefExecutiveView = (() => {
     if (!debateIntegrity.isAdversarial || debateIntegrity.allowComparativeExecutive || !debateIntegrity.bannerMessage) {
       return rawExecutive
     }
-    const domainSnippets: string[] = []
-    if (domainAssessments.technical[0]?.summary) {
-      domainSnippets.push(`技术面：${firstSentence(domainAssessments.technical[0].summary, 110)}。`)
-    }
-    if (domainAssessments.fundamental[0]?.summary) {
-      domainSnippets.push(`基本面：${firstSentence(domainAssessments.fundamental[0].summary, 110)}。`)
-    }
-    if (domainAssessments.news[0]?.summary) {
-      domainSnippets.push(`事件面：${firstSentence(domainAssessments.news[0].summary, 110)}。`)
-    }
-    const safeThesis = [debateIntegrity.bannerMessage, ...domainSnippets].join('\n')
+    const domainSnippets = domainFacts.map(fact => fact.claim)
+    const safeThesis = domainSnippets.length
+      ? domainSnippets.join('\n')
+      : '没有可展示的领域结论，请查阅已保存的证据与缺口。'
+
     const mergedCoverage = [
       rawExecutive.coverageNote,
       `辩论完整性：${debateIntegrity.statusLabel}`,
@@ -1241,7 +1296,7 @@ export function buildBriefReportModel(run: ResearchRunDetail): BriefReportModel 
     return {
       ...rawExecutive,
       fromStructured: false,
-      headline: debateIntegrity.bannerMessage,
+      headline: '已保留领域分析，暂不比较多空观点',
       verdictTag: debateIntegrity.debateComplete === false ? '双边辩论未完成' : '部分议题待核验',
       coreThesis: safeThesis,
       coverageNote: mergedCoverage || null,
@@ -1266,6 +1321,11 @@ export function buildBriefReportModel(run: ResearchRunDetail): BriefReportModel 
     managerWarning: status.managerTone === 'warning' || !debateIntegrity.allowComparativeExecutive,
     finalSummary,
     executive,
+    citedFacts,
+    thesisPreview: conciseThesis(executive.coreThesis),
+    evidenceNotes: evidenceNotes(run.snapshot ?? null, sources),
+    prioritySources: sources.filter(s =>
+      s.sourceId.startsWith('cninfo-body-') || s.sourceId.startsWith('financial-comparison-')),
     disclaimer: sanitizeControlChars(run.brief.disclaimer || DEFAULT_DISCLAIMER),
     hasSnapshot: run.snapshot !== null,
     scorecard,

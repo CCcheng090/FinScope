@@ -855,3 +855,55 @@ def test_phase_or_split_evidence_cannot_bypass_the_contract(monkeypatch, stage, 
     )
     assert result.outcome == "invalid_output" and result.validation_code == code
     assert not result.claim_evidence
+
+@pytest.mark.parametrize("size,missing", [(21, 9), (4, 1), (2, 1)])
+@pytest.mark.parametrize("mode", ["explicit", "partial", "unrelated", "direct_unknown"])
+def test_explicit_evidence_groups_are_exact_and_never_inferred(monkeypatch, size, missing, mode):
+    from finscope.agents import llm_nodes as llm
+
+    state = _round_state()
+    ids = []
+    for i in range(size):
+        sid = f"support-{i}"
+        state["sources"][sid] = SourceReference(source_id=sid, source_type="market",
+                                               title=sid, published_at=datetime(2026, 12, 21))
+        ids.append(sid)
+    node = state["assessments"][0]
+    node.evidence_ids = node.claim_evidence[0].evidence_ids = ids
+    calls = []
+    def invoke(client, request, **kwargs):
+        req = json.loads(request["messages"][1]["content"])
+        calls.append(req)
+        first = req["upstream_claims"][0]
+        assert first["evidence_group"] == "G1"
+        finding = dict(claim="需要检查", relation="rebut", target_claim_ids=["C2"],
+                       upstream_claim_ids=["C1"], evidence_ids=[])
+        if mode == "partial":
+            finding["evidence_ids"] = first["evidence_ids"][:-missing]
+        else:
+            finding["evidence_groups"] = ["G2" if mode == "unrelated" else "G1"]
+        if mode == "direct_unknown":
+            finding["evidence_ids"] = ["S9999"]
+        return json.dumps(dict(summary="待复核", findings=[finding], confidence=.5)), "stop"
+    monkeypatch.setattr(llm, "_invoke_chat_completion", invoke)
+    result = llm.request_llm_assessment(client=None, model="offline", state=state,
+        agent_name="bear_researcher", stance="risk", debate_stage="rebuttal", debate_round=2)
+    if mode == "explicit":
+        assert len(calls) == 1 and result.outcome == "ok"
+        assert set(result.claim_evidence[0].evidence_ids) == set(ids)
+    else:
+        assert len(calls) == 2 and result.outcome == "invalid_output"
+        assert result.validation_code == {"partial": "missing_required_source",
+            "unrelated": "unknown_claim_alias", "direct_unknown": "unknown_source_alias"}[mode]
+
+
+def test_incomplete_moderation_uses_no_paid_manager(monkeypatch):
+    from finscope.agents import llm_nodes as llm
+    state = _round_state()
+    state["assessments"][-1].outcome = "invalid_output"
+    state.update(_moderate(state))
+    monkeypatch.setattr(llm, "_invoke_chat_completion", lambda *a, **k: pytest.fail("paid adjudication"))
+    summary, manager, verdict, exec_brief = llm.request_llm_synthesis_full(
+        client=None, model="offline", state=state, max_tokens=512)
+    assert "未完成" in summary and manager.outcome == "abstained"
+    assert not verdict.debate_complete and not verdict.issues and exec_brief is None

@@ -157,6 +157,7 @@ class ActionService:
     ) -> None:
         self.repository = repository
         self._failed_recalculations: set[str] = set()
+        self._research_deadlines: dict[str, tuple[float, bool]] = {}
         self.settings = settings
         self.user_id = user_id or DEFAULT_LOCAL_USER_ID
         self._allow_custom = True
@@ -568,7 +569,11 @@ class ActionService:
             context_start = perf_counter()
             daily_source_ids = tuple(dict.fromkeys(bar.source_id for bar in bars))
             try:
-                daily_sources = tuple(self.repository.get_sources(list(daily_source_ids)))
+                if isinstance(self.repository, SQLiteRepository):
+                    daily = self.repository.get_sources_map(daily_source_ids)
+                    daily_sources = tuple(daily[sid] for sid in daily_source_ids if sid in daily)
+                else:
+                    daily_sources = tuple(self.repository.get_sources(list(daily_source_ids)))
             except (AttributeError, KeyError, TypeError, ValueError):
                 daily_sources = ()
             resolved_daily_ids = {source.source_id for source in daily_sources}
@@ -579,16 +584,17 @@ class ActionService:
                 ),
                 security_name=entry.name,
             )
-            # These two packets are deliberately SQLite-only.  Generating a
-            # brief may explicitly collect technical money-flow evidence, but
-            # it must never refresh financial statements or silently fetch
-            # announcements/news.  Missing repository capabilities in legacy
-            # test adapters degrade to transparent "未覆盖" packets.
+            # Build packets from cached records first. Only an explicit prebrief
+            # request with remaining time may supplement these frozen inputs.
             financial = self._cached_research_value("get_financial_snapshot", ts_code)
             valuation = self._cached_research_value("get_valuation_snapshot", ts_code)
             industry = self._cached_research_value("get_industry_profile", ts_code)
             statuses = self._cached_research_list("list_source_statuses", ts_code)
-            events = self._cached_research_list("list_verified_events", ts_code)
+            events = (
+                self.repository.list_verified_events(ts_code, limit=500)
+                if isinstance(self.repository, SQLiteRepository)
+                else self._cached_research_list("list_verified_events", ts_code)
+            )
             referenced_source_ids = tuple(dict.fromkeys(
                 source_id
                 for source_id in (
@@ -601,7 +607,11 @@ class ActionService:
                 if source_id
             ))
             try:
-                cached_sources = tuple(self.repository.get_sources(list(referenced_source_ids)))
+                if isinstance(self.repository, SQLiteRepository):
+                    resolved = self.repository.get_sources_map(referenced_source_ids)
+                    cached_sources = tuple(resolved[sid] for sid in referenced_source_ids if sid in resolved)
+                else:
+                    cached_sources = tuple(self.repository.get_sources(list(referenced_source_ids)))
             except (AttributeError, KeyError, TypeError, ValueError):
                 cached_sources = ()
             fundamental_evidence = build_fundamental_research_evidence(
@@ -613,6 +623,11 @@ class ActionService:
                 ts_code=ts_code, events=events, sources=cached_sources,
                 statuses=statuses, as_of=checked_at,
             )
+            budget = self._research_deadlines.pop(ts_code, None)
+            if budget:
+                fundamental_evidence, news_evidence = self._supplement_packets(
+                    ts_code, checked_at, budget, events, cached_sources, fundamental_evidence, news_evidence,
+                )
             context = build_scorecard_research_context(
                 self.repository, scorecard, entry.name, technical_evidence=technical_evidence,
                 fundamental_evidence=fundamental_evidence, news_evidence=news_evidence,
@@ -821,6 +836,7 @@ class ActionService:
                 fence.close()
             changed = changed or fence.committed_any
 
+        self._research_deadlines[entry.ts_code] = (deadline, domains["market"]["timed_out"])
         recalc_start = perf_counter()
         try:
             if changed or entry.ts_code in self._failed_recalculations:
@@ -839,6 +855,72 @@ class ActionService:
             emit_research_timing("enrichment_summary", domains=domains,
                                  recalc_ms=elapsed(recalc_start) if changed else 0, total_ms=elapsed(start))
         return None
+
+    def _supplement_packets(self, code, cutoff, budget, events, cached, financial, news):
+        """Bounded, POST-only reads. Late workers have no repository write capability."""
+        from finscope.services.announcement_text import read_document, select_documents
+        from finscope.services.financial_comparison import fetch_series
+        from finscope.services.fundamental_research_facts import _derived_source
+        from finscope.services.news_research_facts import _derived_source as news_source
+
+        deadline, market_timeout = budget
+        deadline = min(deadline, perf_counter() + 5.0)
+        docs = select_documents(code, events, cached, cutoff)
+        tasks = {}
+        gaps = []
+        if market_timeout:
+            gaps.append("本次市场补数超时，仅展示截止前已取得的记录")
+        if deadline > perf_counter():
+            for url, source in docs:
+                tasks[source.source_id] = _submit_enrichment(read_document, code, url, source, deadline)
+
+        period = financial.snapshot.reporting_period_end
+        def compare(endpoint):
+            import tushare
+            client = tushare.pro_api(self.settings.tushare_token)
+            result = fetch_series(client, endpoint, code, period, cutoff)
+            return result if perf_counter() < deadline else None
+
+        series = {}
+        if (period and period <= cutoff and getattr(self.settings, "has_tushare_token", False)
+                and deadline > perf_counter()):
+            for endpoint in ("income", "fina_indicator", "cashflow"):
+                series[endpoint] = _submit_enrichment(compare, endpoint)
+
+        def collect(pending):
+            rows = {}
+            for key, future in pending.items():
+                try:
+                    value = future.result(timeout=max(0.0, deadline - perf_counter()))
+                    if value is not None:
+                        rows[key] = value
+                except Exception:
+                    # Provider-specific exceptions must never appear in an archive.
+                    continue
+            return rows
+
+        texts = {s.source_id: s for s in collect(tasks).values()}
+        comparisons = collect(series)
+        if docs and len(texts) < len(docs):
+            gaps.append(f"优先公告共{len(docs)}份，取得正文摘录{len(texts)}份，其余仅核对目录")
+        if "income" not in comparisons:
+            financial = replace(financial, data_gaps=(*financial.data_gaps,
+                "缺少同口径两期归母金额，不能仅凭同比判定扭亏或减亏"))
+        missing = [name for key, name in (("fina_indicator", "扣非净利润"), ("cashflow", "经营现金流"))
+                   if key not in comparisons]
+        if missing:
+            financial = replace(financial, data_gaps=(*financial.data_gaps, "缺少同期对照：" + "、".join(missing)))
+        snapshot = replace(financial.snapshot, data_gaps=financial.data_gaps)
+        financial = replace(financial, raw_sources=(*financial.raw_sources, *comparisons.values()),
+                            snapshot=snapshot, source=_derived_source(code, snapshot))
+        if gaps or texts:
+            counts = f"本次核验公告原文摘录{len(texts)}份。"
+            updated = replace(news.snapshot, data_gaps=(*news.data_gaps, *gaps))
+            summary = news_source(updated)
+            news = replace(news, raw_sources=(*news.raw_sources, *texts.values()),
+                           data_gaps=updated.data_gaps, snapshot=updated,
+                           source=summary.model_copy(update={"excerpt": summary.excerpt + counts}))
+        return financial, news
 
     def _cached_research_value(self, method_name: str, ts_code: str) -> Any | None:
         """Read one optional SQLite fact without falling back to a provider."""
@@ -1275,10 +1357,20 @@ class ActionService:
                         raise TimeoutError("Research enrichment expired")
                     return _submit_enrichment(fn, *args, nested=True)
 
+                def fetch_events(fetch, *args):
+                    # Do not wait for the profile, peer valuation or other feeds.
+                    from finscope.services.event_impact_rules import classify_event_impacts
+
+                    batch = fetch(*args)
+                    self.repository.save_event_batch(
+                        batch.sources, classify_event_impacts(batch.events), batch.status,
+                    )
+                    return batch
+
                 f_profile = submit(provider.fetch_profile, ts_code)
-                f_anns = submit(provider.fetch_announcements, ts_code)
-                f_forecasts = submit(_fetch_forecasts)
-                f_news = submit(provider.fetch_news, ts_code)
+                f_anns = submit(fetch_events, provider.fetch_announcements, ts_code)
+                f_forecasts = submit(fetch_events, _fetch_forecasts)
+                f_news = submit(fetch_events, provider.fetch_news, ts_code)
                 profile = f_profile.result()
                 announcements = f_anns.result()
                 forecasts = f_forecasts.result()
@@ -1328,6 +1420,11 @@ class ActionService:
                 fallback_profile = fallback_provider.fetch_profile(ts_code)
             if announcements.status.availability.value != "available":
                 fallback_announcements = fallback_provider.fetch_announcements(ts_code)
+                if isinstance(self.repository, SQLiteRepository):
+                    self.repository.save_event_batch(
+                        fallback_announcements.sources, fallback_announcements.events,
+                        fallback_announcements.status,
+                    )
         industry = profile.industry or (fallback_profile.industry if fallback_profile else None)
         valuation = profile.valuation or (fallback_profile.valuation if fallback_profile else None)
         tencent_profile = None
@@ -1396,8 +1493,12 @@ class ActionService:
             security_name = tencent_name_facts.security_name
             sources.extend(tencent_name_facts.sources)
             security_name_status = tencent_name_facts.status
-        if sources:
-            self.repository.upsert_sources(sources)
+        event_batches = (announcements, forecasts, news, fallback_announcements)
+        committed = isinstance(self.repository, SQLiteRepository)
+        event_ids = {s.source_id for batch in event_batches if batch for s in batch.sources}
+        remaining = [s for s in sources if not committed or s.source_id not in event_ids]
+        if remaining:
+            self.repository.upsert_sources(remaining)
         cninfo_links_updated = 0
         if watchlist_name:
             # CNINFO is an official-announcement lookup only.  It runs in the
@@ -1439,9 +1540,31 @@ class ActionService:
             *((security_name_status,) if security_name_status is not None else ()),
         )
         for status in statuses:
-            self.repository.save_source_status(status)
+            if not committed or not any(batch and status is batch.status for batch in event_batches):
+                self.repository.save_source_status(status)
         if industry is not None:
             self.repository.save_industry_profile(industry)
+        written = len(events) if committed else self.repository.upsert_verified_events(events)
+        self.repository.save_risk_snapshot(build_hard_risk_snapshot(
+            ts_code=ts_code,
+            as_of=datetime.now(),
+            security_name=security_name,
+            performance_forecasts=forecasts.events,
+            performance_forecast_coverage_source_ids=tuple(
+                source.source_id for source in forecasts.sources
+            ),
+            official_announcements=[
+                *announcements.events,
+                *(fallback_announcements.events if fallback_announcements else ()),
+            ],
+            official_announcement_coverage_source_ids=tuple(
+                source.source_id
+                for source in (
+                    *announcements.sources,
+                    *(fallback_announcements.sources if fallback_announcements else ()),
+                )
+            ),
+        ))
         existing_valuation = self._cached_research_value("get_valuation_snapshot", ts_code)
         has_fresh_peer_valuation = (
             existing_valuation is not None
@@ -1478,27 +1601,6 @@ class ActionService:
                     client=EastmoneyValuationUniverseProvider(),
                     as_of=self._peer_valuation_cutoff(ts_code, fallback=datetime.now()),
                 ).availability.value
-        written = self.repository.upsert_verified_events(events)
-        self.repository.save_risk_snapshot(build_hard_risk_snapshot(
-            ts_code=ts_code,
-            as_of=datetime.now(),
-            security_name=security_name,
-            performance_forecasts=forecasts.events,
-            performance_forecast_coverage_source_ids=tuple(
-                source.source_id for source in forecasts.sources
-            ),
-            official_announcements=[
-                *announcements.events,
-                *(fallback_announcements.events if fallback_announcements else ()),
-            ],
-            official_announcement_coverage_source_ids=tuple(
-                source.source_id
-                for source in (
-                    *announcements.sources,
-                    *(fallback_announcements.sources if fallback_announcements else ()),
-                )
-            ),
-        ))
         return {
             "events_written": written,
             "source_status_count": len(statuses),

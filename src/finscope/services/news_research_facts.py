@@ -1,6 +1,6 @@
 """Cache-only announcement and news facts for audited research packets.
 
-No provider adapter is imported here.  A research run receives only events and
+This module makes no provider calls. A research run receives only events and
 source records already persisted in SQLite, so an absent item is always a data
 gap rather than evidence that an adverse event did not occur.
 """
@@ -105,14 +105,30 @@ def _category(event: VerifiedEvent) -> str | None:
     return None
 
 
+_FEEDS = {
+    ("akshare", "stock_zh_a_disclosure_report_cninfo"): "company_announcement",
+    ("akshare", "stock_notice_report"): "company_announcement",
+    ("tushare", "anns"): "company_announcement",
+    ("tushare", "anns_d"): "company_announcement",
+    ("akshare", "stock_yjyg_em"): "performance_forecast",
+    ("akshare", "stock_news_em"): "company_news",
+}
+
+
 def _status_for(statuses: Sequence[SourceStatus], category: str) -> SourceStatus | None:
     aliases = {
         "company_announcement": ("announcement", "公告"),
         "performance_forecast": ("forecast", "预告", "express"),
         "company_news": ("news", "新闻"),
     }[category]
-    matched = [status for status in statuses if any(word in status.endpoint.lower() for word in aliases)]
-    return max(matched, key=lambda status: status.checked_at) if matched else None
+    matched = []
+    for status in statuses:
+        endpoint = status.endpoint.lower()
+        known = _FEEDS.get((status.provider.lower(), endpoint))
+        if known == category or (known is None and any(word in endpoint for word in aliases)):
+            matched.append(status)
+    return max(matched, key=lambda item: (item.checked_at, item.availability is FactAvailability.AVAILABLE),
+               default=None)
 
 
 def _coverage(
@@ -122,6 +138,8 @@ def _coverage(
     if unresolved_sources:
         return CoverageState("数据不足", f"{label}事件来源不可解析")
     if status is None:
+        if count:
+            return CoverageState("有缓存", f"{label}有记录，本次查询状态未知")
         return CoverageState("未覆盖", f"{label}来源未覆盖")
     reference_time = status.as_of or status.checked_at
     if reference_time > as_of:
@@ -131,14 +149,24 @@ def _coverage(
     if as_of - reference_time > _MAX_CACHE_AGE:
         return CoverageState("时效不足", f"{label}来源数据时效不足")
     if status.availability is FactAvailability.AVAILABLE:
-        return CoverageState("可用" if count else "可用", None)
+        if not count:
+            return CoverageState("数据不足", f"{label}接口有返回，尚无可核验记录")
+        return CoverageState("可用", None)
+    if status.availability is FactAvailability.EMPTY:
+        window = f"查询日期{status.checked_at:%Y-%m-%d}"
+        if status.provider.lower() == "akshare" and status.endpoint == "stock_yjyg_em":
+            from finscope.services.akshare_market_facts import AKShareMarketFactsProvider
+            period = AKShareMarketFactsProvider._latest_forecast_period(status.checked_at)
+            window += f"，报告期{period}"
+        return CoverageState("查询为空", f"{label}本次查询未返回记录（{window}）")
+    if status.error_code in {"timeout", "request_timeout"}:
+        return CoverageState("超时", f"{label}本次查询超时")
     if status.availability is FactAvailability.STALE:
         return CoverageState("时效不足", f"{label}来源数据时效不足")
     reason = {
         FactAvailability.PERMISSION_DENIED: "来源权限不足",
         FactAvailability.NOT_COVERED: "来源未覆盖",
         FactAvailability.INVALID: "来源数据无效",
-        FactAvailability.EMPTY: "来源未返回数据",
     }.get(status.availability, "来源不可用")
     return CoverageState("来源不可用", f"{label}{reason}")
 
@@ -157,6 +185,8 @@ def _derived_source(snapshot: NewsSnapshot) -> SourceReference:
     c = snapshot.counts
     latest = snapshot.latest_event_at.strftime("%Y-%m-%d %H:%M") if snapshot.latest_event_at else "未覆盖"
     coverage = snapshot.coverage
+    texts = sum(bool(row.excerpt.strip()) for row in snapshot.timeline
+                if row.category == "company_announcement")
     return SourceReference(
         source_id=f"derived-news-{snapshot.ts_code}-{snapshot.as_of:%Y%m%d%H%M%S}",
         source_type="news", title=f"缓存公告与新闻事实包 {snapshot.ts_code}",
@@ -164,6 +194,7 @@ def _derived_source(snapshot: NewsSnapshot) -> SourceReference:
         excerpt=(
             f"缓存范围内已验证事件：公告={c.announcements}条、业绩预告={c.performance_forecasts}条、"
             f"个股新闻={c.news}条；最新事件时间={latest}；"
+            f"公告目录中附有摘录={texts}条。仅有标题时不能判断金额、结果或影响。"
             f"覆盖状态=公告:{coverage.announcements.state}、业绩预告:{coverage.performance_forecasts.state}、"
             f"个股新闻:{coverage.news.state}、事件时效:{coverage.freshness.state}；"
             f"数据缺口={'；'.join(snapshot.data_gaps) or '无'}。"
@@ -193,6 +224,9 @@ def build_news_research_evidence(
     for event in own_events:
         category = _category(event)
         assert category is not None
+        if not event.verified:
+            gaps.append(f"事件尚未核实：{event.source_id}")
+            continue
         if event.occurred_at > as_of:
             gaps.append(f"新闻事件时间晚于事实包时间：{event.source_id}")
             continue
@@ -215,9 +249,14 @@ def build_news_research_evidence(
         ))
 
     timeline.sort(key=lambda item: item.occurred_at, reverse=True)
-    announcement = _coverage(_status_for(own_statuses, "company_announcement"), counts["company_announcement"], "公告", unresolved_sources=unresolved_counts["company_announcement"], as_of=as_of)
-    forecast = _coverage(_status_for(own_statuses, "performance_forecast"), counts["performance_forecast"], "业绩预告", unresolved_sources=unresolved_counts["performance_forecast"], as_of=as_of)
-    news = _coverage(_status_for(own_statuses, "company_news"), counts["company_news"], "个股新闻", unresolved_sources=unresolved_counts["company_news"], as_of=as_of)
+    valid_statuses = tuple(s for s in own_statuses if s.checked_at <= as_of and (s.as_of or s.checked_at) <= as_of)
+
+    def current_status(category):
+        return _status_for(valid_statuses, category) or _status_for(own_statuses, category)
+
+    announcement = _coverage(current_status("company_announcement"), counts["company_announcement"], "公告", unresolved_sources=unresolved_counts["company_announcement"], as_of=as_of)
+    forecast = _coverage(current_status("performance_forecast"), counts["performance_forecast"], "业绩预告", unresolved_sources=unresolved_counts["performance_forecast"], as_of=as_of)
+    news = _coverage(current_status("company_news"), counts["company_news"], "个股新闻", unresolved_sources=unresolved_counts["company_news"], as_of=as_of)
     latest = timeline[0].occurred_at if timeline else None
     freshness = _freshness(latest, as_of)
     for item in (announcement, forecast, news, freshness):

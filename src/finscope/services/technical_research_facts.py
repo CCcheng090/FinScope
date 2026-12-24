@@ -503,7 +503,7 @@ def _technical_snapshot_source(ts_code: str, snapshot: TechnicalSnapshot) -> Sou
     source_date = as_of or datetime.min
     as_of_text = as_of.strftime("%Y-%m-%d") if as_of else "未覆盖"
     money = snapshot.money_flow
-    flow_label = "净流入金额" if money.provider == "Tushare" else "主力净流入"
+    flow_label = "主力净流入" if money.provider in {"AKShare", "Sina"} else "净流入金额"
     def number(value: float | None) -> str:
         return f"{value:g}" if value is not None else "未覆盖"
     def pct(value: float | None) -> str:
@@ -548,7 +548,7 @@ def _technical_snapshot_source(ts_code: str, snapshot: TechnicalSnapshot) -> Sou
             f"最差20日{pct(risk.worst_20d_pct)}；次日精确涨跌停参考={limit_text}；"
             f"覆盖状态=日线:{snapshot.coverage.daily_bars}、均线:{snapshot.coverage.moving_averages}、"
             f"MACD:{snapshot.coverage.macd}、成交量:{snapshot.coverage.volume}、资金流:{snapshot.coverage.money_flow}；"
-            f"资金流覆盖={money.coverage}；{flow_label}={number(money.main_net_inflow)}"
+            f"资金流覆盖={money.coverage}；资金流来源={money.provider or '未覆盖'}；{flow_label}={number(money.main_net_inflow)}"
             f"{money.unit or ''}；近5日{flow_label}累计={number(money.main_net_inflow_5d)}"
             f"{money.unit or ''}；数据缺口={'；'.join(snapshot.data_gaps) or '无'}。"
         ),

@@ -304,7 +304,11 @@ function renderExecutivePanel(model: BriefReportModel, knownRefs: Set<string>, l
     <div class="card" id="sec-thesis">
       <h2><span class="n">01</span>核心研判</h2>
       <div class="thesis-body">${formatParagraphs(exec.coreThesis)}</div>
+      ${model.evidenceNotes.map(note => `<p class="coverage-note">${escapeHtml(note)}</p>`).join('')}
       ${thesisEvidenceHtml}
+      ${linkToSources && model.citedFacts.length ? model.citedFacts.map(fact =>
+        `<div class="ev-row">${escapeHtml(fact.claim)} ${renderEvidenceBadges(fact.sources.map(source => source.refCode), knownRefs, true)}</div>`
+      ).join('') : ''}
     </div>
 
     <div class="card" id="sec-balance">
